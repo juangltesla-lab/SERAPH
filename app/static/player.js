@@ -57,6 +57,8 @@ export function player({ gainValue, start, end, failure, drained }) {
   let paused = false;
   let activeTurn = "";
   let activeGen = -1;
+  let turnAudioComplete = false;
+  let lastPlaybackEndedAt = 0;
   const sources = new Map();
   const completedSegments = new Set();
   const seenPacketKeys = new Set();
@@ -125,6 +127,8 @@ export function player({ gainValue, start, end, failure, drained }) {
     paused = false;
     activeTurn = "";
     activeGen = -1;
+    turnAudioComplete = false;
+    lastPlaybackEndedAt = performance.now();
     cancelBrowserFallback();
     if (current) end("cancelado", current);
     current = null;
@@ -149,7 +153,29 @@ export function player({ gainValue, start, end, failure, drained }) {
       if (meta.totalDuration > 0.15) {
         meta.syncMode = meta.wordTimestamps ? "word_timestamps" : "audio_clock_exact_duration";
       }
+      // Si ya no quedan paquetes en vuelo de este segmento, ahora sí puede cerrarse con seguridad
+      if (count === 0) {
+        completedSegments.add(segmentId);
+      }
     }
+  }
+
+  function markTurnAudioComplete() {
+    turnAudioComplete = true;
+    if (count === 0) {
+      if (current?.segment_id) {
+        completedSegments.add(current.segment_id);
+        end("fin", current);
+      }
+      current = null;
+      lastPlaybackEndedAt = performance.now();
+      drained();
+    }
+  }
+
+  function recentlyPlayed(tailMs = 400) {
+    if (count > 0 && !paused) return true;
+    return lastPlaybackEndedAt > 0 && (performance.now() - lastPlaybackEndedAt) < tailMs;
   }
 
   function getPlaybackClock() {
@@ -232,9 +258,11 @@ export function player({ gainValue, start, end, failure, drained }) {
     }
     if (pktGen > activeGen) {
       activeGen = pktGen;
+      turnAudioComplete = false;
     }
-    if (packet.turn) {
+    if (packet.turn && packet.turn !== activeTurn) {
       activeTurn = packet.turn;
+      turnAudioComplete = false;
     }
     const segId = packet.segment_id || packet.step_id || "";
     const pktIdx = packet.packet_index ?? (packet.encoding === "file" ? 1 : -1);
@@ -264,9 +292,25 @@ export function player({ gainValue, start, end, failure, drained }) {
     count++;
     const settled = () => {
       if (token === epoch && --count === 0) {
-        if (current?.segment_id) completedSegments.add(current.segment_id);
-        current = null;
-        drained();
+        lastPlaybackEndedAt = performance.now();
+        const curKey = current?.segment_id || current?.step_id || "";
+        const curMeta = curKey ? segmentMeta.get(curKey) : null;
+        // REGLA CRÍTICA DE STREAMING PCM:
+        // Jamás marcar un segmento streaming como completado solo porque un chunk de 100 ms terminó antes de llegar el siguiente.
+        // Solo cerramos `completedSegments` si el servidor confirmó `audio_segment_complete` (meta.isComplete) o `encoding === "file"`.
+        if (curKey && curMeta?.isComplete) {
+          completedSegments.add(curKey);
+          if (current) end("fin", current);
+          current = null;
+        } else if (turnAudioComplete) {
+          if (curKey) completedSegments.add(curKey);
+          if (current) end("fin", current);
+          current = null;
+        }
+        // Solo avisar fin de turno si el servidor ya terminó de enviar el audio del turno (`turnAudioComplete`)
+        if (turnAudioComplete) {
+          drained();
+        }
       }
     };
     chain = chain.then(async () => {
@@ -278,7 +322,8 @@ export function player({ gainValue, start, end, failure, drained }) {
       const source = ctx.createBufferSource();
       source.buffer = buffer;
       source.connect(gain);
-      const when = Math.max(ctx.currentTime + 0.025, cursor);
+      // Pequeño colchón anti-jitter (45 ms) para evitar microcortes en streaming PCM16 de Fish Audio
+      const when = Math.max(ctx.currentTime + 0.045, cursor);
       cursor = when + buffer.duration;
 
       const segKey = packet.segment_id || packet.step_id || "";
@@ -337,8 +382,13 @@ export function player({ gainValue, start, end, failure, drained }) {
         sources.delete(source);
         source.disconnect();
         if (count === 1 && token === epoch && current) {
-          if (current.segment_id) completedSegments.add(current.segment_id);
-          end("fin", current);
+          const ck = current.segment_id || current.step_id || "";
+          const cm = ck ? segmentMeta.get(ck) : null;
+          // Jamás agregar `ck` a `completedSegments` mientras sigan llegando paquetes PCM del mismo segmento
+          if (cm?.isComplete || turnAudioComplete) {
+            if (ck) completedSegments.add(ck);
+            end("fin", current);
+          }
         }
         settled();
       };
@@ -397,6 +447,8 @@ export function player({ gainValue, start, end, failure, drained }) {
     unlock,
     enqueue,
     markSegmentComplete,
+    markTurnAudioComplete,
+    recentlyPlayed,
     getPlaybackClock,
     playSample,
     togglePause,

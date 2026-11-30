@@ -50,6 +50,7 @@ from .cognitive.math_repr import represent
 from .cognitive.pedagogy import classify_pedagogy
 from .cognitive.sipe import process_tool_result
 from .cognitive.task_orchestrator import execute_task_plan, plan_composite_task
+from .cognitive.usse import NarrationMode, audit_scientific_integrity, detect_narration_mode, usse
 from .cognitive.validation import audit_llm_response
 from .cognitive.verbal import validate_speech_text
 from .config import Fault
@@ -66,25 +67,44 @@ async def _safe_represent(
     *,
     context_mode: str = "general",
     lang: str = "es",
+    detailed: bool = False,
 ) -> dict:
-    """Renderiza LaTeX->MathML y canal verbal contextual con aislamiento estricto de fallos."""
+    """Renderiza LaTeX->MathML (KaTeX + SRE) y canal verbal USSE con aislamiento estricto de fallos."""
     try:
-        rendered = await represent(body, spoken_override=spoken_override)
-        # Re-validar el canal verbal respetando contexto (código vs matemáticas) e idioma
-        clean_speech, _ = validate_speech_text(
-            spoken_override if spoken_override is not None else body,
-            context_mode=context_mode,
+        rendered = await represent(body, spoken_override=spoken_override, lang=lang, detailed=detailed)
+        # Re-validar el canal verbal a través de USSE respetando modo Natural vs Matemático Exacto
+        u_res = usse.process(
+            spoken_override if spoken_override is not None else (rendered.get("spoken") or body),
+            channel=MessageChannel.SPEECH_CONTENT,
+            provider=tts_manager.active_provider or "fish",
             lang=lang,
+            context_mode=context_mode,
+            detailed=detailed,
+            turn_id=turn,
+            segment_id=f"{turn}-repr",
+            record_trace=False,
         )
-        rendered["spoken"] = clean_speech
+        rendered["spoken"] = u_res.speech_text
+        rendered["speech_text"] = u_res.speech_text
         return rendered
     except Exception as exc:
         record(turn, "matematicas", 0, "error", f"{type(exc).__name__}: {str(exc)[:140]}")
-        clean_speech, _ = validate_speech_text(spoken_override or body, context_mode=context_mode, lang=lang)
+        u_res = usse.process(
+            spoken_override or body,
+            channel=MessageChannel.SPEECH_CONTENT,
+            provider=tts_manager.active_provider or "fish",
+            lang=lang,
+            context_mode=context_mode,
+            detailed=detailed,
+            turn_id=turn,
+            segment_id=f"{turn}-repr-fb",
+            record_trace=False,
+        )
         return {
             "source": body,
             "parts": [{"text": body}],
-            "spoken": clean_speech,
+            "spoken": u_res.speech_text,
+            "speech_text": u_res.speech_text,
             "equations": [],
             "warning": "",
         }
@@ -435,26 +455,28 @@ class Session:
                     raw_chan = MessageChannel(raw_chan)
                 except ValueError:
                     raw_chan = MessageChannel.INTERNAL_LOG
-            reading = item["spoken"] if detailed else item["brief"]
-            if not reading or item.get("warning"):
-                continue
-            env = ChannelEnvelope(
-                channel=raw_chan,
-                payload=reading,
-                turn_id=self.turn,
-                execution_id=str(item.get("id") or ""),
-            )
-            authorized_reading = authorize_for_tts(env, full_precision=False)
-            if not authorized_reading:
-                record(self.turn, "tts_channel_guard", 0, "blocked", f"channel={raw_chan.value}")
-                continue
             item_lang = item.get("language") or lang
             item_ctx = item.get("context_mode") or context_mode
-            clean_reading, _ = reformulate_speech_segment(
-                authorized_reading, context_mode=item_ctx, lang=item_lang, detailed=detailed
-            )
-            if not clean_reading:
+            item_detailed = bool(item.get("detailed", detailed))
+            reading = item.get("spoken") if item_detailed else (item.get("brief") or item.get("spoken"))
+            if not reading or item.get("warning"):
                 continue
+            # Compuerta única USSE (autoriza canal SPEECH_CONTENT + SRE + normalización + 7 filtros)
+            usse_res = usse.process(
+                reading,
+                channel=raw_chan,
+                provider=tts_manager.active_provider or "fish",
+                lang=item_lang,
+                context_mode=item_ctx,
+                detailed=item_detailed,
+                turn_id=self.turn,
+                segment_id=str(item.get("id") or f"{response_id}-{segment_order + 1}"),
+                record_trace=False,
+            )
+            if not usse_res.passed or not usse_res.speech_text:
+                record(self.turn, "tts_channel_guard", usse_res.latency_ms, "blocked", f"channel={raw_chan.value}")
+                continue
+            clean_reading = usse_res.speech_text
             norm_key = re.sub(r"\s+", " ", clean_reading.strip().lower())
             if norm_key in seen_text_keys:
                 continue
@@ -478,7 +500,7 @@ class Session:
                             turn_started=self.started,
                             lang=item_lang,
                             context_mode=item_ctx,
-                            detailed=detailed,
+                            detailed=item_detailed,
                             segment_prefix=response_id,
                             base_order=segment_order,
                             sync_meta=sync_meta,
@@ -1249,12 +1271,19 @@ class Session:
                         asyncio.to_thread(infer_dynamic_viz_from_question, text)
                     )
 
-                # Determinar herramientas relevantes ANTES de habilitar streaming especulativo:
-                # si hay herramientas disponibles, NO hacemos streaming vocal especulativo en la Ronda 1
-                # (esto impide anunciar «Permítame obtener…» y quedar en silencio tras ejecutar herramientas).
+                # Determinar modo de narración (Modo Natural vs Modo Matemático Exacto) y si procede streaming especulativo
+                narration_mode = detect_narration_mode(text, detailed=self.detail)
+                turn_exact_math = narration_mode == NarrationMode.EXACT_MATH
+                scientific_guard_topic = bool(re.search(
+                    r"\b(campo\s+phi|campo\s+fi|gravedad|renormaliz|singularidad|materia\s+oscura|ecuaci[oó]n|lagrangian|tensor|cu[aá]ntic|relatividad|schr[öo]dinger|alembert|hamilton|einstein|integral|derivada|matriz|simulaci[oó]n)\b",
+                    text,
+                    re.I,
+                ))
                 tool_decls = tool_registry.declarations_for_query(text, session=self)
-                live_stream_speech = speak and (not plan.needs_cards) and (not plan.is_code) and (not tool_decls)
-                progressive_voz_stream = speak and plan.needs_cards and (not plan.is_code) and (not tool_decls)
+                # No hacer streaming vocal especulativo en consultas con herramientas o física/matemáticas complejas:
+                # garantiza que la respuesta completa pase por la Guardia Científica (Sec. 16) + KaTeX/SRE + USSE antes de hablar.
+                live_stream_speech = speak and (not plan.needs_cards) and (not plan.is_code) and (not tool_decls) and (not scientific_guard_topic) and (not turn_exact_math)
+                progressive_voz_stream = False
                 voz_stream_started = False
                 voz_stream_closed = False
                 voz_stream_buf = ""
@@ -1420,7 +1449,7 @@ class Session:
                                     if ready_piece_clean:
                                         speech_chunk_idx += 1
                                         queue.put_nowait({
-                                            "id": f"{self.turn}-1",
+                                            "id": f"{self.turn}-live-{speech_chunk_idx}",
                                             "step_id": f"{self.turn}-1",
                                             "spoken": ready_piece_clean,
                                             "brief": ready_piece_clean,
@@ -1439,7 +1468,7 @@ class Session:
                     if rem_clean:
                         speech_chunk_idx += 1
                         queue.put_nowait({
-                            "id": f"{self.turn}-1",
+                            "id": f"{self.turn}-live-{speech_chunk_idx}",
                             "step_id": f"{self.turn}-1",
                             "spoken": _close_dangling_math(rem_clean),
                             "brief": _close_dangling_math(rem_clean),
@@ -1660,6 +1689,16 @@ class Session:
                         record(self.turn, "action_verification_guard", 0, "warn", "blocked_unverified_sim_claim")
                         full_no_viz += "\n\n*(Nota técnica: esta simulación todavía no fue ejecutada en el laboratorio; pídelo explícitamente indicando el modelo físico para construirla.)*"
 
+                # Guardia de Integridad Científica (Sección 16): jamás afirmar simulaciones ejecutadas ni demostraciones
+                # de renormalización/eliminación de singularidades sin herramienta de cálculo o simulación real.
+                full_no_viz, sci_violations = audit_scientific_integrity(
+                    full_no_viz,
+                    executed_tools=executed_tools_in_turn,
+                    has_real_simulation=bool(meta.get("lab_spec")),
+                )
+                if sci_violations:
+                    record(self.turn, "scientific_integrity_guard", 0, "warn", ",".join(sci_violations))
+
                 # 2) Separar representación verbal (<<<VOZ>>>) y científica formal (<<<PIZARRA>>>)
                 #    y limpiar SIEMPRE marcadores internos [[EXPR:...]] / [[PASO:...]] del canal visible y del historial.
                 explicit_voz, full_clean_markdown = extract_dual_channels(full_no_viz)
@@ -1686,7 +1725,11 @@ class Session:
                     for idx, sc in enumerate(semantic_cards, start=1):
                         with timing(self.turn, "matematicas"):
                             rendered = await _safe_represent(
-                                sc["content"], turn=self.turn, context_mode=ctx_mode, lang=lang
+                                sc["content"],
+                                turn=self.turn,
+                                context_mode=ctx_mode,
+                                lang=lang,
+                                detailed=turn_exact_math,
                             )
                         step_id = f"{self.turn}-{idx}"
                         # Asignar IDs estables únicos a cada ecuación de bloque dentro de la tarjeta
@@ -1767,6 +1810,7 @@ class Session:
                                 "channel": MessageChannel.SPEECH_CONTENT,
                                 "language": lang,
                                 "context_mode": ctx_mode,
+                                "detailed": turn_exact_math,
                             })
                     else:
                         for st in rendered_steps:
@@ -1779,6 +1823,7 @@ class Session:
                                 "warning": st.get("warning", ""),
                                 "language": lang,
                                 "context_mode": ctx_mode,
+                                "detailed": turn_exact_math,
                             })
 
             # 4. Auditoría dimensional selectiva (omitir en conversación cotidiana, filosofía o programación)
@@ -1872,6 +1917,7 @@ class Session:
             if audio_job:
                 queue.put_nowait(None)
                 await audio_job
+                await self.send("turn_audio_complete", played_segments=list(self.played_segments))
             await self.emit_state("listo")
             await self.send("done", played_segments=list(self.played_segments))
         except asyncio.CancelledError:

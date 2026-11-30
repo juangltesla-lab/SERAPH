@@ -928,9 +928,28 @@ def _verbalize_inline_code(code_token: str, *, context_mode: str = "general", la
     if re.fullmatch(r"\.[A-Za-z0-9]{1,6}", tok):
         ext = tok[1:]
         return f"punto {ext}" if lang == "es" else (f"dot {ext}" if lang == "en" else f"point {ext}")
-    # Si contiene comandos LaTeX explícitos (\frac, \sqrt, etc.) y NO es código, usar conversor matemático
-    if "\\" in tok and context_mode != "code":
-        return latex_to_natural_spanish(tok)
+    # Si contiene comandos LaTeX explícitos (\frac, \sqrt, etc.) o símbolos matemáticos Unicode y NO es código, verbalizar matemáticamente
+    if context_mode != "code" and ("\\" in tok or any(ch in tok for ch in "∇∂□◻∫∑∏√∞±≈≠≤≥ℏαβγδεζηθλμνξπρστφϕψωΦΨΩΛΣΓΔ")):
+        u_map = {
+            "∇": " nabla ", "∂": " derivada parcial ", "□": " operador de Alembert ", "◻": " operador de Alembert ",
+            "∫": " integral ", "∑": " sumatoria ", "∏": " productoria ", "√": " raíz cuadrada de ",
+            "∞": " infinito ", "±": " más o menos ", "≈": " aproximadamente igual a ", "≠": " distinto de ",
+            "≤": " menor o igual que ", "≥": " mayor o igual que ", "ℏ": " hache barra ",
+            "α": " alfa ", "β": " beta ", "γ": " gamma ", "δ": " delta ", "ε": " épsilon ",
+            "ζ": " zeta ", "η": " eta ", "θ": " teta ", "λ": " lamda ", "μ": " mu ", "ν": " nu ",
+            "ξ": " ksi ", "π": " pi ", "ρ": " ro ", "σ": " sigma ", "τ": " tau ", "φ": " fi ", "ϕ": " fi ",
+            "ψ": " psí ", "ω": " omega ", "Φ": " fi mayúscula ", "Ψ": " psí mayúscula ", "Ω": " omega mayúscula ",
+            "Λ": " lamda mayúscula ", "Σ": " sigma mayúscula ", "Γ": " gamma mayúscula ", "Δ": " delta mayúscula ",
+        }
+        if "\\" in tok:
+            return latex_to_natural_spanish(tok)
+        sp = tok
+        for sym, word in u_map.items():
+            if sym in sp:
+                sp = sp.replace(sym, word)
+        sp = sp.replace("^", " elevado a ").replace("_", " sub ").replace("*", " por ").replace("/", " entre ").replace("=", " igual a ")
+        sp = re.sub(r"[{}[\]<>`]", " ", sp)
+        return re.sub(r"\s{2,}", " ", sp).strip()
     # Variable sola en programación (evitar que N se lea 'norte' o i como unidad imaginaria)
     if len(tok) == 1 and tok.isalpha():
         if lang == "es":
@@ -1023,14 +1042,14 @@ def _spoken_for_math_checked(latex_body: str, *, detailed: bool, lang: str, is_d
         return ""
     if is_display and not detailed and len(clean_body) >= 58:
         if lang == "en":
-            return "the full equation shown on screen"
+            return "the mathematical relation displayed on the board"
         if lang == "fr":
-            return "l'équation complète affichée à l'écran"
-        return "la expresión completa que tienes en pantalla"
+            return "la relation mathématique affichée au tableau"
+        return "la relación matemática desarrollada en la pizarra"
     if lang == "es":
         spoken, unknown = latex_to_natural_spanish_checked(clean_body)
         if unknown:
-            return "la expresión simbólica mostrada en pantalla (contiene notación sin lectura verbal directa)"
+            return "la expresión simbólica desplegada en pantalla"
         return spoken
     return re.sub(r"\\[A-Za-z]+|[{}^_]", " ", clean_body).strip()
 

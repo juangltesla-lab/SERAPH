@@ -1822,6 +1822,47 @@ async def web_inspect_endpoint(body: WebInspectBody, request: Request):
     return await inspect_public_url(request.app.state.providers.http, body.url)
 
 
+class SpeechQABody(BaseModel):
+    text: str = Field(min_length=1, max_length=2500)
+    provider: str = Field(default="fish", pattern=r"^(fish|piper|google|local|windows)$")
+    mode: str = Field(default="natural", pattern=r"^(natural|exact_math)$")
+    lang: str = Field(default="es", pattern=r"^(es|en|fr)$")
+    run_tts: bool = True
+    run_stt: bool = True
+
+
+@app.get("/api/speech/diagnostics")
+def speech_diagnostics(limit: int = 25):
+    from .cognitive.phonetic_dict import all_phonetic_entries
+    from .cognitive.usse import get_recent_speech_traces
+
+    return {
+        "ok": True,
+        "engine": "USSE (KaTeX + Speech Rule Engine + Phonetic Adapters)",
+        "active_provider": tts_manager.active_provider,
+        "provider_order": tts_manager.provider_order(),
+        "fish_model": config.FISH_MODEL,
+        "fish_reference_id": config.FISH_REFERENCE_ID,
+        "phonetic_entries_count": len(all_phonetic_entries()),
+        "traces": get_recent_speech_traces(limit=limit),
+    }
+
+
+@app.post("/api/speech/qa")
+async def speech_qa_endpoint(body: SpeechQABody, request: Request):
+    from .cognitive.speech_qa import run_speech_qa
+
+    return await run_speech_qa(
+        request.app.state.providers,
+        body.text,
+        provider=body.provider,
+        mode=body.mode,
+        lang=body.lang,
+        run_tts=body.run_tts,
+        run_stt=body.run_stt,
+    )
+
+
 # ==============================================================================
 # WEBSOCKET PRINCIPAL
 # ==============================================================================

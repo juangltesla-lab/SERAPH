@@ -1043,6 +1043,9 @@ function connect() {
     if (m.type === "audio_segment_complete" && m.segment_id) {
       output.markSegmentComplete(m.segment_id);
     }
+    if (m.type === "turn_audio_complete") {
+      output.markTurnAudioComplete?.();
+    }
     if (m.type === "audio") {
       hasAudioInIntervention = true;
       setLifecycle("preparacion_audio");
@@ -1050,6 +1053,7 @@ function connect() {
     }
     if (m.type === "done") {
       busy = false;
+      output.markTurnAudioComplete?.();
       if (!output.pending()) {
         idle();
         if (hasAudioInIntervention && !output.isPaused() && !subtitleTextOnlyMode) {
@@ -1122,7 +1126,7 @@ async function openMic() {
   const started = performance.now();
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw Error("Este navegador necesita HTTPS o localhost para acceder al micrófono.");
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true }, video: false });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
     if (!ready) throw Error("Se perdió la conexión.");
     inputCtx = new AudioContext({ sampleRate: 16000 });
     if (inputCtx.sampleRate !== 16000) throw Error("Este navegador no admite entrada a 16 kHz.");
@@ -1132,6 +1136,11 @@ async function openMic() {
     inputNode.connect(inputCtx.destination);
     inputNode.port.onmessage = ({ data }) => {
       if (!ready || !micReady) return;
+      // Compuerta anti-eco acústico: mientras SERAPH reproduce audio (más 400 ms de cola acústica),
+      // no enviar la propia voz de los parlantes al VAD del servidor para evitar auto-interrupciones.
+      if (output.recentlyPlayed?.(400) || (output.pending() && !output.isPaused())) {
+        return;
+      }
       if (socket.bufferedAmount > 131072) {
         control("mic_off"); releaseMic(); showSystemToast("El audio se retrasó. Volvé a activar el micrófono.", "warn"); return;
       }

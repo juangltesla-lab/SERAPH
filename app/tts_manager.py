@@ -101,7 +101,13 @@ def google_tts_status() -> dict:
     }
 
 
-async def synthesize_google_tts(http: httpx.AsyncClient, text: str, voice_name: str | None = None) -> bytes:
+async def synthesize_google_tts(
+    http: httpx.AsyncClient,
+    text: str,
+    voice_name: str | None = None,
+    *,
+    is_ssml: bool = False,
+) -> bytes:
     """Sintetiza con Google Cloud Text-to-Speech (Chirp3-HD masculino, LINEAR16 WAV 24 kHz)."""
     key = config.GOOGLE_TTS_KEY
     if not key:
@@ -109,7 +115,7 @@ async def synthesize_google_tts(http: httpx.AsyncClient, text: str, voice_name: 
     chosen_voice = voice_name or config.GOOGLE_TTS_VOICE
     lang_code = "-".join(chosen_voice.split("-")[:2]) if "-" in chosen_voice else "es-US"
     payload = {
-        "input": {"text": text},
+        "input": {"ssml": text} if is_ssml else {"text": text},
         "voice": {"languageCode": lang_code, "name": chosen_voice},
         "audioConfig": {"audioEncoding": "LINEAR16", "sampleRateHertz": 24000},
     }
@@ -218,10 +224,32 @@ class TTSManager:
 
     async def _stream_fish_with_retry(self, providers: Providers, text: str) -> AsyncIterator[dict]:
         attempts = 1 + config.TTS_MAX_RETRIES
+        streaming_enabled = os.getenv("SERAPH_TTS_STREAMING", "1").strip() not in {"0", "false", "no"}
         last_exc: Fault | None = None
         for attempt in range(attempts):
             yielded = False
             try:
+                if not streaming_enabled:
+                    # Modo diagnóstico sin streaming: acumula el PCM completo de la oración en un WAV único
+                    pcm_all = bytearray()
+                    async with aclosing(fish_pcm(providers.http, text, config.TTS.key)) as stream:
+                        async for block in stream:
+                            pcm_all.extend(block)
+                    buf = io.BytesIO()
+                    with wave.open(buf, "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(SAMPLE_RATE)
+                        wf.writeframes(bytes(pcm_all))
+                    self._mark_healthy("fish")
+                    yield {
+                        "encoding": "file",
+                        "sample_rate": SAMPLE_RATE,
+                        "provider": "fish",
+                        "voice": config.FISH_REFERENCE_ID,
+                        "data": base64.b64encode(buf.getvalue()).decode("ascii"),
+                    }
+                    return
                 async with aclosing(fish_pcm(providers.http, text, config.TTS.key)) as stream:
                     async for block in stream:
                         yielded = True
@@ -252,14 +280,19 @@ class TTSManager:
         return self.preferred_google_voice
 
     async def stream_sentence(self, providers: Providers, text: str, *, lang: str = "es") -> AsyncIterator[dict]:
-        """Sintetiza UNA oración/segmento completo con un único proveedor compatible con el idioma."""
+        """Sintetiza UNA oración/segmento completo con adaptación fonética por proveedor."""
+        from .cognitive.phonetic_dict import apply_phonetic_adaptation
+
+        plain_text, _ = apply_phonetic_adaptation(text, provider="fish", lang=lang)
+        plain_text = plain_text or text
+
         if config.TTS.kind == "windows":
-            audio = await providers.speech(text)
+            audio = await providers.speech(plain_text)
             yield {"encoding": "file", "provider": "windows", "voice": "os-local", "language": lang, "data": base64.b64encode(audio).decode("ascii")}
             return
 
         if config.TTS.kind == "compatible":
-            audio = await providers.speech(text)
+            audio = await providers.speech(plain_text)
             yield {"encoding": "file", "provider": "compatible", "voice": config.VOICE, "language": lang, "data": base64.b64encode(audio).decode("ascii")}
             return
 
@@ -280,7 +313,7 @@ class TTSManager:
                     continue
                 yielded = False
                 try:
-                    async for pkt in self._stream_fish_with_retry(providers, text):
+                    async for pkt in self._stream_fish_with_retry(providers, plain_text):
                         yielded = True
                         pkt["language"] = lang
                         self.active_provider = "fish"
@@ -306,7 +339,12 @@ class TTSManager:
                     continue
                 try:
                     g_voice = self.google_voice_for_lang(lang)
-                    wav = await synthesize_google_tts(providers.http, text, g_voice)
+                    # Chirp3-HD acepta texto plano; para voces estándar/Wavenet/Neural2 puede usarse SSML IPA
+                    use_ssml = ("Chirp3" not in g_voice) and (lang == "es")
+                    g_text, _ = apply_phonetic_adaptation(
+                        text, provider=("google_ssml" if use_ssml else "fish"), lang=lang
+                    )
+                    wav = await synthesize_google_tts(providers.http, g_text or plain_text, g_voice, is_ssml=use_ssml)
                     self._mark_healthy("google")
                     self.active_provider = "google"
                     pkt = {
@@ -333,7 +371,7 @@ class TTSManager:
                 if not ok:
                     continue
                 try:
-                    wav = await asyncio.to_thread(_synthesize_piper_wav, text)
+                    wav = await asyncio.to_thread(_synthesize_piper_wav, plain_text)
                     self._mark_healthy("piper")
                     self.active_provider = "piper"
                     pkt = {
@@ -353,7 +391,7 @@ class TTSManager:
 
             if provider == "local_os":
                 try:
-                    wav = await providers.local_speech(text)
+                    wav = await providers.local_speech(plain_text)
                     self.active_provider = "local"
                     pkt = {
                         "encoding": "file",

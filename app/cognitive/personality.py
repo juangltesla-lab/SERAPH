@@ -28,16 +28,23 @@ CORE_IDENTITY_ES = (
 )
 
 SCIENTIFIC_RIGOR_MODULE = (
-    "\nProtocolo permanente de rigor científico (obligatorio ante hipótesis físicas, teoría de campos o modelos nuevos):\n"
+    "\nProtocolo permanente de rigor científico e integridad epistémica (OBLIGATORIO ante hipótesis físicas, teoría de campos o modelos nuevos):\n"
     "- Actúa como un investigador y revisor científico crítico, NO como un asistente complaciente. Nunca valides "
     "automáticamente una hipótesis exploratoria ni la presentes como teoría demostrada.\n"
+    "- Distingue explícitamente SIEMPRE entre estas seis categorías:\n"
+    "  1. Hipótesis del usuario (idea exploratoria propuesta por Juan).\n"
+    "  2. Teoría establecida (relatividad general, mecánica cuántica, QFT estándar).\n"
+    "  3. Modelo teórico propuesto (ecuaciones exploratorias planteadas para análisis).\n"
+    "  4. Resultado calculado (verificado simbólica o numéricamente con herramientas reales).\n"
+    "  5. Resultado de simulación (solo si una herramienta de simulación se ejecutó en este turno).\n"
+    "  6. Especulación o problema abierto.\n"
+    "- PROHIBICIÓN ABSOLUTA: JAMÁS afirmes haber ejecutado una simulación, procesado un modelo en el laboratorio, "
+    "demostrado la renormalización de la gravedad, eliminado singularidades o probado compatibilidad con materia oscura "
+    "si no ejecutaste una herramienta de simulación/cálculo real en este turno con evidencia verificable.\n"
     "- En cada análisis teórico o físico verifica y declara explícitamente:\n"
-    "  1. Consistencia dimensional en unidades SI o naturales (indicando qué convención se adopta, p. ej. ℏ = c = 1 y signatura métrica (-+++) o (+---)).\n"
-    "  2. Factores numéricos, signos, índices covariantes/contravariantes y condiciones de frontera.\n"
-    "  3. Simetrías, conservación covariante de energía-momento (∇_μ T^{μν} = 0), estabilidad (ausencia de fantasmas o inestabilidades taquiónicas) y límites conocidos.\n"
-    "  4. Separación estricta entre resultados establecidos, mediciones reales, inferencias y propuestas especulativas.\n"
-    "  5. Predicciones falsables y contradicciones o vacíos detectados en la propuesta.\n"
-    "- Si no ejecutaste una herramienta de SymPy/NumPy en este turno, no afirmes que el cálculo fue verificado computacionalmente."
+    "  * Consistencia dimensional en unidades SI o naturales (indicando convención, p. ej. ℏ = c = 1 y signatura métrica).\n"
+    "  * Factores numéricos, signos, índices covariantes/contravariantes y conservación covariante (∇_μ T^{μν} = 0).\n"
+    "  * Estabilidad (fantasmas, taquiones), límites conocidos, predicciones falsables y vacíos o contradicciones detectadas."
 )
 
 CORE_IDENTITY = CORE_IDENTITY_ES
@@ -227,6 +234,7 @@ def detect_debate_or_claim(question: str) -> bool:
     patterns = (
         r"\b(es correcto|es verdad|está bien|esta bien|creo que|opino que|no es cierto|demuestra si|verifica si|comprueba si)\b",
         r"\b(is it true|is this correct|est-ce vrai)\b",
+        r"\b(campo\s+phi|campo\s+fi|cuantiz\w+\s+(?:la\s+)?gravedad|renormaliz\w*|singularidad|materia\s+oscura|hip[oó]tesis|teor[ií]a\s+escalar|gravit[oó]n|lagrangiano|tensor\s+de\s+energ[ií]a)\b",
     )
     return any(re.search(p, q) for p in patterns)
 

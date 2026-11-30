@@ -70,9 +70,28 @@ def fish_error(code: int) -> Fault:
     return fault
 
 
-async def fish_pcm(http: httpx.AsyncClient, text: str, key: str):
+async def fish_pcm(
+    http: httpx.AsyncClient,
+    text: str,
+    key: str,
+    *,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    chunk_length: int = 250,
+    normalize: bool = True,
+):
     if not key:
         raise Fault("Configurá FISH_API_KEY en el servidor para usar Fish Audio.")
+    eff_temp = (
+        float(temperature)
+        if temperature is not None
+        else float(os.getenv("FISH_TEMPERATURE", "0.35"))
+    )
+    eff_top_p = (
+        float(top_p)
+        if top_p is not None
+        else float(os.getenv("FISH_TOP_P", "0.75"))
+    )
     headers = {"Authorization": f"Bearer {key}", "model": config.FISH_MODEL}
     payload = {
         "text": text,
@@ -80,6 +99,10 @@ async def fish_pcm(http: httpx.AsyncClient, text: str, key: str):
         "format": "pcm",
         "sample_rate": SAMPLE_RATE,
         "latency": "balanced",
+        "normalize": bool(normalize),
+        "temperature": max(0.1, min(1.0, eff_temp)),
+        "top_p": max(0.1, min(1.0, eff_top_p)),
+        "chunk_length": max(100, min(300, int(chunk_length))),
     }
     try:
         async with http.stream(
