@@ -3115,8 +3115,16 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
           // Selector independiente de detectores SPHEREx D1–D6 + pares simultáneos + deslizador 102 canales LVF (FASE 7 · Sec. 17)
           const detStrip = el("div", undefined, "kronox-det-strip");
           detStrip.id = "seraph-kronox-detectors";
-          const availBandNames = cube.band_names || [];
-          const findBandIdxForDet = (detCode) => availBandNames.findIndex((bn) => String(bn).toUpperCase().startsWith(detCode));
+          const availWaves = (cube.wavelengths_um || []).map(Number);
+          const findBandIdxForDet = (detCode) => {
+            const spec = SPHEREX_LVF_BANDS.find((x) => x.det === detCode);
+            if (!spec) return -1;
+            const inRange = [];
+            availWaves.forEach((w, idx) => {
+              if (Number.isFinite(w) && w >= spec.wMin - 0.02 && w <= spec.wMax + 0.02) inRange.push(idx);
+            });
+            return inRange.length ? inRange[Math.floor(inRange.length / 2)] : -1;
+          };
           for (const dInfo of SPHEREX_LVF_BANDS) {
             const bIdx = findBandIdxForDet(dInfo.det);
             const hasDet = bIdx >= 0;

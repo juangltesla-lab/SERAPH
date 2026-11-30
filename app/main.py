@@ -771,7 +771,7 @@ async def get_observability_metrics():
         "stages": snap.get("stages", {}),
         "tts_guard_blocks": sum(1 for r in recent if r.get("stage") == "tts_channel_guard"),
         "autonomous_recoveries": sum(1 for r in recent if r.get("stage") == "autonomous_recovery"),
-        "astro_services": get_astro_services_health(),
+        "astro_services": astro_cache_stats(),
         "total_recorded_events": len(recent),
     }
 
