@@ -1,0 +1,76 @@
+<mujoco model="SERAPH banco cuadrupedo">
+  <compiler angle="degree"/>
+  <option timestep="0.005" integrator="implicitfast" gravity="0 0 -9.81"/>
+  <visual><global offwidth="400" offheight="300"/><headlight ambient=".4 .4 .4"/></visual>
+  <default>
+    <joint damping=".05" armature=".003" axis="0 1 0"/>
+    <geom friction="1.15 .02 .002" density="650" rgba=".69 .43 .23 1"/>
+    <position kp="9" kv=".45" forcerange="-3 3"/>
+  </default>
+  <asset><texture type="skybox" builtin="gradient" rgb1=".12 .21 .28" rgb2=".34 .43 .47" width="64" height="384"/>
+    <texture name="grid" type="2d" builtin="checker" rgb1=".12 .19 .23" rgb2=".18 .26 .29" width="128" height="128"/>
+    <material name="floor" texture="grid" texrepeat="12 12" texuniform="true"/></asset>
+  <worldbody>
+    <light pos="0 -2 3" dir="0 .5 -1" diffuse=".9 .85 .78"/>
+    <geom name="floor" type="plane" size="3 3 .05" material="floor"/>
+    <geom name="barrier" type="box" pos="1.2 0 .17" size=".05 .36 .17" rgba=".82 .32 .18 1"/>
+    <geom name="beacon" type="sphere" pos=".8 -.7 .17" size=".045" rgba=".22 .83 .72 1"/>
+    <body name="base" pos="0 0 .22">
+      <freejoint name="root"/>
+      <geom type="box" size=".15 .082 .037" mass="1.0" rgba=".10 .29 .34 1"/>
+      <site name="imu" pos="0 0 0" size=".003"/>
+      <camera name="scene" mode="track" pos=".55 -.83 .41" xyaxes=".83 .55 0 -.21 .32 .92" fovy="54"/>
+      <body name="head" pos=".113 0 .063">
+        <joint name="neck" axis="0 0 1" range="-60 60"/>
+        <geom type="ellipsoid" size=".052 .064 .049" mass=".12" rgba=".62 .68 .67 1"/>
+        <geom name="lamp" type="sphere" pos=".044 0 .012" size=".019" mass=".005" rgba=".14 .25 .27 1"/>
+        <site name="range" pos=".065 0 .006" zaxis="1 0 0" size=".004"/>
+        <camera name="eye" pos=".066 0 .006" xyaxes="0 -1 0 0 0 1" fovy="68"/>
+      </body>
+      <body name="fl_thigh" pos="0.112 0.087 0">
+        <joint name="fl_hip" range="-75 55"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -.105" size=".014" mass=".08"/>
+        <body pos="0 0 -.105">
+          <joint name="fl_knee" range="0 120"/>
+          <geom type="capsule" fromto="0 0 0 0 0 -.105" size=".011" mass=".06"/>
+          <geom name="fl_foot" type="sphere" pos="0 0 -.105" size=".017" mass=".02" rgba=".13 .16 .19 1"/>
+        </body>
+      </body>
+      <body name="fr_thigh" pos="0.112 -0.087 0">
+        <joint name="fr_hip" range="-75 55"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -.105" size=".014" mass=".08"/>
+        <body pos="0 0 -.105">
+          <joint name="fr_knee" range="0 120"/>
+          <geom type="capsule" fromto="0 0 0 0 0 -.105" size=".011" mass=".06"/>
+          <geom name="fr_foot" type="sphere" pos="0 0 -.105" size=".017" mass=".02" rgba=".13 .16 .19 1"/>
+        </body>
+      </body>
+      <body name="rl_thigh" pos="-0.112 0.087 0">
+        <joint name="rl_hip" range="-75 55"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -.105" size=".014" mass=".08"/>
+        <body pos="0 0 -.105">
+          <joint name="rl_knee" range="0 120"/>
+          <geom type="capsule" fromto="0 0 0 0 0 -.105" size=".011" mass=".06"/>
+          <geom name="rl_foot" type="sphere" pos="0 0 -.105" size=".017" mass=".02" rgba=".13 .16 .19 1"/>
+        </body>
+      </body>
+      <body name="rr_thigh" pos="-0.112 -0.087 0">
+        <joint name="rr_hip" range="-75 55"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -.105" size=".014" mass=".08"/>
+        <body pos="0 0 -.105">
+          <joint name="rr_knee" range="0 120"/>
+          <geom type="capsule" fromto="0 0 0 0 0 -.105" size=".011" mass=".06"/>
+          <geom name="rr_foot" type="sphere" pos="0 0 -.105" size=".017" mass=".02" rgba=".13 .16 .19 1"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position joint="fl_hip"/><position joint="fl_knee"/>
+    <position joint="fr_hip"/><position joint="fr_knee"/>
+    <position joint="rl_hip"/><position joint="rl_knee"/>
+    <position joint="rr_hip"/><position joint="rr_knee"/>
+    <position joint="neck" kp="2" kv=".12" forcerange="-.6 .6"/>
+  </actuator>
+  <sensor><rangefinder site="range" name="range"/><gyro name="gyro" site="imu"/><accelerometer name="accel" site="imu"/></sensor>
+</mujoco>

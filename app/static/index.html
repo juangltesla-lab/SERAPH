@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="es-CO">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="theme-color" content="#071016">
+<title>SERAPH</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+<script type="module" src="/static/app.js"></script>
+</head>
+<body data-mode="entity" class="booting">
+<a class="skip" href="#viewport">Ir a SERAPH</a>
+
+<!-- Pantalla de arranque embebida (progresión real de subsistemas sobre la escena 3D única) -->
+<div id="boot-screen" class="boot-screen" role="status" aria-live="polite">
+  <div class="boot-content">
+    <div class="boot-brand">SERAPH</div>
+    <p class="boot-sub">SERAPH DROID — Scientific Intelligence System</p>
+    <ul id="boot-list" class="boot-list" aria-label="Estado de inicialización"></ul>
+  </div>
+</div>
+
+<!-- Encabezado minimalista de entidad residente + indicadores discretos de motor y voz -->
+<header class="topbar">
+  <div class="brand">
+    <span class="sigil" aria-hidden="true">◉</span>
+    <span class="brand-title">SERAPH</span>
+    <span class="brand-tagline">Scientific Intelligence System</span>
+  </div>
+  <div class="topbar-right">
+    <button id="pill-ai" type="button" class="engine-pill" data-status="gemini" title="Motor cognitivo activo (clic para configurar o diagnosticar)">
+      <i class="dot"></i><span id="pill-ai-text">Gemini</span>
+    </button>
+    <button id="pill-voice" type="button" class="engine-pill" data-status="fish" title="Motor de voz activo (clic para configurar o diagnosticar)">
+      <i class="dot"></i><span id="pill-voice-text">Fish</span>
+    </button>
+    <output id="state" data-state="reposo" aria-live="polite">Reposo</output>
+    <button id="core-info-btn" type="button" class="icon-pill" aria-expanded="false" aria-controls="core-popover" title="Subsistemas de los 9 anillos">◎ 9</button>
+    <div class="connection" title="Estado del servidor"><i id="led"></i><span id="connection">Conectando</span></div>
+  </div>
+</header>
+
+<!-- Panel desplegable de los 9 anillos cognitivos (oculto por defecto) -->
+<aside id="core-popover" class="core-popover" hidden aria-label="Subsistemas cognitivos de los nueve anillos">
+  <div class="popover-head">
+    <strong>Núcleo cognitivo · 9 anillos</strong>
+    <button id="core-close" type="button" class="mini-close" aria-label="Cerrar panel de anillos">✕</button>
+  </div>
+  <div id="ring-hud" class="ring-hud"></div>
+</aside>
+
+<!-- Avisos técnicos discretos (auto-desaparecen, nunca pasan por TTS) -->
+<div class="toasts">
+  <div id="alert" role="alert" hidden></div>
+  <div id="info-banner" role="status" hidden></div>
+  <div id="system-toasts" class="system-toasts" aria-live="polite"></div>
+</div>
+
+<!-- Área principal adaptativa de 4 modos (comparte UNA sola escena WebGL persistente) -->
+<main id="viewport" class="viewport" data-mode="entity" tabindex="-1">
+  <!-- Escena WebGL única persistente -->
+  <section id="entity-host" class="entity-host" aria-label="Entidad 3D SERAPH">
+    <canvas id="droid" role="img" aria-label="Entidad tridimensional SERAPH: ojo central cibernético y nueve anillos concéntricos en movimiento continuo."></canvas>
+    <p id="renderer-status" role="status" hidden></p>
+  </section>
+
+  <!-- Superposición minimalista del Modo Entidad (subtítulos sincronizados + entrada rápida) -->
+  <section id="entity-overlay" class="entity-overlay" aria-label="Interacción principal">
+    <p id="subtitle-bar" class="subtitle-bar" aria-live="polite" hidden></p>
+    <small id="mic-status" class="mic-status" role="status"></small>
+    <div id="composer-wrap" class="composer-wrap">
+      <form id="composer">
+        <label class="sr" for="question">Tu pregunta o comando</label>
+        <textarea id="question" rows="1" maxlength="4000" placeholder="Habla o escribe una pregunta, código o comando…" required></textarea>
+        <button id="send" type="submit" disabled>Enviar ↗</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Modo Pedagógico: 1 tarjeta principal enfocada por paso -->
+  <section id="pedagogy-view" class="workspace-pane pedagogy-view" aria-label="Modo pedagógico">
+    <div id="pedagogy-card-host" class="pedagogy-card-host"></div>
+  </section>
+
+  <!-- Modo Laboratorio: simulaciones contextuales deterministas y ecuaciones ampliadas -->
+  <section id="lab-view" class="workspace-pane lab-view" aria-label="Modo laboratorio">
+    <div id="lab-host" class="lab-host"></div>
+  </section>
+
+  <!-- Modo Memoria: conversaciones, tarjetas, simulaciones, perfil editable, aprendizaje y papelera -->
+  <section id="memory-view" class="workspace-pane memory-view" aria-label="Modo memoria">
+    <div class="memory-head">
+      <div>
+        <span class="eyebrow">SERAPH · MEMORIA</span>
+        <h2>Conversaciones, tarjetas, simulaciones y perfil</h2>
+      </div>
+      <div class="memory-search-wrap">
+        <label class="sr" for="memory-search">Buscar en memoria</label>
+        <input id="memory-search" type="search" placeholder="Buscar conversación, tarjeta o tema…">
+      </div>
+    </div>
+    <div class="memory-tabs" role="tablist">
+      <button type="button" class="mem-tab active" data-mem-tab="conversations" role="tab" aria-selected="true">Conversaciones</button>
+      <button type="button" class="mem-tab" data-mem-tab="cards" role="tab" aria-selected="false">Tarjetas</button>
+      <button type="button" class="mem-tab" data-mem-tab="simulations" role="tab" aria-selected="false">Simulaciones</button>
+      <button type="button" class="mem-tab" data-mem-tab="history" role="tab" aria-selected="false">Sesión</button>
+      <button type="button" class="mem-tab" data-mem-tab="profile" role="tab" aria-selected="false">Perfil de Juan</button>
+      <button type="button" class="mem-tab" data-mem-tab="learning" role="tab" aria-selected="false">Aprendizaje</button>
+      <button type="button" class="mem-tab" data-mem-tab="trash" role="tab" aria-selected="false">Papelera</button>
+    </div>
+    <div class="memory-panels">
+      <div id="mem-pane-conversations" class="mem-pane">
+        <div class="actions" style="margin-bottom:.5rem">
+          <button id="btn-new-conv" type="button" class="secondary">+ Nueva conversación</button>
+          <button id="btn-refresh-convs" type="button" class="ghost-btn">Actualizar</button>
+        </div>
+        <div id="memory-convs-list" class="memory-list"></div>
+      </div>
+      <div id="mem-pane-cards" class="mem-pane" hidden><div id="memory-cards-list" class="memory-list"></div></div>
+      <div id="mem-pane-simulations" class="mem-pane" hidden><div id="memory-sims-list" class="memory-list"></div></div>
+      <div id="mem-pane-history" class="mem-pane" hidden>
+        <div id="feed" role="log" aria-live="polite" aria-label="Conversación">
+          <p id="empty" class="hint">Tus intervenciones y respuestas de esta sesión aparecerán aquí.</p>
+        </div>
+      </div>
+      <div id="mem-pane-profile" class="mem-pane" hidden>
+        <div class="profile-grid">
+          <div>
+            <h3>Nota rápida de contexto</h3>
+            <label for="note" class="sr">Nota personal</label>
+            <textarea id="note" rows="3" maxlength="2000" placeholder="Tu nombre, intereses científicos, proyectos…" disabled></textarea>
+            <div class="actions"><button id="save" type="button" disabled>Guardar nota</button><button id="reload" type="button" class="secondary">Recargar</button></div>
+            <small id="saved" role="status"></small>
+          </div>
+          <div>
+            <h3>Perfil estructurado editable (hechos vs. inferencias)</h3>
+            <small>Editable en cualquier momento: formación académica, preferencias, inferencias pedagógicas y proyectos activos.</small>
+            <label for="structured-profile-json" class="sr">Perfil estructurado JSON</label>
+            <textarea id="structured-profile-json" rows="9" class="mono-area"></textarea>
+            <div class="actions">
+              <button id="save-structured-profile" type="button">Guardar perfil estructurado</button>
+              <button id="reload-structured-profile" type="button" class="secondary">Recargar</button>
+            </div>
+            <small id="structured-profile-status" role="status"></small>
+          </div>
+        </div>
+      </div>
+      <div id="mem-pane-learning" class="mem-pane" hidden><div id="learning"></div></div>
+      <div id="mem-pane-trash" class="mem-pane" hidden>
+        <small style="margin-bottom:.45rem">Elementos eliminados recuperables (conversaciones, tarjetas y simulaciones).</small>
+        <div id="memory-trash-list" class="memory-list"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- Panel deslizable: Cámara física bajo demanda -->
+<section id="sheet-camera" class="sheet" hidden aria-label="Cámara">
+  <div class="sheet-head"><h2>Cámara</h2><button type="button" class="secondary" data-close-sheet>Cerrar</button></div>
+  <div class="camera-grid">
+    <div>
+      <div class="preview"><video id="video" muted playsinline autoplay hidden></video><div id="viewfinder" aria-hidden="true"><span>◎</span></div><div id="track-marker" hidden aria-hidden="true"></div></div>
+      <p id="cam-state" role="status">Apagada</p>
+      <label class="check"><input id="track" type="checkbox"> Seguir movimiento</label>
+      <small id="tracking-status" role="status">Seguimiento local desactivado.</small>
+    </div>
+    <div class="fields">
+      <label for="camera-select">Dispositivo de vídeo</label>
+      <select id="camera-select"><option value="">Cámara predeterminada</option></select>
+      <div class="actions"><button id="cam" type="button">Encender cámara</button><button id="refresh-cameras" type="button" class="secondary">Buscar</button></div>
+      <form id="photo-form">
+        <label for="visual-question">Pregunta sobre la captura</label>
+        <input id="visual-question" maxlength="1500" value="¿Qué observás en esta imagen?" required>
+        <button id="capture" type="submit" disabled>Capturar y analizar</button>
+      </form>
+    </div>
+  </div>
+  <div id="vision" class="result" aria-live="polite" hidden></div>
+</section>
+
+<!-- Panel deslizable: Ajustes, Motor Cognitivo Híbrido, TTS y Diagnóstico Técnico -->
+<section id="sheet-settings" class="sheet" hidden aria-label="Ajustes y Diagnóstico">
+  <div class="sheet-head"><h2>Ajustes y Diagnóstico Técnico</h2><button type="button" class="secondary" data-close-sheet>Cerrar</button></div>
+  <div class="settings-body">
+    <!-- Motor cognitivo híbrido -->
+    <div class="settings-section">
+      <h3>Motor cognitivo híbrido (Gemini + Local)</h3>
+      <div class="fields">
+        <label for="ai-mode-select">Modo operativo
+          <select id="ai-mode-select">
+            <option value="auto">Automático (Gemini principal + respaldo local)</option>
+            <option value="local">Solo núcleo local (privacidad / sin internet)</option>
+            <option value="gemini">Priorizar Gemini (con respaldo automático)</option>
+            <option value="advanced">Científico avanzado (Gemini Pro)</option>
+          </select>
+        </label>
+        <div class="settings-grid">
+          <label for="ai-fast-model">Modelo rápido
+            <select id="ai-fast-model">
+              <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+              <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
+              <option value="gemini-3-flash-preview">gemini-3-flash-preview</option>
+            </select>
+          </label>
+          <label for="ai-adv-model">Modelo científico avanzado
+            <select id="ai-adv-model">
+              <option value="gemini-2.5-flash">gemini-2.5-flash (estable)</option>
+              <option value="gemini-3-flash-preview">gemini-3-flash-preview</option>
+              <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview (Pro)</option>
+            </select>
+          </label>
+        </div>
+        <label class="check"><input id="ai-privacy-profile" type="checkbox" checked> Compartir contexto relevante del perfil con Gemini</label>
+        <div class="actions">
+          <button id="btn-probe-gemini" type="button" class="secondary">Comprobar Gemini y descubrir modelos</button>
+        </div>
+        <small id="ai-budget-summary" role="status">Consumo · consultando…</small>
+      </div>
+    </div>
+
+    <!-- Sistema redundante de voz -->
+    <div class="settings-section">
+      <h3>Sistema redundante de voz (TTS)</h3>
+      <div class="fields">
+        <label class="check"><input id="read" type="checkbox" checked> Leer las respuestas automáticamente</label>
+        <label class="check"><input id="subtitles-toggle" type="checkbox" checked> Mostrar subtítulos en modo entidad</label>
+        <label class="check"><input id="detail-reading" type="checkbox"> Lectura matemática detallada</label>
+        <label for="tts-provider-select">Proveedor de voz preferido
+          <select id="tts-provider-select">
+            <option value="auto">Automático (Fish → Google → Piper offline)</option>
+            <option value="fish">Fish Audio (voz SERAPH)</option>
+            <option value="piper">Piper TTS (masculina offline)</option>
+            <option value="google">Google Cloud TTS</option>
+            <option value="local">Voz local del sistema</option>
+          </select>
+        </label>
+        <div class="audio-controls">
+          <label for="volume">Volumen</label>
+          <input id="volume" type="range" min="0" max="1" step="0.01" value="1">
+          <label class="check"><input id="mute" type="checkbox"> Silenciar</label>
+        </div>
+      </div>
+
+      <div class="tts-diag-box">
+        <div class="actions">
+          <button id="diag-tts" type="button" class="secondary">Diagnosticar voces</button>
+          <button id="sample-fish" type="button" class="secondary">Probar Fish</button>
+          <button id="sample-piper" type="button" class="secondary">Probar Piper</button>
+          <button id="sample-google" type="button" class="secondary">Probar Google</button>
+        </div>
+        <label for="google-voice-select">Voz masculina Google Cloud TTS (Chirp3-HD)
+          <select id="google-voice-select">
+            <option value="es-US-Chirp3-HD-Charon">es-US-Chirp3-HD-Charon (recomendada)</option>
+            <option value="es-US-Chirp3-HD-Algenib">es-US-Chirp3-HD-Algenib</option>
+            <option value="es-US-Chirp3-HD-Orus">es-US-Chirp3-HD-Orus</option>
+            <option value="es-US-Chirp3-HD-Fenrir">es-US-Chirp3-HD-Fenrir</option>
+          </select>
+        </label>
+        <pre id="tts-diag-output" class="diag-pre" role="status">Pulsa «Diagnosticar voces» para verificar Fish Audio, Google Cloud TTS y Piper offline.</pre>
+        <small id="browser-voices-info" role="status"></small>
+      </div>
+    </div>
+
+    <!-- Rendimiento 3D y Diagnóstico Técnico Completo -->
+    <div class="settings-section settings-wide">
+      <h3>Rendimiento 3D, Raspberry Pi 5 y Diagnóstico Técnico</h3>
+      <div class="fields settings-grid">
+        <label for="graphics-profile">Perfil gráfico
+          <select id="graphics-profile">
+            <option value="auto">Automático (adaptativo)</option>
+            <option value="embedded">Embebido (Raspberry Pi 5 · 30 FPS)</option>
+            <option value="balanced">Equilibrado</option>
+            <option value="desktop">Escritorio (alta calidad)</option>
+          </select>
+        </label>
+        <label for="rings-count">Anillos concéntricos
+          <select id="rings-count">
+            <option value="9">9 anillos (completo)</option>
+            <option value="8">8 anillos</option>
+            <option value="7">7 anillos</option>
+          </select>
+        </label>
+        <label for="rings-speed">Velocidad de anillos
+          <input id="rings-speed" type="range" min="0.2" max="2.5" step="0.05" value="1.0">
+        </label>
+        <label for="rings-intensity">Intensidad luminosa
+          <input id="rings-intensity" type="range" min="0.2" max="2.0" step="0.05" value="1.0">
+        </label>
+      </div>
+      <small id="perf-summary" role="status">Gráficos · midiendo rendimiento…</small>
+      <small id="server-metrics" role="status"></small>
+      <div class="actions">
+        <button id="btn-full-diag" type="button" class="secondary">Actualizar diagnóstico técnico</button>
+      </div>
+      <pre id="full-diag-output" class="diag-pre">Pulsa «Actualizar diagnóstico técnico» para inspeccionar motores, temperatura, RAM, errores recientes y auditoría de herramientas.</pre>
+      <p id="providers"></p>
+      <p id="tts-info"></p>
+    </div>
+  </div>
+</section>
+
+<!-- Barra inferior compacta, desplegable y táctil (≥44px) -->
+<nav id="dock" class="dock" aria-label="Navegación principal">
+  <button type="button" class="dock-btn active" data-mode-btn="entity" aria-current="page"><span class="dock-ico" aria-hidden="true">◉</span><span class="dock-lbl">Inicio</span></button>
+  <button type="button" class="dock-btn" data-mode-btn="pedagogy"><span class="dock-ico" aria-hidden="true">▤</span><span class="dock-lbl">Tarjetas</span></button>
+  <button type="button" class="dock-btn" data-mode-btn="lab"><span class="dock-ico" aria-hidden="true">∿</span><span class="dock-lbl">Lab</span></button>
+  <button id="mic" type="button" class="dock-btn dock-mic" aria-pressed="false" disabled><span class="dock-ico" aria-hidden="true">●</span><span class="dock-lbl">Voz</span></button>
+  <button id="stop" type="button" class="dock-btn dock-stop" hidden disabled><span class="dock-ico" aria-hidden="true">■</span><span class="dock-lbl">Parar</span></button>
+  <button type="button" class="dock-btn" data-mode-btn="memory"><span class="dock-ico" aria-hidden="true">◇</span><span class="dock-lbl">Memoria</span></button>
+  <button type="button" class="dock-btn" data-sheet="camera" aria-expanded="false" aria-controls="sheet-camera"><span class="dock-ico" aria-hidden="true">◎</span><span class="dock-lbl">Cámara</span></button>
+  <button type="button" class="dock-btn" data-sheet="settings" aria-expanded="false" aria-controls="sheet-settings"><span class="dock-ico" aria-hidden="true">☷</span><span class="dock-lbl">Ajustes</span></button>
+  <button id="toggle-composer" type="button" class="dock-btn dock-kbd" aria-expanded="true" aria-controls="composer-wrap" title="Mostrar u ocultar teclado"><span class="dock-ico" aria-hidden="true">⌨</span><span class="dock-lbl">Escribir</span></button>
+</nav>
+<button id="dock-reopen" type="button" class="dock-reopen" hidden aria-label="Mostrar controles">▲ SERAPH</button>
+</body>
+</html>

@@ -1,0 +1,17 @@
+-c requirements-pc.lock
+pipecat-ai==1.17.0
+fastapi==0.165.0
+httpx==0.28.1
+uvicorn==0.54.0
+websockets==17.4
+python-multipart==0.0.34
+python-dotenv==1.2.4
+Pillow==13.0.0
+vosk==0.3.45
+sympy==1.14.0
+numpy==2.5.5
+pint==0.26.2
+piper-tts==1.8.0
+google-genai==3.6.1
+mujoco==3.3.7
+pyserial==3.5

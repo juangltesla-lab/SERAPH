@@ -1,0 +1,113 @@
+"""Capa 9: Motor de expresión visual.
+
+Traduce estados reales de los subsistemas del backend a pesos de activación
+para los 9 anillos cognitivos del núcleo 3D (sin fingir actividad neuronal).
+"""
+from .schema import RING_IDENTITIES, VisualState
+
+# Mapa de estados reales del backend -> etiqueta UI, intensidad y pesos de los 9 anillos:
+# 1: percepción, 2: memoria, 3: lenguaje, 4: razonamiento lógico, 5: razonamiento matemático,
+# 6: conocimiento científico, 7: pedagogía, 8: personalidad, 9: integración y respuesta.
+STATE_PROFILES: dict[str, tuple[str, float, list[float], str]] = {
+    "reposo": (
+        "Reposo",
+        0.34,
+        [0.24, 0.18, 0.20, 0.18, 0.18, 0.20, 0.18, 0.26, 0.22],
+        "reposo",
+    ),
+    "listo": (
+        "Reposo",
+        0.34,
+        [0.24, 0.18, 0.20, 0.18, 0.18, 0.20, 0.18, 0.26, 0.22],
+        "reposo",
+    ),
+    "escucha": (
+        "Escuchando",
+        0.62,
+        [0.95, 0.35, 0.72, 0.25, 0.18, 0.20, 0.22, 0.30, 0.30],
+        "percepcion",
+    ),
+    "escuchando": (
+        "Escuchando",
+        0.62,
+        [0.95, 0.35, 0.72, 0.25, 0.18, 0.20, 0.22, 0.30, 0.30],
+        "percepcion",
+    ),
+    "recuperacion_memoria": (
+        "Consultando memoria",
+        0.68,
+        [0.35, 0.96, 0.42, 0.48, 0.25, 0.45, 0.58, 0.42, 0.38],
+        "memoria",
+    ),
+    "procesamiento": (
+        "Procesando",
+        0.78,
+        [0.45, 0.52, 0.68, 0.92, 0.65, 0.72, 0.64, 0.58, 0.60],
+        "razonamiento_logico",
+    ),
+    "procesando": (
+        "Procesando",
+        0.78,
+        [0.45, 0.52, 0.68, 0.92, 0.65, 0.72, 0.64, 0.58, 0.60],
+        "razonamiento_logico",
+    ),
+    "validacion_matematica": (
+        "Validando matemática y física",
+        0.92,
+        [0.32, 0.40, 0.42, 0.88, 1.00, 0.96, 0.54, 0.35, 0.62],
+        "validacion_matematica",
+    ),
+    "generacion": (
+        "Estructurando explicación",
+        0.84,
+        [0.34, 0.48, 0.86, 0.76, 0.66, 0.72, 0.92, 0.85, 0.94],
+        "pedagogia_y_lenguaje",
+    ),
+    "hablando": (
+        "Hablando",
+        0.82,
+        [0.40, 0.36, 0.96, 0.46, 0.42, 0.52, 0.78, 0.86, 0.98],
+        "sintesis_voz",
+    ),
+    "error": (
+        "Error",
+        0.48,
+        [0.80, 0.30, 0.45, 0.75, 0.55, 0.40, 0.30, 0.25, 0.85],
+        "diagnostico_error",
+    ),
+}
+
+
+def build_visual_state(
+    state: str,
+    *,
+    math_active: bool = False,
+    science_active: bool = False,
+    pedagogy_active: bool = False,
+    memory_active: bool = False,
+    layer: str | None = None,
+) -> VisualState:
+    canonical = state if state in STATE_PROFILES else "reposo"
+    label, intensity, base_weights, default_layer = STATE_PROFILES[canonical]
+    weights = list(base_weights)
+    if memory_active:
+        weights[1] = max(weights[1], 0.85)
+    if math_active:
+        weights[4] = max(weights[4], 0.95)
+    if science_active:
+        weights[5] = max(weights[5], 0.92)
+    if pedagogy_active:
+        weights[6] = max(weights[6], 0.88)
+    active = [idx + 1 for idx, weight in enumerate(weights) if weight >= 0.65]
+    return VisualState(
+        state=canonical,
+        label=label,
+        active_rings=active,
+        ring_weights=[round(w, 2) for w in weights],
+        intensity=round(intensity, 2),
+        cognitive_layer=layer or default_layer,
+    )
+
+
+def ring_catalog() -> list[dict]:
+    return [dict(item) for item in RING_IDENTITIES]

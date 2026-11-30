@@ -1,0 +1,1636 @@
+"""Gestión de sesión interactiva WebSocket de SERAPH DROID (arquitectura de 3 canales).
+
+Canales independientes y opcionales según intención:
+1. Canal conversacional (`speech_text` + segmentos sincronizados de voz y subtítulos).
+2. Canal de sustentación científica (`steps` agrupados por unidades semánticas de conocimiento,
+   0 tarjetas en conversación cotidiana/filosófica/de proyecto).
+3. Canal experimental (`lab_spec` compilado mediante el Motor Universal de Visualizaciones 2D/3D).
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from collections import deque
+from contextlib import aclosing, suppress
+from uuid import uuid4
+
+from .blocks import (
+    MATH,
+    StreamingCueFilter,
+    build_semantic_cards,
+    extract_complete_vocal_prefix,
+    extract_dual_channels,
+    extract_viz_block,
+    parse_synced_speech_segments,
+    split_speech_segments,
+    strip_internal_cues,
+)
+from .cognitive import (
+    CognitiveOrchestrator,
+    ValidationReport,
+    build_visual_state,
+    cognitive_router,
+    compile_visualization_spec,
+    infer_dynamic_viz_from_question,
+    is_conversational_modifier,
+    parse_voice_command,
+    reformulate_speech_segment,
+)
+from .cognitive.math_repr import represent
+from .cognitive.pedagogy import classify_pedagogy
+from .cognitive.validation import audit_llm_response
+from .cognitive.verbal import validate_speech_text
+from .config import Fault
+from .telemetry import record, set_runtime_state, timing
+from .tools import tool_registry
+from .tts_manager import tts_manager
+from .voice import Microphone
+
+
+async def _safe_represent(
+    body: str,
+    spoken_override: str | None = None,
+    turn: str = "",
+    *,
+    context_mode: str = "general",
+    lang: str = "es",
+) -> dict:
+    """Renderiza LaTeX->MathML y canal verbal contextual con aislamiento estricto de fallos."""
+    try:
+        rendered = await represent(body, spoken_override=spoken_override)
+        # Re-validar el canal verbal respetando contexto (código vs matemáticas) e idioma
+        clean_speech, _ = validate_speech_text(
+            spoken_override if spoken_override is not None else body,
+            context_mode=context_mode,
+            lang=lang,
+        )
+        rendered["spoken"] = clean_speech
+        return rendered
+    except Exception as exc:
+        record(turn, "matematicas", 0, "error", f"{type(exc).__name__}: {str(exc)[:140]}")
+        clean_speech, _ = validate_speech_text(spoken_override or body, context_mode=context_mode, lang=lang)
+        return {
+            "source": body,
+            "parts": [{"text": body}],
+            "spoken": clean_speech,
+            "equations": [],
+            "warning": "",
+        }
+
+
+def _has_unclosed_math_or_code(buf: str) -> bool:
+    """Impide cortar un segmento en medio de código o cualquier delimitador LaTeX (incluyendo $ simple)."""
+    if buf.count("```") % 2 == 1:
+        return True
+    if buf.count(r"\[") != buf.count(r"\]") or buf.count(r"\(") != buf.count(r"\)"):
+        return True
+    if buf.count("$$") % 2 == 1:
+        return True
+    # Contar delimitadores '$' simples que NO son cantidades monetarias ($20) ni '$$'
+    no_double = buf.replace("$$", "")
+    no_curr = re.sub(r"(?<!\\)\$\s*\d+(?:[.,]\d+)?(?![\dA-Za-z\\^_/*+=])", "", no_double)
+    single_dollars = len(re.findall(r"(?<!\\)\$", no_curr))
+    if single_dollars % 2 == 1:
+        return True
+    if buf.count("<<<VOZ>>>") > buf.count("<<<FIN_VOZ>>>"):
+        return True
+    return False
+
+
+def _close_dangling_math(pending: str) -> str:
+    s = pending.strip()
+    if not s:
+        return ""
+    if s.count(r"\[") > s.count(r"\]"):
+        s += r" \]"
+    if s.count(r"\(") > s.count(r"\)"):
+        s += r" \)"
+    if s.count("$$") % 2 == 1:
+        s += " $$"
+    return s
+
+
+class Session:
+    def __init__(self, socket, providers, profile):
+        self.socket = socket
+        self.providers = providers
+        self.profile = profile
+        self.orchestrator = CognitiveOrchestrator(providers, profile)
+        self.history = self.orchestrator.memory.history
+        self.microphone = None
+        self.job = None
+        self.generation = 0
+        self.seq = 0
+        self.turn = ""
+        self.started = 0.0
+        self.recent_turns = deque(maxlen=8)
+        self.practice_question = ""
+        self.hint_index = 0
+        self.detail = False
+        self.last_card: dict | None = None
+        self.current_step_index = 0
+        self.paused_step_index: int | None = None
+        self.conversation_id: str | None = None
+        self.active_simulation: dict | None = None
+        # Estados independientes (Sección 9): no mezclar charla/estilo con tema científico activo
+        self.active_scientific_topic: str = ""
+        self.active_math_problem: str = ""
+        self.visible_equation_context: dict | None = None
+        self.active_astro_context: dict | None = None
+        self.astro_viewport_state: dict | None = None
+        self.astro_viewport_rev: int = 0
+        self.astro_previous_selection: dict | None = None
+        self.astro_layer_confirmations: list[dict] = []
+        self.fluid_state: dict | None = None
+        self.fluid_state_rev: int = 0
+        self.fluid_current_1d: dict | None = None
+        self.fluid_previous_1d: dict | None = None
+        self.fluid_current_2d: dict | None = None
+        self.privacy_local_only: bool = False
+        self.played_segments: list[str] = []
+        self.session_started_mono: float = time.monotonic()
+        self.temporal = None
+        self.events = None
+        self.gestures = None
+
+    def update_astro_viewport_state(self, state: dict | None) -> bool:
+        """Actualiza el estado del visor astronómico SOLO para esta pestaña/sesión respetando orden por revisión."""
+        if not isinstance(state, dict):
+            return False
+        incoming_rev = state.get("rev")
+        if isinstance(incoming_rev, (int, float)):
+            rev_int = int(incoming_rev)
+            if rev_int < self.astro_viewport_rev:
+                return False
+            self.astro_viewport_rev = rev_int
+        prev = self.astro_viewport_state or {}
+        if prev.get("selection") and state.get("selection") and state.get("selection") != prev.get("selection"):
+            self.astro_previous_selection = dict(prev["selection"])
+        merged = {**prev, **state, "server_received_at": time.time()}
+        self.astro_viewport_state = merged
+        return True
+
+    def build_astro_prompt_context(self, question: str) -> str:
+        """Inyecta el estado real más reciente del observatorio de ESTA pestaña en el contexto del LLM."""
+        st = self.astro_viewport_state
+        if not st:
+            return ""
+        q_low = (question or "").lower()
+        astro_hints = (
+            "mira", "coordenada", "donde estoy", "estoy situado", "aqui", "aquí", "aca", "acá",
+            "pulsar", "púlsar", "estrella", "galaxia", "nebulosa", "objeto", "laboratorio", "lab",
+            "aladin", "atlas", "visor", "filtro", "capa", "flujo", "espectro", "apertura", "umbral",
+            "webb", "jwst", "spherex", "dss2", "m101", "m 101", "pilares", "informe", "exporta",
+        )
+        if not any(h in q_low for h in astro_hints):
+            return ""
+        c = st.get("center") or {}
+        sel = st.get("selection")
+        ptr = st.get("pointer")
+        sl = st.get("science_layer") or {}
+        active_label = "vista activa abierta" if st.get("view_active") else "última vista guardada (fuera del Lab)"
+        parts = [
+            f"[Estado REAL del observatorio en ESTA pestaña (rev={st.get('rev', 0)}, {active_label}, panel={st.get('active_panel', '')}):",
+            f"Centro/mira ICRS: RA={c.get('ra_deg')}°, Dec={c.get('dec_deg')}° ({c.get('hms_dms', '')}), FoV={st.get('fov_deg')}°.",
+            f"Fondo base: {st.get('base_survey', 'desconocido')}. Capa científica: {sl.get('status', 'none')} ({sl.get('obs_id', 'ninguna')}).",
+        ]
+        if sel:
+            parts.append(f"Selección explícita: RA={sel.get('ra_deg')}°, Dec={sel.get('dec_deg')}° ({sel.get('label', '')}).")
+        if ptr:
+            parts.append(f"Último puntero en lienzo: RA={ptr.get('ra_deg')}°, Dec={ptr.get('dec_deg')}°.")
+        if st.get("last_queried_object"):
+            parts.append(f"Último objeto buscado en ficha: {st.get('last_queried_object')}.")
+        if st.get("kronox_state"):
+            ks = st["kronox_state"]
+            parts.append(f"Mesa Kronox: dataset={ks.get('dataset_id', 'ninguno')}, apA={ks.get('apA')}, apB={ks.get('apB')}, umbralE1={ks.get('threshold')}.")
+        parts.append("Regla obligatoria: usa las herramientas `astro.*` para consultar catálogos o medir; JAMÁS afirmes haber revisado telemetría o catálogos sin un resultado real de herramienta en este turno.]")
+        return "\n".join(parts)
+
+    def update_fluid_state(self, state: dict | None) -> bool:
+        """Sincroniza el estado del laboratorio de fluidos SOLO para esta pestaña/sesión (ordenado por revisión)."""
+        if not isinstance(state, dict):
+            return False
+        incoming_rev = state.get("rev")
+        if isinstance(incoming_rev, (int, float)):
+            rev_int = int(incoming_rev)
+            if rev_int < self.fluid_state_rev:
+                return False
+            self.fluid_state_rev = rev_int
+        prev = self.fluid_state or {}
+        self.fluid_state = {**prev, **state, "server_received_at": time.time()}
+        if isinstance(state.get("fluid_1d"), dict):
+            incoming_f1 = state["fluid_1d"]
+            # Preservar curvas completas si ya existían en servidor y la configuración no cambió
+            if isinstance(self.fluid_current_1d, dict) and self.fluid_current_1d.get("curves") and not incoming_f1.get("curves"):
+                merged_f1 = {**self.fluid_current_1d, **incoming_f1}
+                self.fluid_current_1d = merged_f1
+            else:
+                self.fluid_current_1d = incoming_f1
+        if isinstance(state.get("previous_1d"), dict):
+            self.fluid_previous_1d = state["previous_1d"]
+        if isinstance(state.get("fluid_2d"), dict):
+            self.fluid_current_2d = state["fluid_2d"]
+        return True
+
+    def build_fluid_prompt_context(self, question: str) -> str:
+        """Inyecta el estado real del experimento de fluidos de ESTA pestaña en el contexto del LLM."""
+        st = self.fluid_state
+        f1 = self.fluid_current_1d
+        f2 = self.fluid_current_2d
+        if not st and not f1 and not f2:
+            return ""
+        q_low = (question or "").lower()
+        hints = (
+            "valvula", "válvula", "bomba", "tuberia", "tubería", "deposito", "depósito",
+            "caudal", "carga", "npsh", "cavitacion", "cavitación", "bernoulli", "poiseuille",
+            "navier", "stokes", "cavidad", "vorticidad", "aqui", "aquí", "aca", "acá",
+            "aspiracion", "aspiración", "descarga", "perdida", "pérdida", "presion", "presión",
+        )
+        if not any(h in q_low for h in hints):
+            return ""
+        parts = [f"[Estado REAL del Laboratorio de Fluidos en ESTA sesión (modo={(st or {}).get('mode', '1d')}, rev={self.fluid_state_rev}):"]
+        if f1:
+            op = f1.get("operating_point") or {}
+            npsh = f1.get("npsh") or {}
+            lb = f1.get("loss_breakdown") or {}
+            cfg = f1.get("config") or {}
+            parts.append(
+                f"Hidráulica 1D: Q={op.get('q_l_s')} L/s ({op.get('q_m3_h')} m³/h), H_op={op.get('h_op_m')} m, "
+                f"P_hid={op.get('hydraulic_power_kw')} kW, P_eje={op.get('shaft_power_kw')} kW, "
+                f"NPSHa={npsh.get('npsha_m')} m, NPSHr={npsh.get('npshr_m')} m, margen={npsh.get('margin_m')} m."
+            )
+            parts.append(
+                f"Válvulas: descarga={cfg.get('discharge_valve_opening_pct')}%, aspiración={cfg.get('suction_valve_opening_pct')}%; "
+                f"mayor pérdida={lb.get('max_loss_label')} ({lb.get('max_loss_m')} m, {lb.get('max_loss_pct')}%). "
+                f"Componente seleccionado={(st or {}).get('selected_component') or f1.get('selected_component') or 'ninguno'}."
+            )
+        if f2:
+            num = f2.get("numerics") or {}
+            parts.append(
+                f"Navier–Stokes 2D: caso={f2.get('case')}, malla={f2.get('grid', {}).get('nx')}x{f2.get('grid', {}).get('ny')}, "
+                f"t={num.get('t_phys_s')} s, max|div|={num.get('max_divergence')}."
+            )
+        parts.append("Regla: usa las herramientas `fluid.*` para modificar o recalcular; nunca inventes números fuera de los resultados calculados.]")
+        return "\n".join(parts)
+
+    async def handle_proactive_event(self, event):
+        """Despacha un acontecimiento autónomo (temporizador, recordatorio, agenda o gesto) hacia el cliente."""
+        ev_dict = event.to_dict() if hasattr(event, "to_dict") else dict(event)
+        action = ev_dict.get("payload", {}).get("gesture_action")
+        if action == "interrupt_speech":
+            await self.cancel_job()
+            await self.send("ui_command", action="stop_audio")
+            await self.emit_system_notice("Discurso interrumpido por gesto detectado.", level="info", code="gesture_interrupt")
+            await self.emit_state("listo")
+            return
+        if action == "go_home":
+            await self.send("ui_command", action="mode", mode="entity")
+            return
+        await self.send("proactive_event", event=ev_dict)
+        await self.emit_system_notice(ev_dict.get("message") or ev_dict.get("title", ""), level="info", code=ev_dict.get("kind", "event"))
+        # Sintetizar brevemente el aviso proactivo usando el pipeline de voz (funciona offline con Piper/OS)
+        if ev_dict.get("speak") and ev_dict.get("message") and (self.job is None or self.job.done()):
+            msg_text = str(ev_dict["message"])
+            q: asyncio.Queue = asyncio.Queue()
+            q.put_nowait({
+                "id": f"ev-{ev_dict.get('id', '0')}",
+                "step_id": f"ev-{ev_dict.get('id', '0')}",
+                "spoken": msg_text,
+                "brief": msg_text,
+                "warning": "",
+                "language": "es",
+                "context_mode": "general",
+            })
+            q.put_nowait(None)
+            try:
+                await self.speak_steps(q, f"ev-{ev_dict.get('id', '0')}", False, lang="es")
+            except Exception:
+                pass
+
+    def _tool_ctx(self) -> dict:
+        return {
+            "profile": self.profile,
+            "providers": self.providers,
+            "session": self,
+        }
+
+    async def send(self, event: str, **data):
+        await self.socket.send_json({
+            "type": event,
+            "gen": self.generation,
+            "seq": self.seq,
+            "turn": self.turn,
+            "request_id": self.turn,
+            **data,
+        })
+
+    async def emit_system_notice(self, message: str, *, level: str = "info", code: str = ""):
+        """Envía una notificación técnica visual discreta (NUNCA pasa al sintetizador de voz)."""
+        await self.send("system_notice", level=level, message=message, code=code)
+
+    async def emit_engine_statuses(self):
+        await self.send("cognitive_status", cognitive=cognitive_router.status_snapshot(profile=self.profile))
+        await self.send(
+            "voice_status",
+            active_provider=tts_manager.active_provider,
+            manual_override=tts_manager.manual_override,
+        )
+
+    async def emit_state(
+        self,
+        value: str,
+        *,
+        math_active: bool = False,
+        science_active: bool = False,
+        pedagogy_active: bool = False,
+        memory_active: bool = False,
+        layer: str | None = None,
+    ):
+        set_runtime_state(stage=value)
+        visual = build_visual_state(
+            value,
+            math_active=math_active,
+            science_active=science_active,
+            pedagogy_active=pedagogy_active,
+            memory_active=memory_active,
+            layer=layer,
+        ).to_dict()
+        await self.send("state", value=value, visual_state=visual)
+
+    async def _dispatch_ui_events(self, ui_events: list[dict]):
+        for ev in ui_events or []:
+            action = ev.get("action")
+            if action == "cognitive_status":
+                await self.send("cognitive_status", cognitive=ev.get("cognitive") or cognitive_router.status_snapshot(profile=self.profile))
+            elif action == "refresh_status":
+                await self.emit_engine_statuses()
+            else:
+                await self.send("ui_command", **ev)
+
+    async def cancel_job(self):
+        if self.job is not None:
+            self.job.cancel()
+            try:
+                await self.job
+            except asyncio.CancelledError:
+                pass
+            self.job = None
+
+    async def reset(self):
+        await self.cancel_job()
+        self.generation += 1
+        self.turn = uuid4().hex[:12]
+        self.started = time.perf_counter()
+        self.played_segments = []
+        self.recent_turns.append((self.generation, self.turn, self.started))
+        await self.send("reset")
+
+    async def speak_steps(
+        self,
+        queue,
+        response_id: str,
+        detailed: bool,
+        *,
+        lang: str = "es",
+        context_mode: str = "general",
+    ):
+        """Sintetiza cada segmento con aislamiento por segmento y recuperación automática ante cortes."""
+        fallback_announced = False
+        last_provider_sent = None
+        segment_order = 0
+        seen_text_keys: set[str] = set()
+
+        while (item := await queue.get()) is not None:
+            reading = item["spoken"] if detailed else item["brief"]
+            if not reading or item.get("warning"):
+                continue
+            item_lang = item.get("language") or lang
+            item_ctx = item.get("context_mode") or context_mode
+            clean_reading, _ = reformulate_speech_segment(
+                reading, context_mode=item_ctx, lang=item_lang, detailed=detailed
+            )
+            if not clean_reading:
+                continue
+            norm_key = re.sub(r"\s+", " ", clean_reading.strip().lower())
+            if norm_key in seen_text_keys:
+                continue
+            seen_text_keys.add(norm_key)
+
+            sync_meta = {
+                "step_id": item.get("step_id") or item["id"],
+                "highlight_eq_id": item.get("highlight_eq_id") or "",
+                "highlight_code_lines": item.get("highlight_code_lines") or [],
+                "lab_focus": item.get("lab_focus") or "",
+                "expression_cue": item.get("expression_cue") or None,
+            }
+
+            try:
+                emitted_in_item = 0
+                with timing(self.turn, "sintesis"):
+                    async with aclosing(
+                        self.orchestrator.speech.synthesize_stream(
+                            clean_reading,
+                            turn=self.turn,
+                            turn_started=self.started,
+                            lang=item_lang,
+                            context_mode=item_ctx,
+                            detailed=detailed,
+                            segment_prefix=response_id,
+                            base_order=segment_order,
+                            sync_meta=sync_meta,
+                        )
+                    ) as stream:
+                        async for packet in stream:
+                            if packet.get("event") == "segment_complete":
+                                await self.send(
+                                    "audio_segment_complete",
+                                    response_id=response_id,
+                                    segment_id=packet.get("segment_id", ""),
+                                    packet_count=packet.get("packet_count", 0),
+                                    mid_stream_cut=bool(packet.get("mid_stream_cut", False)),
+                                )
+                                continue
+                            prov = packet.get("provider", "")
+                            if prov and prov != last_provider_sent:
+                                last_provider_sent = prov
+                                await self.send(
+                                    "voice_status",
+                                    active_provider=prov,
+                                    manual_override=tts_manager.manual_override,
+                                )
+                            if packet.get("fallback_reason") and not fallback_announced:
+                                fallback_announced = True
+                                prov_label = {
+                                    "google": "Google Cloud TTS",
+                                    "piper": "Piper TTS local",
+                                    "local": "voz local del sistema",
+                                    "local_fallback": "voz local del sistema",
+                                }.get(prov, prov or "respaldo local")
+                                notice_msg = f"Proveedor de voz en respaldo: {prov_label}."
+                                await self.emit_system_notice(notice_msg, level="info", code="voice_fallback")
+                                await self.send(
+                                    "voice_fallback",
+                                    provider=prov,
+                                    voice=packet.get("voice", ""),
+                                    message=notice_msg,
+                                    reason=packet.get("fallback_reason", ""),
+                                )
+                            seg_id = packet.get("segment_id") or item["id"]
+                            if seg_id not in self.played_segments:
+                                self.played_segments.append(seg_id)
+                                emitted_in_item += 1
+                            await self.send(
+                                "audio",
+                                response_id=response_id,
+                                step_id=sync_meta["step_id"],
+                                **{k: v for k, v in packet.items() if k != "step_id"},
+                            )
+                segment_order += max(1, emitted_in_item)
+            except asyncio.CancelledError:
+                raise
+            except Fault as exc:
+                record(self.turn, "sintesis", 0, "error", f"gen={self.generation} seg_ord={segment_order}")
+                if getattr(exc, "mid_stream", False):
+                    await self.emit_system_notice(
+                        "Interrupción momentánea en Fish Audio; continuando desde la siguiente frase en voz de respaldo.",
+                        level="info",
+                        code="fish_midstream_recovery",
+                    )
+                    segment_order += max(1, emitted_in_item)
+                    continue
+                # Recolectar SOLO las frases aún no emitidas para el respaldo del navegador (jamás repetir lo ya oído)
+                remaining_texts: list[str] = list(getattr(exc, "remaining_clauses", None) or [clean_reading])
+                while not queue.empty():
+                    nxt_item = queue.get_nowait()
+                    if nxt_item is None:
+                        break
+                    nxt_txt = nxt_item["spoken"] if detailed else nxt_item["brief"]
+                    if nxt_txt and not nxt_item.get("warning"):
+                        nxt_clean, _ = reformulate_speech_segment(
+                            nxt_txt, context_mode=nxt_item.get("context_mode") or context_mode, lang=nxt_item.get("language") or lang, detailed=detailed
+                        )
+                        if nxt_clean:
+                            remaining_texts.append(nxt_clean)
+                await self.send("voice_status", active_provider="text_only", manual_override=tts_manager.manual_override)
+                await self.emit_system_notice("Voz no disponible temporalmente. Respuesta en texto.", level="warn", code="tts_unavailable")
+                await self.send(
+                    "voice_error",
+                    phase="synthesis",
+                    message=str(exc),
+                    language=item_lang,
+                    remaining_text=" ".join(remaining_texts).strip(),
+                    already_emitted_segments=list(self.played_segments),
+                )
+                return
+            except Exception as exc:
+                record(self.turn, "sintesis", 0, "error", f"{type(exc).__name__} gen={self.generation}")
+                await self.send("voice_status", active_provider="text_only", manual_override=tts_manager.manual_override)
+                await self.emit_system_notice("Síntesis de voz interrumpida. Podés leer el texto en pantalla.", level="warn", code="tts_error")
+                await self.send(
+                    "voice_error",
+                    phase="synthesis",
+                    message="Síntesis de voz no disponible temporalmente.",
+                    language=item_lang,
+                    remaining_text=clean_reading if not self.played_segments else "",
+                    already_emitted_segments=list(self.played_segments),
+                )
+                return
+
+    async def execute_voice_command(self, cmd: dict, speak: bool) -> bool:
+        action = cmd["action"]
+        reply = cmd.get("reply", "")
+
+        if action == "save_card":
+            if self.last_card and await asyncio.to_thread(self.profile.save_card, self.last_card["id"]):
+                await self.send("ui_command", action="save_card", card_id=self.last_card["id"], saved=True)
+            else:
+                reply = "Todavía no hay una tarjeta activa para guardar."
+                await self.send("ui_command", action="save_card", saved=False)
+
+        elif action == "pause_explanation":
+            self.paused_step_index = self.current_step_index
+            await self.send("ui_command", action="pause_explanation", step_index=self.paused_step_index)
+            await self.emit_state("listo")
+            await self.send("done")
+            return True
+
+        elif action == "resume_explanation":
+            if self.last_card and self.last_card.get("steps"):
+                start_idx = self.paused_step_index if self.paused_step_index is not None else self.current_step_index
+                start_idx = max(0, min(start_idx, len(self.last_card["steps"]) - 1))
+                self.paused_step_index = None
+                await self.send("ui_command", action="resume_explanation", card_id=self.last_card["id"], step_index=start_idx)
+                steps = self.last_card["steps"][start_idx:]
+                await self.replay(self.last_card, steps, self.detail)
+                return True
+            reply = "No hay una explicación pausada para reanudar."
+
+        elif action == "replay_step":
+            if self.last_card and self.last_card.get("steps"):
+                idx = cmd["step_number"] - 1
+                steps_all = self.last_card["steps"]
+                if 0 <= idx < len(steps_all):
+                    self.current_step_index = idx
+                    await self.send("ui_command", action="focus_step", card_id=self.last_card["id"], step_index=idx)
+                    await self.replay(self.last_card, [steps_all[idx]], self.detail)
+                    return True
+                reply = f"Esta explicación tiene {len(steps_all)} secciones; indícame un número dentro de ese rango."
+            else:
+                reply = "Todavía no hay una demostración activa para repetir pasos."
+
+        elif action == "replay_current":
+            if self.last_card and self.last_card.get("steps"):
+                idx = max(0, min(self.current_step_index, len(self.last_card["steps"]) - 1))
+                await self.send("ui_command", action="focus_step", card_id=self.last_card["id"], step_index=idx)
+                await self.replay(self.last_card, [self.last_card["steps"][idx]], self.detail)
+                return True
+            reply = "No hay ningún paso activo para repetir todavía."
+
+        elif action == "step_nav":
+            if self.last_card and self.last_card.get("steps"):
+                steps_all = self.last_card["steps"]
+                idx = max(0, min(self.current_step_index + cmd["delta"], len(steps_all) - 1))
+                self.current_step_index = idx
+                await self.send("ui_command", action="focus_step", card_id=self.last_card["id"], step_index=idx)
+                if speak:
+                    await self.replay(self.last_card, [steps_all[idx]], self.detail)
+                    return True
+                await self.send("done")
+                return True
+            reply = "No hay pasos activos para navegar."
+
+        elif action == "explain_current_equation":
+            if self.last_card and self.last_card.get("steps"):
+                idx = max(0, min(self.current_step_index, len(self.last_card["steps"]) - 1))
+                step = self.last_card["steps"][idx]
+                eqs = step.get("equations") or self.last_card.get("equations") or []
+                if eqs:
+                    spoken_eq = eqs[0].get("spoken", "")
+                    reply = f"En esta sección la ecuación establece: {spoken_eq}. " + (step.get("brief") or "")
+                else:
+                    reply = step.get("spoken") or "En esta sección no hay una ecuación simbólica aislada."
+                await self.send("ui_command", action="focus_step", card_id=self.last_card["id"], step_index=idx)
+            else:
+                reply = "Todavía no hay una ecuación en pantalla."
+
+        else:
+            await self.send("ui_command", **{k: v for k, v in cmd.items() if k != "reply"})
+
+        if reply:
+            clean_reply, _ = validate_speech_text(reply)
+            await self.send("subtitle", text=clean_reply)
+            if speak and clean_reply:
+                queue = asyncio.Queue()
+                queue.put_nowait({"id": f"{self.turn}-cmd", "spoken": clean_reply, "brief": clean_reply, "warning": ""})
+                queue.put_nowait(None)
+                await self.speak_steps(queue, self.turn, True)
+        await self.send("done")
+        return True
+
+    async def execute_autonomous_plan(self, plan: list[tuple[str, dict]], question: str, speak: bool):
+        await self.emit_state("procesando", layer="autonomia_herramientas")
+        summaries: list[str] = []
+        results: list[dict] = []
+        for idx, (tool_name, tool_args) in enumerate(plan):
+            with timing(self.turn, f"tool_{tool_name}"):
+                res = await tool_registry.execute(
+                    tool_name,
+                    tool_args,
+                    self._tool_ctx(),
+                    execution_id=f"{self.turn}-loc-{idx}",
+                )
+            results.append(res)
+            await self._dispatch_ui_events(res.get("ui_events", []))
+            if res.get("summary"):
+                summaries.append(res["summary"])
+            elif res.get("error"):
+                await self.emit_system_notice(res["error"], level="warn", code="tool_error")
+
+        summary_text = " ".join(summaries).strip() or "Acciones ejecutadas sobre tu espacio de trabajo."
+        summary_text, _ = strip_internal_cues(summary_text)
+        clean_speech, _ = validate_speech_text(summary_text)
+        await self.send("subtitle", text=clean_speech)
+        await self.send("tool_result", results=results, summary=summary_text)
+        try:
+            self.orchestrator.memory.record_turn(question, summary_text)
+            self._persist_conversation_turn(question, summary_text, topic="observatorio")
+        except Exception:
+            pass
+        await self.emit_engine_statuses()
+
+        if speak and clean_speech:
+            queue = asyncio.Queue()
+            queue.put_nowait({"id": f"{self.turn}-tool", "spoken": clean_speech, "brief": clean_speech, "warning": ""})
+            queue.put_nowait(None)
+            await self.speak_steps(queue, self.turn, True)
+        await self.emit_state("listo")
+        await self.send("done")
+
+    def _persist_conversation_turn(self, first_text: str, assistant_text: str, topic: str = ""):
+        if not self.conversation_id:
+            title = first_text.strip()[:72] or "Conversación"
+            conv = self.profile.create_conversation(title, topic)
+            self.conversation_id = conv["id"]
+        self.profile.append_conversation_turn(self.conversation_id, first_text, assistant_text, topic=topic)
+
+    async def respond(self, *, text: str = "", pcm: bytes = b"", speak: bool):
+        outcome = "ok"
+        audio_job = None
+        try:
+            await self.emit_state("procesando", layer="percepcion")
+            if pcm:
+                with timing(self.turn, "transcripcion"):
+                    text = await self.providers.transcribe(pcm)
+                if not text:
+                    raise Fault("No entendí ese turno. Prueba de nuevo más cerca del micrófono.")
+                await self.send("transcript", text=text)
+
+            voice_cmd = parse_voice_command(text)
+            if voice_cmd is not None:
+                await self.execute_voice_command(voice_cmd, speak=speak)
+                return
+
+            local_plan = tool_registry.match_local_autonomous_plan(text)
+            if local_plan is not None:
+                await self.execute_autonomous_plan(local_plan, text, speak=speak)
+                return
+
+            # Anotación directa de aprendizaje
+            learning_command = re.fullmatch(
+                r"(?:anot[aá]|guard[aá]|registr[aá]) como (conocimiento confirmado|dificultad|tema pendiente)\s*[:,]\s*(.{1,650})",
+                text.strip(),
+                re.I | re.S,
+            )
+            if learning_command:
+                label, value = learning_command.groups()
+                key = {"conocimiento confirmado": "confirmed", "dificultad": "difficulty", "tema pendiente": "pending"}[label.lower()]
+                entry = await asyncio.to_thread(self.profile.read_learning)
+                revision = entry.pop("revision")
+                entry[key] = (entry[key] + "\n" + value.strip()).strip()
+                if len(entry[key]) > 1000:
+                    raise Fault("Ese apartado está lleno. Puedes revisarlo en Memoria.")
+                if not await asyncio.to_thread(self.profile.save_learning, entry, revision):
+                    raise Fault("El registro cambió en otra pestaña. Revísalo en Memoria.")
+                msg_ok = "Guardé esa anotación en tu registro de aprendizaje."
+                rendered = await _safe_represent(msg_ok, spoken_override=msg_ok, turn=self.turn)
+                step = dict(rendered, role="paso", title="Registro de aprendizaje", id=f"{self.turn}-1", brief=msg_ok)
+                card = {
+                    "id": self.turn, "title": text[:95], "question": text, "math": False, "card_type": "resumen",
+                    "open_pedagogy": False, "steps": [step], "definitions": [], "equations": [], "visuals": [],
+                    "validation": ValidationReport().to_dict(), "status": "pending",
+                    "display_text": msg_ok, "speech_text": msg_ok,
+                }
+                self.profile.remember(card)
+                self.last_card = card
+                await self.send("block", response_id=self.turn, question=text, math=False, card_type="resumen", open_pedagogy=False, step=step)
+                await self.send("answer", source=msg_ok, card=card, display_text=msg_ok, speech_text=msg_ok, equations=[], definitions=[], validation=card["validation"], visual_state=build_visual_state("listo").to_dict())
+                if speak:
+                    q = asyncio.Queue()
+                    q.put_nowait(step)
+                    q.put_nowait(None)
+                    await self.speak_steps(q, self.turn, False)
+                await self.emit_state("listo")
+                await self.send("done")
+                return
+
+            # 1. Clasificación flexible de intención e idioma (0 llamadas extra al LLM)
+            plan = classify_pedagogy(text)
+            ctx_mode = "code" if plan.is_code else "general"
+            lang = plan.language
+
+            # 2. Carga selectiva de memoria (Sección 14: no volcar todo el perfil cuando no aporta valor)
+            context = ""
+            learning = {}
+            if plan.needs_profile_context or plan.needs_project_context or plan.needs_cas:
+                await self.emit_state("recuperacion_memoria", memory_active=True, layer="memoria")
+                use_gemini, _ = cognitive_router.should_use_gemini(
+                    profile=self.profile,
+                    privacy_local_only=self.privacy_local_only,
+                )
+                with timing(self.turn, "memoria_lectura"):
+                    context, learning = await self.orchestrator.memory.load_context(
+                        query=text,
+                        for_external_cloud=use_gemini,
+                    )
+
+            recent = self.orchestrator.memory.recent_history()
+            meta = {
+                "definitions": [],
+                "validation": None,
+                "visuals": [],
+                "card_type": plan.card_type,
+                "pedagogy": plan.to_dict(),
+                "llm": {},
+                "lab_spec": None,
+            }
+
+            queue = asyncio.Queue()
+            if speak:
+                audio_job = asyncio.create_task(
+                    self.speak_steps(queue, self.turn, self.detail, lang=lang, context_mode=ctx_mode)
+                )
+
+            # 3. Activación selectiva del motor simbólico CAS (solo para cálculos/pruebas CAS pertinentes)
+            checked = None
+            practice = bool(re.search(r"\b(pista|ayuda sin resolver|quiero practicar|practiquemos|otra pista)\b", text, re.I))
+            continuation = bool(re.fullmatch(r"[\s¿¡]*(?:otra pista|siguiente pista|dame otra pista|soluci[oó]n completa(?:\s+por\s+favor)?)[\s!?.]*", text, re.I))
+            target = self.practice_question if continuation and self.practice_question else text
+            if practice and not continuation:
+                target = re.sub(r"^(?:dame una pista (?:para|sobre)|quiero practicar|practiquemos)\s+", "", target, flags=re.I)
+
+            if plan.needs_cas or practice or continuation:
+                await self.emit_state("validacion_matematica", math_active=True, science_active=True, layer="validacion_matematica")
+                try:
+                    with timing(self.turn, "herramienta_cientifica"):
+                        checked = await self.orchestrator.inspect_scientific_solution(target, learning)
+                except Exception as exc:
+                    record(self.turn, "herramienta_cientifica", 0, "error", f"{type(exc).__name__}: {str(exc)[:140]}")
+                    checked = None
+
+            rendered_steps: list[dict] = []
+            open_pedagogy = plan.needs_cards
+
+            if checked is not None:
+                meta["definitions"] = checked.get("definitions", [])
+                meta["validation"] = checked.get("validation")
+                meta["visuals"] = checked.get("visuals", [])
+                meta["card_type"] = checked.get("card_type", plan.card_type)
+                meta["pedagogy"] = checked.get("pedagogy", plan.to_dict())
+                open_pedagogy = True
+
+                raw_steps = checked["steps"]
+                if practice:
+                    if target != self.practice_question:
+                        self.hint_index = 0
+                    self.practice_question = target
+                    hints = [s for s in raw_steps if s["role"] == "paso"]
+                    if self.hint_index == 0:
+                        self.hint_index = 1
+                        hint = "Identifica los datos de partida y la operación que los relaciona."
+                        raw_steps = [{"role": "paso", "text": "Pista 1. " + hint}]
+                    elif hints:
+                        i = min(self.hint_index - 1, len(hints) - 1)
+                        self.hint_index += 1
+                        raw_steps = [{"role": "paso", "text": f"Pista {i + 2}. " + hints[i]["text"]}]
+                    else:
+                        raw_steps = [{"role": "paso", "text": "Escribe los datos que conoces y la incógnita que buscas."}]
+                else:
+                    self.practice_question = ""
+
+                await self.emit_state("generacion", math_active=True, science_active=True, pedagogy_active=True, layer="pedagogia_y_lenguaje")
+                explicit_voz: str | None = None
+                if not is_conversational_modifier(text):
+                    self.active_scientific_topic = text[:140]
+                    self.active_math_problem = text[:180]
+                det_eq_seq = 0
+                for idx, s in enumerate(raw_steps, start=1):
+                    rendered = await _safe_represent(
+                        s["text"], spoken_override=s.get("spoken"), turn=self.turn, context_mode="general", lang=lang
+                    )
+                    if idx == 1:
+                        record(self.turn, "primer_bloque", (time.perf_counter() - self.started) * 1000)
+                    first_eq_id = ""
+                    for part in rendered.get("parts", []):
+                        if part.get("block"):
+                            det_eq_seq += 1
+                            part["eq_id"] = f"{self.turn}-eq-{det_eq_seq}"
+                            if not first_eq_id:
+                                first_eq_id = part["eq_id"]
+                    brief_text = validate_speech_text(s["brief"], lang=lang)[0] if s.get("brief") else rendered["spoken"]
+                    step = dict(
+                        rendered,
+                        role=s["role"],
+                        title=s.get("title") or f"Paso {idx}",
+                        id=f"{self.turn}-{idx}",
+                        step_id=f"{self.turn}-{idx}",
+                        highlight_eq_id=first_eq_id,
+                        brief=brief_text,
+                        language=lang,
+                    )
+                    rendered_steps.append(step)
+                    await self.send("block", response_id=self.turn, question=text, math=True, card_type=meta["card_type"], open_pedagogy=True, step=step)
+                    if speak:
+                        queue.put_nowait(step)
+                full_clean_markdown = "\n\n".join(s["source"] for s in rendered_steps)
+            else:
+                if not continuation:
+                    self.practice_question = ""
+                await self.emit_state("generacion", pedagogy_active=plan.needs_cards, layer="razonamiento_y_generacion")
+
+                full_raw_tokens: list[str] = []
+                speech_buf = ""
+                in_viz_block = False
+                in_code_block = False
+                executed_summaries: list[str] = []
+                fc_index = 0
+                speech_chunk_idx = 0
+                first_chunk_recorded = False
+
+                # Actualizar estado científico independiente (jamás sobreescribir con instrucciones de estilo)
+                if not is_conversational_modifier(text) and (plan.needs_cards or plan.needs_lab or plan.is_code):
+                    self.active_scientific_topic = text[:140]
+                    if plan.needs_cards and not plan.is_code:
+                        self.active_math_problem = text[:180]
+
+                # Si el usuario preguntó sobre la ecuación visible en la pizarra o el observatorio de ESTA pestaña, inyectar contexto real
+                llm_question = text
+                if self.visible_equation_context and re.search(
+                    r"\b(esta ecuaci[oó]n|esa ecuaci[oó]n|esta f[oó]rmula|aqu[ií]|este paso|ese t[eé]rmino|qu[eé] significa)\b",
+                    text,
+                    re.I,
+                ):
+                    eq_ctx = self.visible_equation_context
+                    llm_question = (
+                        f"{text}\n\n[Contexto de la pizarra visible actualmente — "
+                        f"Etapa: {eq_ctx.get('step_title', '')}; Ecuación visible: {eq_ctx.get('latex', '')}]"
+                    )
+                astro_ctx_block = self.build_astro_prompt_context(text)
+                if astro_ctx_block:
+                    llm_question = f"{llm_question}\n\n{astro_ctx_block}"
+                fluid_ctx_block = self.build_fluid_prompt_context(text)
+                if fluid_ctx_block:
+                    llm_question = f"{llm_question}\n\n{fluid_ctx_block}"
+
+                # Construcción paralela de simulación si ya es deterministamente inferible (Sección 12)
+                parallel_lab_task: asyncio.Task | None = None
+                if plan.needs_lab and not is_conversational_modifier(text):
+                    parallel_lab_task = asyncio.create_task(
+                        asyncio.to_thread(infer_dynamic_viz_from_question, text)
+                    )
+
+                # En charla libre sin tarjetas/código, streaming vocal directo de baja latencia;
+                # en explicaciones científicas con tarjetas, streaming progresivo de <<<VOZ>>> mientras
+                # se completa <<<PIZARRA>>> para reducir drásticamente el tiempo hasta la primera voz (Parte II, Sec. 5).
+                live_stream_speech = speak and (not plan.needs_cards) and (not plan.is_code)
+                progressive_voz_stream = speak and plan.needs_cards and (not plan.is_code)
+                voz_stream_started = False
+                voz_stream_closed = False
+                voz_stream_buf = ""
+                streamed_voz_live = False
+                executed_tools_in_turn: list[str] = []
+                executed_tool_records: list[dict] = []
+                voz_cue_filter = StreamingCueFilter()
+                speech_cue_filter = StreamingCueFilter()
+                latest_expr_cue: dict | None = None
+
+                temporal_ctx = (
+                    self.temporal.context_summary(session_started_mono=self.session_started_mono)
+                    if self.temporal is not None
+                    else ""
+                )
+                with timing(self.turn, "modelo_texto"):
+                    tool_decls = tool_registry.declarations_for_query(text)
+                    async for chunk in self.orchestrator.reasoning.stream_events(
+                        llm_question,
+                        context,
+                        recent,
+                        plan,
+                        tool_declarations=tool_decls,
+                        privacy_local_only=self.privacy_local_only,
+                        turn=self.turn,
+                        temporal_context=temporal_ctx,
+                    ):
+                        if chunk.kind == "notice":
+                            await self.emit_system_notice(chunk.text, level=chunk.level, code="cognitive_notice")
+                            await self.send("cognitive_status", cognitive=cognitive_router.status_snapshot(profile=self.profile))
+                            continue
+
+                        if chunk.kind == "meta":
+                            meta["llm"] = chunk.meta
+                            await self.send("cognitive_status", cognitive=cognitive_router.status_snapshot(profile=self.profile))
+                            continue
+
+                        if chunk.kind == "tool_call":
+                            fc_index += 1
+                            res = await tool_registry.execute(
+                                chunk.tool_name,
+                                chunk.tool_args,
+                                self._tool_ctx(),
+                                execution_id=f"{self.turn}-fc-{fc_index}",
+                            )
+                            if res.get("ok"):
+                                executed_tools_in_turn.append(res.get("tool") or chunk.tool_name)
+                            executed_tool_records.append({
+                                "tool": res.get("tool") or chunk.tool_name,
+                                "ok": bool(res.get("ok")),
+                                "summary": res.get("summary") or res.get("error", ""),
+                                "data": res.get("data", {}),
+                            })
+                            await self._dispatch_ui_events(res.get("ui_events", []))
+                            if res.get("summary"):
+                                executed_summaries.append(res["summary"])
+                            elif res.get("error"):
+                                await self.emit_system_notice(res["error"], level="warn", code="tool_error")
+                            continue
+
+                        if chunk.kind == "token" and chunk.text:
+                            full_raw_tokens.append(chunk.text)
+                            if not first_chunk_recorded:
+                                first_chunk_recorded = True
+                                record(self.turn, "primer_bloque", (time.perf_counter() - self.started) * 1000)
+
+                            if progressive_voz_stream and not voz_stream_closed:
+                                clean_tok_v, cues_v = voz_cue_filter.feed(chunk.text)
+                                if cues_v:
+                                    latest_expr_cue = cues_v[-1]
+                                voz_stream_buf += clean_tok_v
+                                if not voz_stream_started:
+                                    if "<<<VOZ>>>" in voz_stream_buf:
+                                        voz_stream_started = True
+                                        voz_stream_buf = voz_stream_buf.split("<<<VOZ>>>", 1)[1]
+                                if voz_stream_started:
+                                    end_marker = None
+                                    if "<<<FIN_VOZ>>>" in voz_stream_buf:
+                                        end_marker = "<<<FIN_VOZ>>>"
+                                    elif "<<<PIZARRA>>>" in voz_stream_buf:
+                                        end_marker = "<<<PIZARRA>>>"
+                                    if end_marker:
+                                        flushed_v, cues_fv = voz_cue_filter.flush()
+                                        if cues_fv:
+                                            latest_expr_cue = cues_fv[-1]
+                                        final_voz_piece = (voz_stream_buf.split(end_marker, 1)[0] + flushed_v)
+                                        final_voz_piece, _ = strip_internal_cues(final_voz_piece)
+                                        final_voz_piece = re.sub(r"\[(?:PASO|STEP|EQ|CODE)\s+[^\]]+\]", "", final_voz_piece, flags=re.I).strip()
+                                        voz_stream_closed = True
+                                        voz_stream_buf = ""
+                                        if final_voz_piece:
+                                            streamed_voz_live = True
+                                            speech_chunk_idx += 1
+                                            queue.put_nowait({
+                                                "id": f"{self.turn}-{max(1, speech_chunk_idx)}",
+                                                "step_id": f"{self.turn}-{max(1, speech_chunk_idx)}",
+                                                "spoken": final_voz_piece,
+                                                "brief": final_voz_piece,
+                                                "expression_cue": dict(latest_expr_cue) if latest_expr_cue else None,
+                                                "warning": "",
+                                                "language": lang,
+                                                "context_mode": ctx_mode,
+                                            })
+                                    elif not _has_unclosed_math_or_code(voz_stream_buf):
+                                        ready_piece, voz_stream_buf = extract_complete_vocal_prefix(voz_stream_buf, min_chars=185)
+                                        if ready_piece:
+                                            cleaned_piece, _ = strip_internal_cues(ready_piece)
+                                            cleaned_piece = re.sub(r"\[(?:PASO|STEP|EQ|CODE)\s+[^\]]+\]", "", cleaned_piece, flags=re.I).strip()
+                                            if cleaned_piece:
+                                                streamed_voz_live = True
+                                                speech_chunk_idx += 1
+                                                queue.put_nowait({
+                                                    "id": f"{self.turn}-{speech_chunk_idx}",
+                                                    "step_id": f"{self.turn}-{speech_chunk_idx}",
+                                                    "spoken": cleaned_piece,
+                                                    "brief": cleaned_piece,
+                                                    "expression_cue": dict(latest_expr_cue) if latest_expr_cue else None,
+                                                    "warning": "",
+                                                    "language": lang,
+                                                    "context_mode": ctx_mode,
+                                                })
+
+                            if live_stream_speech:
+                                clean_tok_s, cues_s = speech_cue_filter.feed(chunk.text)
+                                if cues_s:
+                                    latest_expr_cue = cues_s[-1]
+                                speech_buf += clean_tok_s
+                                if "```seraph-viz" in speech_buf.lower():
+                                    before_viz = re.split(r"```seraph-viz", speech_buf, maxsplit=1, flags=re.I)[0]
+                                    in_viz_block = True
+                                    speech_buf = ""
+                                    if before_viz.strip():
+                                        speech_chunk_idx += 1
+                                        queue.put_nowait({
+                                            "id": f"{self.turn}-1",
+                                            "step_id": f"{self.turn}-1",
+                                            "spoken": before_viz.strip(),
+                                            "brief": before_viz.strip(),
+                                            "expression_cue": dict(latest_expr_cue) if latest_expr_cue else None,
+                                            "warning": "",
+                                            "language": lang,
+                                            "context_mode": ctx_mode,
+                                        })
+                                    continue
+                                if in_viz_block:
+                                    if "```" in speech_buf:
+                                        in_viz_block = False
+                                        speech_buf = speech_buf.split("```", 1)[1]
+                                    else:
+                                        speech_buf = ""
+                                    continue
+
+                                # Jamás cortar en medio de código o de CUALQUIER delimitador LaTeX (incluyendo $ simple)
+                                if _has_unclosed_math_or_code(speech_buf):
+                                    continue
+
+                                ready_piece, speech_buf = extract_complete_vocal_prefix(speech_buf, min_chars=210)
+                                if ready_piece:
+                                    ready_piece_clean, _ = strip_internal_cues(ready_piece)
+                                    if ready_piece_clean:
+                                        speech_chunk_idx += 1
+                                        queue.put_nowait({
+                                            "id": f"{self.turn}-1",
+                                            "step_id": f"{self.turn}-1",
+                                            "spoken": ready_piece_clean,
+                                            "brief": ready_piece_clean,
+                                            "expression_cue": dict(latest_expr_cue) if latest_expr_cue else {"intent": "hablando", "intensity": 0.65, "gaze_target": "front"},
+                                            "warning": "",
+                                            "language": lang,
+                                            "context_mode": ctx_mode,
+                                        })
+
+                # Vaciar remanente hablado (solo en modo streaming directo)
+                if live_stream_speech and not in_viz_block:
+                    tail_flushed, tail_cues = speech_cue_filter.flush()
+                    if tail_cues:
+                        latest_expr_cue = tail_cues[-1]
+                    rem_clean, _ = strip_internal_cues(speech_buf + tail_flushed)
+                    if rem_clean:
+                        speech_chunk_idx += 1
+                        queue.put_nowait({
+                            "id": f"{self.turn}-1",
+                            "step_id": f"{self.turn}-1",
+                            "spoken": _close_dangling_math(rem_clean),
+                            "brief": _close_dangling_math(rem_clean),
+                            "expression_cue": dict(latest_expr_cue) if latest_expr_cue else None,
+                            "warning": "",
+                            "language": lang,
+                            "context_mode": ctx_mode,
+                        })
+
+                full_raw_text = _close_dangling_math("".join(full_raw_tokens).strip())
+
+                # VIAJE DE IDA Y VUELTA COMPLETO DE HERRAMIENTAS (Prioridad B):
+                # Si Gemini invocó herramientas y no sintetizó una respuesta final con sus datos,
+                # devolver los resultados REALES al razonamiento dentro del mismo turno.
+                if executed_tool_records and not full_raw_text:
+                    tool_evidence_lines = [
+                        f"- {tr['tool']} (ok={tr['ok']}): {tr['summary']}"
+                        for tr in executed_tool_records
+                    ]
+                    followup_prompt = (
+                        f"Pregunta original del usuario: {text}\n\n"
+                        f"[Resultados REALES de herramientas ejecutadas en este turno]:\n"
+                        + "\n".join(tool_evidence_lines)
+                        + "\n\nResponde al usuario con rigor científico basándote EXCLUSIVAMENTE en estos resultados reales. "
+                        "No inventes datos ni afirmes haber consultado fuentes adicionales."
+                    )
+                    synth_tokens: list[str] = []
+                    try:
+                        async for ch2 in self.orchestrator.reasoning.stream_events(
+                            followup_prompt,
+                            context,
+                            recent,
+                            plan,
+                            tool_declarations=None,
+                            privacy_local_only=self.privacy_local_only,
+                            turn=self.turn,
+                            temporal_context=temporal_ctx,
+                        ):
+                            if ch2.kind == "token" and ch2.text:
+                                synth_tokens.append(ch2.text)
+                    except Exception:
+                        synth_tokens = []
+                    synthesized = _close_dangling_math("".join(synth_tokens).strip())
+                    full_raw_text = synthesized or " ".join(executed_summaries)
+                    if speak and full_raw_text:
+                        sp_clean, _ = strip_internal_cues(full_raw_text)
+                        queue.put_nowait({
+                            "id": f"{self.turn}-1",
+                            "step_id": f"{self.turn}-1",
+                            "spoken": sp_clean,
+                            "brief": sp_clean,
+                            "warning": "",
+                            "language": lang,
+                            "context_mode": "general",
+                        })
+                elif not full_raw_text and executed_summaries:
+                    full_raw_text = " ".join(executed_summaries)
+                    if speak:
+                        sp_clean, _ = strip_internal_cues(full_raw_text)
+                        queue.put_nowait({
+                            "id": f"{self.turn}-1",
+                            "step_id": f"{self.turn}-1",
+                            "spoken": sp_clean,
+                            "brief": sp_clean,
+                            "warning": "",
+                            "language": lang,
+                            "context_mode": "general",
+                        })
+
+                if not full_raw_text:
+                    raise Fault("No se recibió contenido del motor cognitivo para esta consulta.")
+
+                # GUARDIA DE EVIDENCIA DE OBSERVATORIO (Prioridad B):
+                # Jamás afirmar haber revisado telemetría o catálogos astronómicos sin herramienta astro.* ejecutada en el turno.
+                ran_astro_tool = any(t.startswith("astro.") for t in executed_tools_in_turn)
+                fake_astro_claim = bool(re.search(
+                    r"\b(?:revis[eé]\s+(?:la\s+)?telemetr[ií]a|consult[eé]\s+(?:simbad|vizier|mast|atnf|el\s+cat[aá]logo)|seg[uú]n\s+la\s+telemetr[ií]a\s+del\s+visor)\b",
+                    full_raw_text,
+                    re.I,
+                ))
+                if fake_astro_claim and not ran_astro_tool:
+                    record(self.turn, "action_verification_guard", 0, "warn", "blocked_unverified_astro_claim")
+                    full_raw_text += (
+                        "\n\n*(Nota verificada: en este turno no se ejecutó ninguna consulta directa a catálogos ni telemetría del visor; "
+                        "pedime «mirá las coordenadas donde estoy» o «¿lo que está en la mira es un púlsar?» para consultarlo con evidencia real.)*"
+                    )
+
+                # GUARDIA DE VERIFICACIÓN DE ACCIONES REALES (Parte I, Sección 1):
+                # Jamás confirmar recordatorios/temporizadores ni generar HTML de temporizador falso sin herramienta ejecutada.
+                asked_temporal_action = bool(re.search(r"\b(recu[eé]rdame|recordatorio|temporizador|alarma|av[ií]same)\b", text, re.I))
+                ran_temporal_tool = any(t.startswith(("timer.", "reminder.", "agenda.")) for t in executed_tools_in_turn)
+                fake_html_timer = bool(re.search(r"(?:<!doctype\s+html|<html|<style|<script|setInterval\s*\()", full_raw_text, re.I))
+                fake_temporal_claim = bool(re.search(
+                    r"\b(?:he\s+programado\s+un\s+(?:temporizador|recordatorio)|temporizador\s+(?:visual\s+y\s+sonoro\s+)?(?:activado|programado)|recordatorio\s+programado)\b",
+                    full_raw_text,
+                    re.I,
+                ))
+                if (asked_temporal_action or fake_temporal_claim) and not ran_temporal_tool and (fake_html_timer or fake_temporal_claim):
+                    record(self.turn, "action_verification_guard", 0, "warn", "blocked_unverified_temporal_claim")
+                    full_raw_text = (
+                        "No se ejecutó ningún temporizador ni recordatorio real porque faltó confirmar el momento exacto "
+                        "en el programador temporal. Indícame por ejemplo «en un minuto» o «a las 18:30» y lo programo ahora mismo."
+                    )
+                    open_pedagogy = False
+                    plan.needs_cards = False
+
+                # 1) Extraer canal experimental ```seraph-viz ... ```
+                full_no_viz, viz_json = extract_viz_block(full_raw_text)
+                if viz_json is not None:
+                    try:
+                        meta["lab_spec"] = compile_visualization_spec(viz_json)
+                    except Exception as exc:
+                        record(self.turn, "laboratorio_viz", 0, "error", str(exc)[:140])
+                if parallel_lab_task is not None:
+                    try:
+                        par_spec = await parallel_lab_task
+                        if meta["lab_spec"] is None and par_spec is not None:
+                            meta["lab_spec"] = par_spec
+                    except Exception as exc:
+                        record(self.turn, "laboratorio_viz", 0, "error", str(exc)[:140])
+                elif meta["lab_spec"] is None and plan.needs_lab:
+                    try:
+                        meta["lab_spec"] = infer_dynamic_viz_from_question(text)
+                    except Exception as exc:
+                        record(self.turn, "laboratorio_viz", 0, "error", str(exc)[:140])
+
+                # Guardia contra falsa confirmación de simulación no ejecutada (Parte I, Sección 1)
+                ran_sim_tool = any(t.startswith("simulation.") for t in executed_tools_in_turn)
+                fake_sim_claim = bool(re.search(
+                    r"\b(?:he\s+(?:construido|ejecutado|actualizado|convertido)\s+la\s+simulaci[oó]n|ya\s+est[aá]\s+corriendo\s+en\s+el\s+laboratorio)\b",
+                    full_no_viz,
+                    re.I,
+                ))
+                if fake_sim_claim and not ran_sim_tool and meta["lab_spec"] is None:
+                    auto_spec = infer_dynamic_viz_from_question(text)
+                    if auto_spec is not None:
+                        meta["lab_spec"] = auto_spec
+                    else:
+                        record(self.turn, "action_verification_guard", 0, "warn", "blocked_unverified_sim_claim")
+                        full_no_viz += "\n\n*(Nota técnica: esta simulación todavía no fue ejecutada en el laboratorio; pídelo explícitamente indicando el modelo físico para construirla.)*"
+
+                # 2) Separar representación verbal (<<<VOZ>>>) y científica formal (<<<PIZARRA>>>)
+                #    y limpiar SIEMPRE marcadores internos [[EXPR:...]] / [[PASO:...]] del canal visible y del historial.
+                explicit_voz, full_clean_markdown = extract_dual_channels(full_no_viz)
+                full_clean_markdown, extracted_cues = strip_internal_cues(full_clean_markdown)
+                if extracted_cues and not latest_expr_cue:
+                    latest_expr_cue = extracted_cues[-1]
+                if latest_expr_cue:
+                    await self.send("ui_command", action="expression_cue", cue=latest_expr_cue)
+
+                # 3) Construir tarjetas por unidades semánticas de conocimiento con eq_id estables
+                has_math_or_code = bool(re.search(r"\\\[|\\\(|```", full_clean_markdown))
+                should_have_cards = plan.needs_cards or has_math_or_code
+                open_pedagogy = should_have_cards
+
+                semantic_cards = build_semantic_cards(
+                    full_clean_markdown,
+                    needs_cards=should_have_cards,
+                    is_code=plan.is_code,
+                )
+
+                global_eq_seq = 0
+                if semantic_cards:
+                    for idx, sc in enumerate(semantic_cards, start=1):
+                        with timing(self.turn, "matematicas"):
+                            rendered = await _safe_represent(
+                                sc["content"], turn=self.turn, context_mode=ctx_mode, lang=lang
+                            )
+                        step_id = f"{self.turn}-{idx}"
+                        # Asignar IDs estables únicos a cada ecuación de bloque dentro de la tarjeta
+                        for part in rendered.get("parts", []):
+                            if part.get("block"):
+                                global_eq_seq += 1
+                                part["eq_id"] = f"{self.turn}-eq-{global_eq_seq}"
+                        for eq in rendered.get("equations", []):
+                            if eq.get("block"):
+                                eq["step_id"] = step_id
+                        step = dict(
+                            rendered,
+                            role=sc["role"],
+                            title=sc["title"],
+                            id=step_id,
+                            brief=rendered["spoken"],
+                            language=lang,
+                            synced_segments=[],
+                        )
+                        rendered_steps.append(step)
+                else:
+                    rendered = await _safe_represent(
+                        full_clean_markdown, turn=self.turn, context_mode="general", lang=lang
+                    )
+                    step = dict(
+                        rendered,
+                        role="paso",
+                        title="Conversación",
+                        id=f"{self.turn}-1",
+                        brief=rendered["spoken"],
+                        language=lang,
+                        synced_segments=[],
+                    )
+                    rendered_steps.append(step)
+
+                # 4) Construir correspondencia semántica Voz ↔ Tarjeta ↔ Ecuación ↔ Código
+                narration_source = explicit_voz if explicit_voz else full_clean_markdown
+                synced_segments = parse_synced_speech_segments(narration_source, rendered_steps)
+                # Asociar a cada tarjeta su propia narración natural (para "Repetir paso")
+                if synced_segments and explicit_voz:
+                    per_step_texts: dict[str, list[str]] = {}
+                    for seg in synced_segments:
+                        clean_seg, _ = reformulate_speech_segment(
+                            seg["spoken"], context_mode=ctx_mode, lang=lang, detailed=self.detail
+                        )
+                        if clean_seg:
+                            per_step_texts.setdefault(seg["step_id"], []).append(clean_seg)
+                    for st in rendered_steps:
+                        segs = per_step_texts.get(st["id"])
+                        if segs:
+                            joined = " ".join(segs)
+                            st["brief"] = joined
+                            st["spoken"] = joined
+                            st["synced_segments"] = segs
+
+                # Emitir las tarjetas científicas al frontend ANTES de reproducir los segmentos sincronizados
+                for st in rendered_steps:
+                    await self.send(
+                        "block",
+                        response_id=self.turn,
+                        question=text,
+                        math=any("latex" in p for p in st.get("parts", [])),
+                        card_type=meta["card_type"] if open_pedagogy else "conversacion",
+                        open_pedagogy=open_pedagogy,
+                        step=st,
+                    )
+
+                # Encolar la narración sincronizada (si no se transmitió ya en streaming directo ni en <<<VOZ>>> progresivo)
+                if speak and not live_stream_speech and not streamed_voz_live:
+                    if synced_segments:
+                        for seg in synced_segments:
+                            queue.put_nowait({
+                                **seg,
+                                "language": lang,
+                                "context_mode": ctx_mode,
+                            })
+                    else:
+                        for st in rendered_steps:
+                            queue.put_nowait({
+                                "id": st["id"],
+                                "step_id": st["id"],
+                                "spoken": st["spoken"],
+                                "brief": st["brief"],
+                                "warning": st.get("warning", ""),
+                                "language": lang,
+                                "context_mode": ctx_mode,
+                            })
+
+            # 4. Auditoría dimensional selectiva (omitir en conversación cotidiana, filosofía o programación)
+            if meta["validation"] is not None:
+                validation = meta["validation"]
+            elif open_pedagogy and not plan.is_code:
+                try:
+                    validation = audit_llm_response(text, full_clean_markdown).to_dict()
+                except Exception as exc:
+                    record(self.turn, "auditoria", 0, "error", f"{type(exc).__name__}: {str(exc)[:120]}")
+                    validation = ValidationReport(status="unverified", verified=False).to_dict()
+            else:
+                validation = ValidationReport(status="conversational", verified=False, method="No aplica validación CAS").to_dict()
+
+            math_active = any(any("latex" in p for p in s.get("parts", [])) for s in rendered_steps)
+            structured = await self.orchestrator.build_structured_response(
+                question=text,
+                steps=rendered_steps,
+                definitions=meta["definitions"],
+                validation=validation,
+                card_type=meta["card_type"],
+                visuals=meta["visuals"],
+                pedagogy=meta["pedagogy"],
+                math_active=math_active,
+            )
+            # Recalcular speech_text contextual/multilingüe limpio (priorizando canal verbal <<<VOZ>>> si existió)
+            speech_src_for_card = explicit_voz if explicit_voz else full_clean_markdown
+            clean_speech_full, _ = validate_speech_text(speech_src_for_card, context_mode=ctx_mode, lang=lang, detailed=self.detail)
+
+            card = {
+                "id": self.turn,
+                "title": text[:95],
+                "question": text,
+                "scientific_topic": self.active_scientific_topic,
+                "math": math_active,
+                "card_type": structured.card_type,
+                "open_pedagogy": open_pedagogy,
+                "language": lang,
+                "steps": rendered_steps,
+                "display_text": full_clean_markdown,
+                "speech_text": clean_speech_full,
+                "speech_segments": split_speech_segments(clean_speech_full),
+                "equations": structured.equations,
+                "definitions": structured.definitions,
+                "validation": structured.validation,
+                "visual_state": structured.visual_state,
+                "visuals": structured.visuals,
+                "pedagogy": structured.pedagogy,
+                "llm": meta.get("llm", {}),
+                "lab_spec": meta.get("lab_spec"),
+                "status": structured.validation.get("status", "pending"),
+            }
+            self.profile.remember(card)
+            self.last_card = card
+            self.current_step_index = 0
+            self.paused_step_index = None
+
+            await self.send(
+                "answer",
+                source=full_clean_markdown,
+                card=card,
+                open_pedagogy=open_pedagogy,
+                language=lang,
+                display_text=full_clean_markdown,
+                speech_text=clean_speech_full,
+                speech_segments=card["speech_segments"],
+                equations=structured.equations,
+                definitions=structured.definitions,
+                validation=structured.validation,
+                visual_state=structured.visual_state,
+                llm=meta.get("llm", {}),
+                lab_spec=meta.get("lab_spec"),
+            )
+
+            # Activar el canal experimental SOLO si se generó una visualización pertinente
+            if meta.get("lab_spec") is not None:
+                self.active_simulation = meta["lab_spec"]
+                await self.send("ui_command", action="simulation_loaded", simulation=meta["lab_spec"], open_lab=bool(plan.needs_lab))
+
+            concepts = [d.get("name", "") for d in structured.definitions if d.get("name")]
+            self.orchestrator.memory.record_turn(text, full_clean_markdown, concepts=concepts)
+            try:
+                self._persist_conversation_turn(text, full_clean_markdown, topic=plan.discipline)
+            except Exception as exc:
+                record(self.turn, "persistencia_conv", 0, "error", str(exc)[:120])
+
+            if audio_job:
+                queue.put_nowait(None)
+                await audio_job
+            await self.emit_state("listo")
+            await self.send("done", played_segments=list(self.played_segments))
+        except asyncio.CancelledError:
+            outcome = "cancelado"
+            raise
+        except Exception as exc:
+            outcome = "error"
+            detail = f"{type(exc).__name__}: {str(exc)[:180]}"
+            record(self.turn, "respuesta", 0, "error", detail)
+            await self.emit_state("error", layer="diagnostico_error")
+            user_msg = str(exc) if isinstance(exc, Fault) else f"Error en el procesamiento ({type(exc).__name__}). Consulta Diagnóstico técnico."
+            await self.emit_system_notice(user_msg, level="error", code=type(exc).__name__)
+            await self.send("error", message=user_msg, stage_error=detail)
+        finally:
+            if audio_job and not audio_job.done():
+                audio_job.cancel()
+                with suppress(asyncio.CancelledError):
+                    await audio_job
+            record(self.turn, "turno_servidor", (time.perf_counter() - self.started) * 1000, outcome)
+
+    async def replay(self, card, steps, detailed):
+        await self.emit_state("procesando", math_active=card.get("math", False), layer="sintesis_voz")
+        queue = asyncio.Queue()
+        for step in steps:
+            queue.put_nowait(step)
+        queue.put_nowait(None)
+        await self.speak_steps(queue, card["id"], detailed, lang=card.get("language", "es"))
+        await self.emit_state("listo")
+        await self.send("done")
+
+    async def control(self, msg: dict):
+        op = msg.get("type")
+        if op == "playback":
+            if msg.get("event") in {"inicio", "fin", "error", "cancelado"}:
+                for generation, turn, started in reversed(self.recent_turns):
+                    if msg.get("gen") == generation:
+                        record(
+                            turn,
+                            "reproduccion_" + msg["event"],
+                            (time.perf_counter() - started) * 1000,
+                            "error" if msg["event"] == "error" else "ok",
+                        )
+                        break
+            return
+        if op == "reading":
+            self.detail = msg.get("detailed") is True
+            return
+        if op == "ui_step":
+            idx = msg.get("step_index")
+            if isinstance(idx, int) and idx >= 0:
+                self.current_step_index = idx
+            if isinstance(msg.get("visible_equation"), dict):
+                self.visible_equation_context = msg["visible_equation"]
+            return
+        if op == "privacy":
+            self.privacy_local_only = msg.get("local_only") is True
+            await self.emit_system_notice(
+                "Modo privado local activado para esta sesión." if self.privacy_local_only else "Modo privado local desactivado.",
+                level="info",
+                code="privacy_toggle",
+            )
+            return
+        if op == "set_ai_mode":
+            mode = str(msg.get("mode") or "auto")
+            snap = cognitive_router.set_mode(mode)
+            await self.send("cognitive_status", cognitive=snap)
+            return
+        if op == "astro_state_sync":
+            # Sincronización bidireccional del visor astronómico por pestaña/sesión (con orden por revisión)
+            state_payload = msg.get("state") if isinstance(msg.get("state"), dict) else {k: v for k, v in msg.items() if k != "type"}
+            self.update_astro_viewport_state(state_payload)
+            return
+        if op == "fluid_state_sync":
+            state_payload = msg.get("state") if isinstance(msg.get("state"), dict) else {k: v for k, v in msg.items() if k != "type"}
+            self.update_fluid_state(state_payload)
+            return
+        if op == "astro_layer_confirmed":
+            # Confirmación visual de bucle cerrado desde el navegador (Aladin Lite FITS/WCS renderizado)
+            conf = {
+                "request_id": str(msg.get("request_id") or self.turn),
+                "obs_id": str(msg.get("obs_id") or ""),
+                "product_id": str(msg.get("product_id") or ""),
+                "layer_id": str(msg.get("layer_id") or "science_fits_layer"),
+                "status": str(msg.get("status") or "unknown"),
+                "mission": str(msg.get("mission") or ""),
+                "instrument": str(msg.get("instrument") or ""),
+                "filters": str(msg.get("filters") or ""),
+                "proposal_id": str(msg.get("proposal_id") or ""),
+                "ra_deg": msg.get("ra_deg"),
+                "dec_deg": msg.get("dec_deg"),
+                "fov_deg": msg.get("fov_deg"),
+                "render_ms": msg.get("render_ms"),
+                "error": str(msg.get("error") or ""),
+                "confirmed_at": time.time(),
+            }
+            self.astro_layer_confirmations.append(conf)
+            if len(self.astro_layer_confirmations) > 20:
+                self.astro_layer_confirmations = self.astro_layer_confirmations[-20:]
+            app_st = getattr(self, "app_state", None)
+            if app_st is not None:
+                app_st.last_astro_confirmation = conf
+            record(
+                conf["request_id"],
+                "astro_layer_confirmed",
+                float(conf.get("render_ms") or 0.0),
+                "ok" if conf["status"] == "rendered" else "error",
+                f"{conf['obs_id']}:{conf['status']}",
+            )
+            if conf["status"] == "rendered":
+                label = f"{conf['mission']} {conf['instrument']} {conf['filters']}".strip() or conf["obs_id"]
+                await self.emit_system_notice(
+                    f"Confirmación visual en Aladin Lite: ya estás viendo {label} ({conf['obs_id']}).",
+                    level="info",
+                    code="astro_layer_rendered",
+                )
+            elif conf["status"] == "error":
+                await self.emit_system_notice(
+                    f"La capa científica {conf['obs_id']} no pudo dibujarse en Aladin: {conf['error'] or 'error de carga'}.",
+                    level="warn",
+                    code="astro_layer_error",
+                )
+            return
+        if op == "tool":
+            tool_name = str(msg.get("name") or "")
+            args = msg.get("args") if isinstance(msg.get("args"), dict) else {}
+            confirmed = msg.get("confirmed") is True
+            exec_id = str(msg.get("execution_id") or "") or None
+            res = await tool_registry.execute(tool_name, args, self._tool_ctx(), execution_id=exec_id, confirmed=confirmed)
+            await self._dispatch_ui_events(res.get("ui_events", []))
+            await self.send("tool_result", results=[res], summary=res.get("summary") or res.get("error", ""))
+            return
+
+        if op not in {"text", "interrupt", "mic_on", "mic_off", "replay"}:
+            raise ValueError(
+                f"Acción no reconocida: '{op}'. Acciones admitidas: "
+                "text, interrupt, mic_on, mic_off, replay, reading, playback, ui_step, set_ai_mode, tool, privacy."
+            )
+        seq = msg.get("seq")
+        if type(seq) is not int or seq <= self.seq:
+            raise ValueError("Secuencia de control incorrecta.")
+        if self.microphone:
+            self.microphone.discard()
+        await self.cancel_job()
+        self.seq = seq
+        await self.reset()
+        if op == "text":
+            content = msg.get("text")
+            if not isinstance(content, str) or not (0 < len(content.strip()) <= 4000):
+                raise ValueError("Escribe entre 1 y 4000 caracteres.")
+            if isinstance(msg.get("privacy_local_only"), bool):
+                self.privacy_local_only = msg["privacy_local_only"]
+            if isinstance(msg.get("visible_equation"), dict):
+                self.visible_equation_context = msg["visible_equation"]
+            if isinstance(msg.get("astro_state"), dict):
+                self.update_astro_viewport_state(msg["astro_state"])
+            if isinstance(msg.get("fluid_state"), dict):
+                self.update_fluid_state(msg["fluid_state"])
+            self.job = asyncio.create_task(self.respond(text=content.strip(), speak=msg.get("speak") is True))
+        elif op == "replay":
+            card = await asyncio.to_thread(self.profile.find_card, str(msg.get("response_id", "")))
+            if card is None:
+                raise ValueError("La respuesta ya no está disponible. Guarda las que quieras conservar.")
+            step_id = msg.get("step_id")
+            steps = [s for s in card["steps"] if step_id is None or s["id"] == step_id]
+            if not steps:
+                raise ValueError("Ese paso no existe.")
+            self.job = asyncio.create_task(self.replay(card, steps, msg.get("detailed") is True))
+        elif op == "mic_on":
+            if self.microphone is None:
+                self.microphone = await asyncio.to_thread(Microphone)
+            await self.send("mic_ready")
+        elif op == "mic_off" and self.microphone:
+            await self.microphone.vad.cleanup()
+            self.microphone = None
+        if op not in {"text", "replay"}:
+            await self.emit_state("escuchando" if self.microphone else "listo")
+
+    async def audio(self, data: bytes):
+        if self.microphone is None:
+            return
+        event, pcm = await self.microphone.feed(data)
+        if event == "start":
+            await self.reset()
+            await self.emit_state("escuchando", layer="percepcion")
+        elif event == "end":
+            record(self.turn, "vad_analisis", self.microphone.elapsed_vad)
+            self.microphone.elapsed_vad = 0
+            record(self.turn, "audio_entrada", len(pcm) / 32)
+            self.job = asyncio.create_task(self.respond(pcm=pcm, speak=True))
+        elif event == "limit":
+            await self.emit_system_notice(
+                "El turno de voz superó 45 segundos. Haz una pausa y prueba de nuevo.",
+                level="warn",
+                code="audio_limit",
+            )
+            await self.send(
+                "error",
+                message="El turno superó 45 segundos. Haz una pausa y prueba con una pregunta más corta.",
+            )
+
+    async def close(self):
+        try:
+            await self.cancel_job()
+        finally:
+            if self.microphone:
+                await self.microphone.vad.cleanup()

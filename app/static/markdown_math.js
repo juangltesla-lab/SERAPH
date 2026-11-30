@@ -1,0 +1,482 @@
+/**
+ * Renderizador unificado y seguro de Markdown + KaTeX MathML + SVG.
+ * Garantiza cero delimitadores Markdown crudos (**, ##, `) y cero LaTeX sin renderizar
+ * en títulos, definiciones, símbolos, ecuaciones, tablas, demostraciones y tarjetas guardadas.
+ */
+
+export function appendSafeMathML(container, mathml, fallbackText = "") {
+  if (mathml) {
+    const xml = new DOMParser().parseFromString(mathml, "application/xml");
+    const root = xml.documentElement;
+    if (root && root.localName === "math" && root.namespaceURI === "http://www.w3.org/1998/Math/MathML") {
+      container.append(document.importNode(root, true));
+      return true;
+    }
+  }
+  if (fallbackText) {
+    container.append(document.createTextNode(fallbackText));
+  }
+  return false;
+}
+
+export function appendSafeSvg(container, svgText) {
+  if (!svgText) return false;
+  const normalized = svgText.includes("xmlns=")
+    ? svgText
+    : svgText.replace("<svg", '<svg xmlns="http://www.w3.org/2000/svg"');
+  const doc = new DOMParser().parseFromString(normalized, "image/svg+xml");
+  const root = doc.documentElement;
+  if (root && root.localName === "svg" && root.namespaceURI === "http://www.w3.org/2000/svg") {
+    for (const bad of root.querySelectorAll("script, foreignObject")) bad.remove();
+    container.append(document.importNode(root, true));
+    return true;
+  }
+  return false;
+}
+
+function appendInlineMarkdown(parent, text) {
+  // Tokenizar negrita (**...**), cursiva (*...*) y código en línea (`...`)
+  const pattern = /(\*\*[^*\n]+?\*\*|`[^`\n]+?`|\*[^*\n]+?\*)/g;
+  let last = 0;
+  for (const match of text.matchAll(pattern)) {
+    if (match.index > last) {
+      parent.append(document.createTextNode(text.slice(last, match.index)));
+    }
+    const token = match[0];
+    if (token.startsWith("**") && token.endsWith("**")) {
+      const strong = document.createElement("strong");
+      strong.textContent = token.slice(2, -2);
+      parent.append(strong);
+    } else if (token.startsWith("`") && token.endsWith("`")) {
+      const code = document.createElement("code");
+      code.className = "inline-code";
+      code.textContent = token.slice(1, -1);
+      parent.append(code);
+    } else if (token.startsWith("*") && token.endsWith("*")) {
+      const em = document.createElement("em");
+      em.textContent = token.slice(1, -1);
+      parent.append(em);
+    }
+    last = match.index + token.length;
+  }
+  if (last < text.length) {
+    parent.append(document.createTextNode(text.slice(last)));
+  }
+}
+
+function renderMarkdownSegment(container, rawText) {
+  const lines = rawText.replace(/\r\n/g, "\n").split("\n");
+  let listEl = null;
+  let listTag = null;
+  let tableRows = [];
+
+  const flushList = () => {
+    if (listEl) {
+      container.append(listEl);
+      listEl = null;
+      listTag = null;
+    }
+  };
+
+  const flushTable = () => {
+    if (!tableRows.length) return;
+    const wrap = document.createElement("div");
+    wrap.className = "md-table-wrap";
+    const table = document.createElement("table");
+    table.className = "md-table";
+    tableRows.forEach((cells, rIdx) => {
+      if (rIdx === 1 && cells.every((c) => /^:?-{2,}:?$/.test(c.trim()))) return;
+      const tr = document.createElement("tr");
+      cells.forEach((cell) => {
+        const td = document.createElement(rIdx === 0 ? "th" : "td");
+        appendInlineMarkdown(td, cell.trim());
+        tr.append(td);
+      });
+      table.append(tr);
+    });
+    wrap.append(table);
+    container.append(wrap);
+    tableRows = [];
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) {
+      flushList();
+      flushTable();
+      continue;
+    }
+
+    // Tabla Markdown
+    if (trimmed.startsWith("|") && trimmed.endsWith("|") && trimmed.includes("|")) {
+      flushList();
+      const cells = trimmed.slice(1, -1).split("|");
+      tableRows.push(cells);
+      continue;
+    }
+    flushTable();
+
+    // Encabezado Markdown (### ...)
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      flushList();
+      const h = document.createElement("h4");
+      h.className = "md-heading";
+      appendInlineMarkdown(h, hMatch[2]);
+      container.append(h);
+      continue;
+    }
+
+    // Lista con viñetas
+    const ulMatch = trimmed.match(/^[-•*]\s+(.+)$/);
+    if (ulMatch) {
+      if (listTag !== "ul") {
+        flushList();
+        listEl = document.createElement("ul");
+        listEl.className = "md-list";
+        listTag = "ul";
+      }
+      const li = document.createElement("li");
+      appendInlineMarkdown(li, ulMatch[1]);
+      listEl.append(li);
+      continue;
+    }
+
+    // Lista numerada
+    const olMatch = trimmed.match(/^\d+[.)]\s+(.+)$/);
+    if (olMatch) {
+      if (listTag !== "ol") {
+        flushList();
+        listEl = document.createElement("ol");
+        listEl.className = "md-list";
+        listTag = "ol";
+      }
+      const li = document.createElement("li");
+      appendInlineMarkdown(li, olMatch[1]);
+      listEl.append(li);
+      continue;
+    }
+
+    flushList();
+    const p = document.createElement("p");
+    p.className = "md-para";
+    appendInlineMarkdown(p, trimmed);
+    container.append(p);
+  }
+  flushList();
+  flushTable();
+}
+
+const CODE_KEYWORDS = new Set([
+  "def", "class", "return", "if", "elif", "else", "for", "while", "in", "import", "from", "as",
+  "try", "except", "finally", "with", "yield", "async", "await", "pass", "break", "continue",
+  "True", "False", "None", "and", "or", "not", "is", "lambda", "const", "let", "var", "function",
+  "export", "default", "new", "int", "float", "double", "void", "struct", "public", "private",
+]);
+
+function renderHighlightedCode(codeEl, rawCode) {
+  const tokenRe = /(#[^\n]*|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+  const lines = rawCode.split("\n");
+  lines.forEach((lineText, idx) => {
+    const lineSpan = document.createElement("span");
+    lineSpan.className = "code-line";
+    lineSpan.dataset.line = String(idx + 1);
+    let last = 0;
+    for (const m of lineText.matchAll(tokenRe)) {
+      if (m.index > last) lineSpan.append(document.createTextNode(lineText.slice(last, m.index)));
+      const tok = m[0];
+      const span = document.createElement("span");
+      if (tok.startsWith("#") || tok.startsWith("//")) span.className = "tok-com";
+      else if (tok.startsWith('"') || tok.startsWith("'")) span.className = "tok-str";
+      else if (/^\d/.test(tok)) span.className = "tok-num";
+      else if (CODE_KEYWORDS.has(tok)) span.className = "tok-kw";
+      else {
+        lineSpan.append(document.createTextNode(tok));
+        last = m.index + tok.length;
+        continue;
+      }
+      span.textContent = tok;
+      lineSpan.append(span);
+      last = m.index + tok.length;
+    }
+    if (last < lineText.length) lineSpan.append(document.createTextNode(lineText.slice(last)));
+    if (idx < lines.length - 1) lineSpan.append(document.createTextNode("\n"));
+    codeEl.append(lineSpan);
+  });
+}
+
+function buildCodeBlockWidget(fencedText) {
+  const langMatch = fencedText.match(/^```([a-zA-Z0-9_+-]*)\n?/);
+  const lang = (langMatch && langMatch[1]) ? langMatch[1] : "código";
+  const body = fencedText.replace(/^```[a-zA-Z0-9_+-]*\n?/, "").replace(/\n?```$/, "");
+
+  const wrap = document.createElement("div");
+  wrap.className = "code-card";
+  const head = document.createElement("div");
+  head.className = "code-card-head";
+  const badge = document.createElement("span");
+  badge.className = "code-lang";
+  badge.textContent = lang;
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "code-copy-btn";
+  copyBtn.textContent = "Copiar";
+  copyBtn.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(body);
+      copyBtn.textContent = "Copiado ✓";
+      setTimeout(() => { copyBtn.textContent = "Copiar"; }, 1800);
+    } catch {
+      copyBtn.textContent = "Error";
+    }
+  };
+  head.append(badge, copyBtn);
+
+  const pre = document.createElement("pre");
+  pre.className = "code-block";
+  const codeEl = document.createElement("code");
+  renderHighlightedCode(codeEl, body);
+  pre.append(codeEl);
+  wrap.append(head, pre);
+  return wrap;
+}
+
+/**
+ * Renderiza un paso/respuesta con partes mixtas de texto Markdown, código y fórmulas MathML.
+ * Evita recortar ecuaciones pequeñas con contenedores de scroll y añade botón "Ampliar" para bloques largos.
+ */
+export function renderRichMath(target, result, { onExpandEquation } = {}) {
+  const body = document.createElement("div");
+  body.className = "rich-body";
+  const parts = result.parts || [];
+
+  let currentInlineHost = null;
+
+  const ensureInlineHost = () => {
+    if (!currentInlineHost) {
+      currentInlineHost = document.createElement("p");
+      currentInlineHost.className = "md-para";
+      body.append(currentInlineHost);
+    }
+    return currentInlineHost;
+  };
+
+  for (const part of parts) {
+    if (part.text !== undefined) {
+      const txt = part.text;
+      if (txt.startsWith("```") && txt.endsWith("```")) {
+        currentInlineHost = null;
+        body.append(buildCodeBlockWidget(txt));
+        continue;
+      }
+      // Soportar bloques desplegables seguros <details><summary>...</summary>...</details> para álgebra auxiliar
+      const detMatch = txt.match(/<details>\s*<summary>([\s\S]*?)<\/summary>([\s\S]*?)<\/details>/i);
+      if (detMatch) {
+        currentInlineHost = null;
+        const before = txt.slice(0, detMatch.index).trim();
+        if (before) renderMarkdownSegment(body, before);
+        const det = document.createElement("details");
+        det.className = "algebra-drawer";
+        const sum = document.createElement("summary");
+        sum.textContent = detMatch[1].trim() || "Desarrollo algebraico auxiliar";
+        det.append(sum);
+        const inner = document.createElement("div");
+        inner.className = "algebra-drawer-body";
+        renderMarkdownSegment(inner, detMatch[2].trim());
+        det.append(inner);
+        body.append(det);
+        const after = txt.slice(detMatch.index + detMatch[0].length).trim();
+        if (after) renderMarkdownSegment(body, after);
+        continue;
+      }
+      // Si contiene saltos de línea, encabezados, listas o tablas, renderizar por bloques
+      if (txt.includes("\n") || /^(\s*[-•*#]|\s*\d+[.)]|\s*\|)/.test(txt)) {
+        const blocks = txt.split(/\n{2,}/);
+        blocks.forEach((blk, idx) => {
+          const isTrailingInline = idx === blocks.length - 1 && !txt.endsWith("\n") && !/^(\s*[-•*#]|\s*\d+[.)]|\s*\|)/.test(blk.trim());
+          if (idx === 0 && currentInlineHost && !/^(\s*[-•*#]|\s*\d+[.)]|\s*\|)/.test(blk.trim())) {
+            appendInlineMarkdown(currentInlineHost, blk);
+            if (blocks.length > 1) currentInlineHost = null;
+          } else if (isTrailingInline && !blk.includes("\n")) {
+            currentInlineHost = document.createElement("p");
+            currentInlineHost.className = "md-para";
+            appendInlineMarkdown(currentInlineHost, blk);
+            body.append(currentInlineHost);
+          } else {
+            currentInlineHost = null;
+            renderMarkdownSegment(body, blk);
+          }
+        });
+      } else {
+        appendInlineMarkdown(ensureInlineHost(), txt);
+      }
+      continue;
+    }
+
+    // Fórmula matemática (bloque o en línea) con ID estable y scroll horizontal localizado (jamás recortada a 800×480)
+    if (part.block) {
+      currentInlineHost = null;
+      const eqWrap = document.createElement("div");
+      eqWrap.className = "math-display-wrap";
+      if (part.eq_id) eqWrap.dataset.eqId = part.eq_id;
+      if (part.latex) eqWrap.dataset.latex = part.latex;
+      const viewport = document.createElement("div");
+      viewport.className = "math-scroll-viewport";
+      const eqSpan = document.createElement("div");
+      eqSpan.className = "math-block";
+      appendSafeMathML(eqSpan, part.mathml, part.source);
+      viewport.append(eqSpan);
+      eqWrap.append(viewport);
+
+      const eqTools = document.createElement("div");
+      eqTools.className = "eq-tools";
+      const zoomBtn = document.createElement("button");
+      zoomBtn.type = "button";
+      zoomBtn.className = "eq-expand-btn";
+      zoomBtn.textContent = "Zoom";
+      zoomBtn.onclick = () => {
+        const zoomed = eqWrap.classList.toggle("is-zoomed");
+        zoomBtn.textContent = zoomed ? "Normal" : "Zoom";
+      };
+      eqTools.append(zoomBtn);
+      if (onExpandEquation && (part.latex || "").length > 26) {
+        const expandBtn = document.createElement("button");
+        expandBtn.type = "button";
+        expandBtn.className = "eq-expand-btn";
+        expandBtn.textContent = "Ampliar";
+        expandBtn.onclick = () => onExpandEquation(part);
+        eqTools.append(expandBtn);
+      }
+      eqWrap.append(eqTools);
+      body.append(eqWrap);
+    } else {
+      const span = document.createElement("span");
+      span.className = "math-inline";
+      appendSafeMathML(span, part.mathml, part.source);
+      ensureInlineHost().append(span);
+    }
+  }
+
+  target.append(body);
+
+  if (result.warning) {
+    const msg = document.createElement("small");
+    msg.className = "error";
+    msg.textContent = result.warning;
+    target.append(msg);
+  }
+}
+
+const _universalMathCache = new Map();
+
+export async function renderUniversalMath(container, latex, { block = false, fallbackText = "" } = {}) {
+  const lx = String(latex || "").trim();
+  if (!lx) return false;
+  if (_universalMathCache.has(lx)) {
+    return appendSafeMathML(container, _universalMathCache.get(lx), fallbackText || lx);
+  }
+  try {
+    const resp = await fetch("/api/math/render", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ formulas: [{ latex: lx, block }] }),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      const first = data?.results?.[0];
+      if (first?.valid && first?.mathml) {
+        _universalMathCache.set(lx, first.mathml);
+        return appendSafeMathML(container, first.mathml, fallbackText || lx);
+      }
+    }
+  } catch {}
+  return appendSafeMathML(container, "", fallbackText || lx);
+}
+
+/**
+ * Renderizador universal con tipos explícitos (`text` | `math` | `code` | `pseudocode`)
+ * para evitar cualquier LaTeX crudo en historial, memoria, definiciones, tarjetas y laboratorio.
+ */
+export async function renderUniversalContent(container, rawText, { contentType = "auto" } = {}) {
+  const txt = String(rawText || "");
+  if (!txt.trim()) return;
+  if (contentType === "code" || contentType === "pseudocode") {
+    const fence = txt.startsWith("```") ? txt : `\`\`\`${contentType === "pseudocode" ? "pseudocódigo" : "código"}\n${txt}\n\`\`\``;
+    container.append(buildCodeBlockWidget(fence));
+    return;
+  }
+  if (contentType === "math") {
+    const wrap = document.createElement("div");
+    wrap.className = "math-scroll-viewport";
+    await renderUniversalMath(wrap, txt, { block: true, fallbackText: txt });
+    container.append(wrap);
+    return;
+  }
+  // Detectar fórmulas LaTeX inline/bloque dentro de texto enriquecido (historial, memoria, notas)
+  const mathTokenRe = /(\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|\$(?![\s$])[^$\n]+?(?<![\s\\])\$)/g;
+  if (!mathTokenRe.test(txt)) {
+    renderMarkdownSegment(container, txt);
+    return;
+  }
+  mathTokenRe.lastIndex = 0;
+  const parts = [];
+  const formulas = [];
+  let last = 0;
+  for (const m of txt.matchAll(mathTokenRe)) {
+    if (m.index > last) parts.push({ text: txt.slice(last, m.index) });
+    const tok = m[0];
+    const block = tok.startsWith("\\[") || tok.startsWith("$$");
+    const trim = tok.startsWith("$") && !block ? 1 : 2;
+    const lx = tok.slice(trim, -trim);
+    const item = { source: tok, latex: lx, block, mathml: _universalMathCache.get(lx) || "" };
+    parts.push(item);
+    if (!item.mathml) formulas.push(item);
+    last = m.index + tok.length;
+  }
+  if (last < txt.length) parts.push({ text: txt.slice(last) });
+
+  if (formulas.length) {
+    try {
+      const resp = await fetch("/api/math/render", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ formulas: formulas.map((f) => ({ latex: f.latex, block: f.block })) }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        (data?.results || []).forEach((res, idx) => {
+          if (res?.valid && res?.mathml) {
+            formulas[idx].mathml = res.mathml;
+            _universalMathCache.set(formulas[idx].latex, res.mathml);
+          }
+        });
+      }
+    } catch {}
+  }
+  renderRichMath(container, { parts });
+}
+
+export function renderDefinitionSymbol(container, def) {
+  if (def.symbol_mathml) {
+    const span = document.createElement("span");
+    span.className = "def-symbol-math";
+    if (appendSafeMathML(span, def.symbol_mathml)) {
+      container.append(span);
+      return;
+    }
+  }
+  // Limpiar cualquier backslash visual si no llegó MathML (fallback legible)
+  const clean = (def.symbol || "")
+    .replace(/\\mathbf\{([^}]+)\}/g, "$1")
+    .replace(/\\vec\{([^}]+)\}/g, "$1")
+    .replace(/\\mu_0/g, "μ₀")
+    .replace(/\\varepsilon_0/g, "ε₀")
+    .replace(/\\partial/g, "∂")
+    .replace(/\\theta/g, "θ")
+    .replace(/\\times/g, "×");
+  const code = document.createElement("span");
+  code.className = "def-symbol-text";
+  code.textContent = clean;
+  container.append(code);
+}

@@ -1,0 +1,1752 @@
+import asyncio
+import io
+import json
+import os
+import time
+import webbrowser
+from contextlib import asynccontextmanager
+from typing import Any, Literal
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import httpx
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from . import config
+from .cognitive import (
+    catalog_simulations,
+    cognitive_router,
+    compile_visualization_spec,
+    compose_simulation_with_llm,
+    create_simulation,
+    infer_dynamic_viz_from_question,
+    is_conversational_modifier,
+    ring_catalog,
+    update_dynamic_simulation,
+)
+from .cognitive.event_engine import EventEngine, SeraphEvent
+from .cognitive.gestures import GestureEngine
+from .cognitive.pedagogy import classify_pedagogy
+from .cognitive.personality import build_persona_prompt
+from .cognitive.temporal import TemporalService
+from .cognitive.astronomy import (
+    FUTURE_INTEGRATIONS,
+    SPHEREX_DETECTORS,
+    astro_cache_stats,
+    build_jwst_wcs_overlay_fits,
+    discover_irsa_collections,
+    fetch_and_inspect_fits,
+    fetch_mast_preview_jpeg,
+    identify_objects_at_coordinates,
+    query_exoplanets,
+    query_gaia_region,
+    query_horizons_vectors,
+    query_irsa_observations,
+    query_mast_observations,
+    query_vizier_catalog,
+    resolve_astronomical_object,
+)
+from .cognitive.kronox_science import (
+    aperture_photometry_in_bundle,
+    build_scientific_report,
+    compare_two_apertures,
+    compose_spherex_rgb,
+    detect_sources_in_bundle,
+    discover_kronox_assets,
+    extract_spherex_spectrum,
+    get_spherex_cube_summary,
+    inspect_local_or_uploaded_fits,
+    run_e1_similarity,
+    run_e2_temporal,
+)
+from .cognitive.web_access import inspect_public_url, web_search_external
+from .cognitive.validation import audit_llm_response
+from .cognitive.verbal import validate_speech_text
+from .cognitive.viz_engine import enrich_simulation_math, reset_dynamic_simulation
+from .cognitive.math_repr import render_mathml_batch
+from .config import Fault
+from .fish import probe_account, voice_status
+from .maths import present
+from .providers import Providers, jpeg_url
+from .session import Session, _safe_represent
+from .storage import Profile
+from .telemetry import log, metrics_snapshot, record, record_frontend_metrics, setup_log, timing
+from .tools import tool_registry
+from .tts_manager import tts_manager
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    setup_log(config.DATA)
+    app.state.profile = Profile(config.DATA / "perfil.sqlite3")
+    app.state.temporal = TemporalService(app.state.profile)
+    app.state.events = EventEngine(app.state.temporal, app.state.profile)
+    app.state.gestures = GestureEngine(app.state.profile)
+    app.state.events.start()
+    async with httpx.AsyncClient(timeout=config.TIMEOUT, trust_env=False) as http:
+        app.state.providers = Providers(http)
+        discover_task = asyncio.create_task(cognitive_router.discover_gemini_models(http)) if config.GEMINI_API_KEY else None
+        if os.environ.get("SERAPH_ABRIR") == "1":
+            asyncio.get_running_loop().call_later(0.5, webbrowser.open, f"http://127.0.0.1:{config.PORT}")
+        try:
+            yield
+        finally:
+            await app.state.events.stop()
+            if discover_task and not discover_task.done():
+                discover_task.cancel()
+            for handler in list(log.handlers):
+                log.removeHandler(handler)
+                handler.close()
+
+
+app = FastAPI(title="SERAPH", docs_url=None, redoc_url=None, lifespan=lifespan)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
+static = config.ROOT / "app/static"
+app.mount("/static", StaticFiles(directory=static), name="static")
+
+
+def same_origin(headers):
+    origin = headers.get("origin")
+    if origin is None:
+        return True
+    parsed = urlsplit(origin)
+    return parsed.scheme in {"http", "https"} and parsed.netloc == headers.get("host")
+
+
+@app.middleware("http")
+async def local_browser(request: Request, call_next):
+    if request.method not in {"GET", "HEAD"} and not same_origin(request.headers):
+        return JSONResponse({"detail": "Origen no permitido."}, status_code=403)
+    size = request.headers.get("content-length", "0")
+    if not size.isdigit() or int(size) > 16_000_000:
+        return JSONResponse({"detail": "Solicitud demasiado grande (límite 16 MB)."}, status_code=413)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'wasm-unsafe-eval'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' blob: data: https://*.cds.unistra.fr https://cds.unistra.fr https://alasky.cds.unistra.fr https://alaskybis.cds.unistra.fr https://irsa.ipac.caltech.edu https://hips.astron.nl; "
+        "media-src 'self' blob:; "
+        "worker-src 'self' blob:; "
+        "connect-src 'self' data: blob: ws://127.0.0.1:* ws://localhost:* https://*.cds.unistra.fr https://cds.unistra.fr https://alasky.cds.unistra.fr https://alaskybis.cds.unistra.fr https://irsa.ipac.caltech.edu https://hips.astron.nl; "
+        "frame-src https: http:; "
+        "object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+    )
+    return response
+
+
+@app.get("/")
+async def index():
+    return FileResponse(static / "index.html")
+
+
+@app.get("/api/status")
+async def status(request: Request):
+    voice = voice_status()
+    services = {}
+    for name, service in (("chat", config.CHAT), ("vision", config.VISION), ("stt", config.STT), ("tts", config.TTS)):
+        host = urlsplit(service.url).hostname
+        network = "En este PC" if service.kind in {"local", "windows", "vosk"} or host in {"localhost", "127.0.0.1", "::1"} else "Red del proveedor"
+        if service.kind == "fish" or (service.kind == "compatible" and host == "api.openai.com"):
+            network = "Internet"
+        services[name] = {
+            "model": service.model if service.kind in {"local", "compatible", "fish"} else service.kind,
+            "network": network,
+        }
+    cog = cognitive_router.status_snapshot(profile=request.app.state.profile)
+    return {
+        "chat": config.CHAT.kind,
+        "vision": config.VISION.kind,
+        "stt": config.STT.kind,
+        "tts": config.TTS.kind,
+        "tts_active": tts_manager.active_provider,
+        "tts_override": tts_manager.manual_override,
+        "cognitive": cog,
+        "camera_edge": config.CAMERA_EDGE,
+        "voice": voice,
+        "services": services,
+        "rings": ring_catalog(),
+        "rings_count": request.app.state.profile.read_appearance_config().get("ring_count", config.RINGS_COUNT),
+        "graphics_profile": config.GRAPHICS_PROFILE,
+        "appearance": request.app.state.profile.read_appearance_config(),
+        "personality": request.app.state.profile.read_personality_config(),
+        "time": request.app.state.temporal.now() if hasattr(request.app.state, "temporal") else {},
+        "gestures": request.app.state.gestures.hardware_status() if hasattr(request.app.state, "gestures") else {"status": "hardware_pending"},
+        "features": {
+            "vision": config.ENABLE_VISION,
+            "voice_input": config.ENABLE_VOICE_INPUT,
+            "cas": config.ENABLE_CAS,
+            "tts_fallback": config.TTS_FALLBACK,
+            "gemini": bool(config.GEMINI_API_KEY),
+            "tools": True,
+            "simulations": True,
+        },
+    }
+
+
+@app.get("/api/voice/probe")
+async def voice_probe(request: Request, synthesize: bool = False):
+    try:
+        return await probe_account(request.app.state.providers.http, synthesize=synthesize)
+    except Fault as exc:
+        raise HTTPException(getattr(exc, "provider_status", None) or 502, str(exc)) from exc
+
+
+@app.get("/api/boot-status")
+async def boot_status(request: Request):
+    """Devuelve el estado REAL de inicialización de los subsistemas para la pantalla de arranque."""
+    mem_ok = True
+    try:
+        await asyncio.to_thread(request.app.state.profile.read)
+    except Exception:
+        mem_ok = False
+
+    local_h = await cognitive_router.local_health(request.app.state.providers.http)
+    gemini_cfg = bool(config.GEMINI_API_KEY)
+    cog_snap = cognitive_router.status_snapshot(profile=request.app.state.profile)
+
+    llm_ok = gemini_cfg or local_h.get("available", False)
+    if gemini_cfg and local_h.get("available"):
+        llm_detail = f"Gemini ({cog_snap['gemini']['fast_model']}) + Local listo"
+    elif gemini_cfg:
+        llm_detail = f"Gemini ({cog_snap['gemini']['fast_model']}) · local inactivo"
+    elif local_h.get("available"):
+        llm_detail = f"Núcleo local ({local_h.get('model')}) listo"
+    else:
+        llm_detail = "Sin motor LLM conectado (CAS científico activo)"
+
+    tts_diag = await tts_manager.diagnose_all(request.app.state.providers.http, check_network=False)
+    providers_map = tts_diag.get("providers") or {}
+    piper_ready = bool((providers_map.get("piper") or {}).get("available"))
+    fish_ready = bool((providers_map.get("fish") or {}).get("configured"))
+    stt_ready = config.STT.kind != "vosk" or (config.VOSK_PATH / "am/final.mdl").is_file()
+
+    subsystems = [
+        {"id": "core", "label": "Núcleo cognitivo SERAPH", "ready": True, "detail": "9 capas + 47 herramientas"},
+        {"id": "llm", "label": "Motor híbrido (Gemini + Local)", "ready": llm_ok, "detail": llm_detail},
+        {"id": "cas", "label": "Validación SymPy · NumPy · Pint", "ready": config.ENABLE_CAS, "detail": "Operativo" if config.ENABLE_CAS else "Desactivado"},
+        {"id": "memory", "label": "Memoria persistente SQLite", "ready": mem_ok, "detail": "Conectada" if mem_ok else "Error de lectura"},
+        {"id": "voice", "label": "Sistema redundante de voz", "ready": fish_ready or piper_ready, "detail": "Fish Audio + Piper offline" if (fish_ready and piper_ready) else ("Piper offline" if piper_ready else "Fish Audio")},
+        {"id": "stt", "label": "Reconocimiento de voz", "ready": stt_ready, "detail": "Vosk local" if (stt_ready and config.STT.kind == "vosk") else ("API STT" if stt_ready else "Modelo Vosk ausente")},
+    ]
+    return {
+        "ready": True,
+        "subsystems": subsystems,
+        "cognitive": cog_snap,
+        "voice_active": tts_diag.get("active_provider", "piper"),
+        "voice_greeting_available": fish_ready or piper_ready,
+    }
+
+
+# ==============================================================================
+# MOTOR COGNITIVO HÍBRIDO (GEMINI API + RESPLADO LOCAL) Y DIAGNÓSTICO COMPLETO
+# ==============================================================================
+
+@app.get("/api/ai/status")
+async def ai_status(request: Request, discover: bool = False):
+    if discover:
+        await cognitive_router.discover_gemini_models(request.app.state.providers.http, force=False)
+    snap = cognitive_router.status_snapshot(profile=request.app.state.profile)
+    snap["local_health"] = await cognitive_router.local_health(request.app.state.providers.http)
+    return snap
+
+
+class AIModeRequest(BaseModel):
+    mode: Literal["auto", "local", "gemini", "advanced"]
+
+
+@app.put("/api/ai/mode")
+async def set_ai_mode(body: AIModeRequest, request: Request):
+    try:
+        cognitive_router.set_mode(body.mode)
+        return cognitive_router.status_snapshot(profile=request.app.state.profile)
+    except Fault as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+class AIModelsRequest(BaseModel):
+    fast_model: str | None = Field(default=None, max_length=120)
+    advanced_model: str | None = Field(default=None, max_length=120)
+
+
+@app.put("/api/ai/models")
+async def set_ai_models(body: AIModelsRequest, request: Request):
+    cognitive_router.set_models(fast_model=body.fast_model, advanced_model=body.advanced_model)
+    return cognitive_router.status_snapshot(profile=request.app.state.profile)
+
+
+class AIPrivacyRequest(BaseModel):
+    privacy_send_profile: bool
+
+
+@app.put("/api/ai/privacy")
+async def set_ai_privacy(body: AIPrivacyRequest, request: Request):
+    cognitive_router.privacy_send_profile = body.privacy_send_profile
+    return cognitive_router.status_snapshot(profile=request.app.state.profile)
+
+
+@app.post("/api/ai/probe")
+async def ai_probe(request: Request):
+    """Comprueba la conectividad real con Gemini, descubre modelos y mide latencia."""
+    t0 = time.perf_counter()
+    if not config.GEMINI_API_KEY:
+        return {"ok": False, "detail": "GEMINI_API_KEY no configurada en .env.", "models": [], "latency_ms": 0.0}
+    models = await cognitive_router.discover_gemini_models(request.app.state.providers.http, force=True)
+    latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+    if models:
+        cognitive_router.reset_circuit()
+        return {
+            "ok": True,
+            "detail": f"Gemini conectado ({len(models)} modelos disponibles).",
+            "models": models,
+            "fast_model": cognitive_router.fast_model,
+            "advanced_model": cognitive_router.advanced_model,
+            "latency_ms": latency_ms,
+        }
+    return {
+        "ok": False,
+        "detail": "No se pudo consultar el catálogo de modelos de Gemini. Verificá conexión o clave.",
+        "models": [],
+        "latency_ms": latency_ms,
+    }
+
+
+@app.get("/api/diagnostics/full")
+async def full_diagnostics(request: Request, network: bool = False):
+    cog = cognitive_router.status_snapshot(profile=request.app.state.profile)
+    local_h = await cognitive_router.local_health(request.app.state.providers.http)
+    tts_d = await tts_manager.diagnose_all(request.app.state.providers.http, check_network=network)
+    metrics = metrics_snapshot()
+    actions = await asyncio.to_thread(request.app.state.profile.list_action_log, 25)
+    return {
+        "cognitive": cog,
+        "local_health": local_h,
+        "tts": tts_d,
+        "metrics": metrics,
+        "recent_actions": actions,
+    }
+
+
+# ==============================================================================
+# VOZ / TTS (DIAGNÓSTICO NULL-SAFE + MUESTRA + OVERRIDE DE PROVEEDOR)
+# ==============================================================================
+
+@app.get("/api/tts/diagnostics")
+async def tts_diagnostics(request: Request, network: bool = True):
+    return await tts_manager.diagnose_all(request.app.state.providers.http, check_network=network)
+
+
+class TTSSampleRequest(BaseModel):
+    provider: Literal["fish", "google", "piper", "local"] = "fish"
+    voice: str = Field(default="", max_length=80)
+    text: str = Field(
+        default="Hola, soy SERAPH. Sistema de inteligencia científica listo para acompañarte.",
+        min_length=1,
+        max_length=260,
+    )
+
+
+@app.post("/api/tts/sample")
+async def tts_sample(body: TTSSampleRequest, request: Request):
+    try:
+        return await tts_manager.synthesize_sample(
+            request.app.state.providers,
+            provider=body.provider,
+            voice=body.voice,
+            text=body.text,
+        )
+    except Fault as exc:
+        raise HTTPException(
+            getattr(exc, "provider_status", None) or 502,
+            {"phase": "synthesis", "provider": body.provider, "detail": str(exc)},
+        ) from exc
+
+
+class TTSVoicePreference(BaseModel):
+    google_voice: str = Field(min_length=3, max_length=80)
+
+
+@app.put("/api/tts/voice")
+async def set_tts_voice(body: TTSVoicePreference):
+    allowed = {v["id"] for v in config.GOOGLE_TTS_VOICES}
+    if body.google_voice not in allowed:
+        raise HTTPException(422, "Voz de Google Cloud TTS no reconocida.")
+    tts_manager.preferred_google_voice = body.google_voice
+    return {"google_voice": tts_manager.preferred_google_voice}
+
+
+class TTSProviderPreference(BaseModel):
+    provider: Literal["auto", "fish", "google", "piper", "local"] = "auto"
+
+
+@app.put("/api/tts/provider")
+async def set_tts_provider(body: TTSProviderPreference):
+    chosen = tts_manager.set_provider_override(body.provider)
+    return {"provider": chosen, "manual_override": tts_manager.manual_override}
+
+
+# ==============================================================================
+# REGISTRO DE HERRAMIENTAS AUTÓNOMAS Y AUDITORÍA
+# ==============================================================================
+
+@app.get("/api/tools")
+async def list_tools():
+    return {"tools": tool_registry.list_tools()}
+
+
+class ToolExecuteRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    args: dict[str, Any] = Field(default_factory=dict)
+    execution_id: str | None = Field(default=None, max_length=64)
+    confirmed: bool = False
+
+
+@app.post("/api/tools/execute")
+async def execute_tool(body: ToolExecuteRequest, request: Request):
+    ctx = {"profile": request.app.state.profile, "providers": request.app.state.providers, "session": None}
+    return await tool_registry.execute(
+        body.name,
+        body.args,
+        ctx,
+        execution_id=body.execution_id,
+        confirmed=body.confirmed,
+    )
+
+
+@app.get("/api/tools/log")
+async def tool_action_log(request: Request, limit: int = 40):
+    return {"actions": await asyncio.to_thread(request.app.state.profile.list_action_log, min(limit, 100))}
+
+
+# ==============================================================================
+# CONVERSACIONES, TARJETAS, SIMULACIONES, PAPELERA Y PERFIL ESTRUCTURADO DE JUAN
+# ==============================================================================
+
+@app.get("/api/conversations")
+def list_conversations(request: Request, q: str = "", include_archived: bool = False):
+    if q.strip():
+        return request.app.state.profile.search_conversations(q.strip())
+    return request.app.state.profile.list_conversations(include_archived=include_archived)
+
+
+class ConversationCreate(BaseModel):
+    title: str = Field(default="Nueva conversación", max_length=140)
+    topic: str = Field(default="", max_length=120)
+
+
+@app.post("/api/conversations")
+def create_conversation(body: ConversationCreate, request: Request):
+    return request.app.state.profile.create_conversation(body.title, body.topic)
+
+
+@app.get("/api/conversations/{conv_id}")
+def get_conversation(conv_id: str, request: Request):
+    conv = request.app.state.profile.get_conversation(conv_id)
+    if conv is None:
+        raise HTTPException(404, "Conversación no encontrada.")
+    return conv
+
+
+class ConversationPatch(BaseModel):
+    title: str | None = Field(default=None, max_length=140)
+    archived: bool | None = None
+
+
+@app.patch("/api/conversations/{conv_id}")
+def patch_conversation(conv_id: str, body: ConversationPatch, request: Request):
+    ok = False
+    if body.title is not None and body.title.strip():
+        ok |= request.app.state.profile.rename_conversation(conv_id, body.title.strip())
+    if body.archived is not None:
+        ok |= request.app.state.profile.archive_conversation(conv_id, body.archived)
+    if not ok:
+        raise HTTPException(404, "No se pudo actualizar la conversación.")
+    return request.app.state.profile.get_conversation(conv_id)
+
+
+@app.delete("/api/conversations/{conv_id}")
+def delete_conversation(conv_id: str, request: Request):
+    if not request.app.state.profile.delete_conversation(conv_id, to_trash=True):
+        raise HTTPException(404, "Conversación no encontrada.")
+    return {"deleted": True, "recoverable": True}
+
+
+@app.get("/api/simulations/catalog")
+def simulations_catalog():
+    return {"catalog": catalog_simulations()}
+
+
+@app.get("/api/simulations")
+def list_simulations(request: Request):
+    return request.app.state.profile.list_simulations()
+
+
+class SimulationCreateRequest(BaseModel):
+    topic: str = Field(min_length=1, max_length=240)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    save: bool = False
+
+
+def _lab_error_response(
+    status_code: int,
+    error_code: str,
+    detail: str,
+    *,
+    stage: str = "",
+    suggestions: list[str] | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "ok": False,
+            "stage": stage or "spec_validation",
+            "error_code": error_code,
+            "detail": detail,
+            "suggestions": suggestions or [
+                "Radiación de Hawking (modelo de Schwarzschild)",
+                "Intersección de esfera y plano desplazado",
+                "Oscilador de Van der Pol / sistema de Lorenz / Lotka-Volterra",
+                "EDO personalizada: dx1/dt = x2, dx2/dt = -x1 - 0.3*x2",
+            ],
+            "recoverable": True,
+        },
+    )
+
+
+async def _resolve_simulation(topic: str, parameters: dict[str, Any], providers, *, sim_id: str | None = None) -> dict[str, Any] | None:
+    """Resuelve una solicitud de simulación fuera del event loop (asyncio.to_thread) para no bloquear subtítulos ni interrupciones."""
+    spec = await asyncio.to_thread(infer_dynamic_viz_from_question, topic, parameters, sim_id=sim_id)
+    if spec is not None:
+        return spec
+    try:
+        return await asyncio.to_thread(create_simulation, topic, parameters, sim_id=sim_id)
+    except ValueError:
+        pass
+    if providers is not None:
+        composed = await compose_simulation_with_llm(topic, providers, parameters, sim_id=sim_id)
+        if composed is not None:
+            return composed
+    return None
+
+
+@app.post("/api/simulations")
+async def create_simulation_endpoint(body: SimulationCreateRequest, request: Request):
+    topic = body.topic.strip()
+    if is_conversational_modifier(topic):
+        return _lab_error_response(
+            422,
+            "non_scientific_topic",
+            f"«{topic}» es una instrucción conversacional de estilo, no un fenómeno científico simulable. Indica el fenómeno físico o matemático que deseas modelar.",
+            stage="spec_validation",
+        )
+    try:
+        spec = await _resolve_simulation(topic, body.parameters, getattr(request.app.state, "providers", None))
+        if spec is None:
+            return _lab_error_response(
+                422,
+                "simulation_not_composable",
+                f"No fue posible compilar automáticamente un modelo numérico seguro para «{topic}». Especifica las ecuaciones, el sistema dinámico o elige uno de los motores genéricos.",
+                stage="spec_validation",
+            )
+        if body.save:
+            spec = await asyncio.to_thread(request.app.state.profile.save_simulation, spec)
+        request.app.state.last_lab_simulation = spec
+        return spec
+    except ValueError as exc:
+        return _lab_error_response(
+            422,
+            getattr(exc, "code", "invalid_simulation_spec"),
+            str(exc),
+            stage=getattr(exc, "stage", "spec_validation"),
+        )
+    except Exception as exc:
+        record("lab-api", "simulacion_crear", 0.0, "error", f"{type(exc).__name__}: {str(exc)[:160]}")
+        return _lab_error_response(
+            500,
+            "simulation_runtime_error",
+            f"Error interno al construir la simulación ({type(exc).__name__}). La conversación y demostración siguen intactas.",
+            stage="integration",
+        )
+
+
+class DynamicVizRequest(BaseModel):
+    spec: dict[str, Any] | None = None
+    topic: str = Field(default="", max_length=400)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+
+
+@app.post("/api/lab/visualize")
+async def dynamic_visualize_endpoint(body: DynamicVizRequest, request: Request):
+    try:
+        if body.spec:
+            spec = await asyncio.to_thread(compile_visualization_spec, body.spec, param_overrides=body.parameters)
+            request.app.state.last_lab_simulation = spec
+            return spec
+        if body.topic.strip():
+            if is_conversational_modifier(body.topic.strip()):
+                return _lab_error_response(422, "non_scientific_topic", "Indica un fenómeno científico o una ecuación para visualizar.", stage="spec_validation")
+            spec = await _resolve_simulation(body.topic.strip(), body.parameters, getattr(request.app.state, "providers", None))
+            if spec is not None:
+                request.app.state.last_lab_simulation = spec
+                return spec
+            return _lab_error_response(422, "simulation_not_composable", f"No se pudo componer una visualización para «{body.topic.strip()}».", stage="spec_validation")
+        return _lab_error_response(422, "missing_input", "Proporciona una especificación `spec` o un tema científico `topic`.", stage="spec_validation")
+    except ValueError as exc:
+        return _lab_error_response(422, getattr(exc, "code", "invalid_spec"), str(exc), stage=getattr(exc, "stage", "spec_validation"))
+    except Exception as exc:
+        record("lab-api", "laboratorio_viz", 0.0, "error", f"{type(exc).__name__}: {str(exc)[:160]}")
+        return _lab_error_response(500, "viz_runtime_error", f"No se pudo renderizar la visualización ({type(exc).__name__}).", stage="render")
+
+
+@app.get("/api/simulations/{sim_id}")
+def get_simulation(sim_id: str, request: Request):
+    spec = request.app.state.profile.get_simulation(sim_id)
+    if spec is None:
+        raise HTTPException(404, "Simulación no encontrada.")
+    return spec
+
+
+class SimulationParamsRequest(BaseModel):
+    kind: str = Field(min_length=1, max_length=80)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    save: bool = False
+
+
+@app.post("/api/simulations/{sim_id}/parameters")
+def update_simulation_parameters(sim_id: str, body: SimulationParamsRequest, request: Request):
+    try:
+        spec = update_dynamic_simulation(sim_id, body.parameters)
+        if spec is None:
+            spec = infer_dynamic_viz_from_question(body.kind, body.parameters, sim_id=sim_id)
+        if spec is None:
+            spec = create_simulation(body.kind, body.parameters, sim_id=sim_id)
+        spec = enrich_simulation_math(spec)
+        if body.save:
+            spec = request.app.state.profile.save_simulation(spec)
+        request.app.state.last_lab_simulation = spec
+        return spec
+    except ValueError as exc:
+        return _lab_error_response(422, "invalid_parameters", str(exc))
+    except Exception as exc:
+        record("lab-api", "simulacion_params", 0.0, "error", f"{type(exc).__name__}: {str(exc)[:160]}")
+        return _lab_error_response(500, "parameter_update_error", f"No se pudieron actualizar los parámetros ({type(exc).__name__}).")
+
+
+class SimulationResetRequest(BaseModel):
+    kind: str = Field(default="", max_length=80)
+    save: bool = False
+
+
+@app.post("/api/simulations/{sim_id}/reset")
+def reset_simulation_endpoint(sim_id: str, body: SimulationResetRequest, request: Request):
+    try:
+        spec = reset_dynamic_simulation(sim_id)
+        if spec is None and body.kind:
+            spec = infer_dynamic_viz_from_question(body.kind, {}, sim_id=sim_id)
+        if spec is None and body.kind:
+            spec = create_simulation(body.kind, {}, sim_id=sim_id)
+        if spec is None:
+            return _lab_error_response(404, "simulation_not_found", "No se encontró el modelo base para restablecer.")
+        spec = enrich_simulation_math(spec)
+        if body.save:
+            spec = request.app.state.profile.save_simulation(spec)
+        request.app.state.last_lab_simulation = spec
+        return spec
+    except ValueError as exc:
+        return _lab_error_response(422, "reset_error", str(exc))
+
+
+class MathRenderItem(BaseModel):
+    latex: str = Field(min_length=1, max_length=1200)
+    block: bool = True
+
+
+class MathRenderRequest(BaseModel):
+    formulas: list[MathRenderItem] = Field(min_length=1, max_length=32)
+
+
+@app.post("/api/math/render")
+async def render_math_universal_endpoint(body: MathRenderRequest):
+    """Renderizador matemático universal KaTeX MathML reutilizable por cualquier vista del sistema."""
+    try:
+        items = [{"latex": f.latex, "block": f.block} for f in body.formulas]
+        rendered = await asyncio.to_thread(render_mathml_batch, items)
+        return {"ok": True, "results": rendered}
+    except Fault as exc:
+        return JSONResponse(status_code=503, content={"ok": False, "detail": str(exc)})
+
+
+@app.post("/api/simulations/{sim_id}/save")
+def save_simulation_endpoint(sim_id: str, spec: dict[str, Any], request: Request):
+    spec["id"] = sim_id
+    return request.app.state.profile.save_simulation(spec)
+
+
+@app.delete("/api/simulations/{sim_id}")
+def delete_simulation_endpoint(sim_id: str, request: Request):
+    ok = request.app.state.profile.delete_simulation(sim_id, to_trash=True)
+    return {"deleted": ok, "recoverable": ok}
+
+
+@app.get("/api/trash")
+def list_trash(request: Request):
+    return {"items": request.app.state.profile.list_trash()}
+
+
+@app.post("/api/trash/{trash_id}/restore")
+def restore_trash(trash_id: str, request: Request):
+    res = request.app.state.profile.restore_from_trash(trash_id)
+    if res is None:
+        raise HTTPException(404, "Elemento no encontrado en la papelera.")
+    return {"restored": True, **res}
+
+
+@app.get("/api/profile/structured")
+def get_structured_profile(request: Request):
+    return request.app.state.profile.read_structured_profile()
+
+
+class StructuredProfileUpdate(BaseModel):
+    profile: dict[str, Any]
+
+
+@app.put("/api/profile/structured")
+def put_structured_profile(body: StructuredProfileUpdate, request: Request):
+    return request.app.state.profile.save_structured_profile(body.profile)
+
+
+# ==============================================================================
+# MÉTRICAS, EVENTOS DE DISPOSITIVO, PERFIL LEGACY, APRENDIZAJE Y TARJETAS
+# ==============================================================================
+
+class GraphicsMetrics(BaseModel):
+    fps: float = Field(ge=0, le=240, allow_inf_nan=False)
+    frame_ms: float = Field(ge=0, le=10000, allow_inf_nan=False)
+    profile: Literal["auto", "embedded", "rpi5", "eco", "balanced", "desktop", "high"] = "auto"
+    rings: int = Field(ge=3, le=9)
+    dpr: float = Field(ge=0.5, le=4.0, allow_inf_nan=False)
+
+
+@app.get("/api/metrics")
+async def get_metrics():
+    return metrics_snapshot()
+
+
+@app.post("/api/metrics", status_code=204)
+async def post_metrics(sample: GraphicsMetrics):
+    record_frontend_metrics(sample.fps, sample.frame_ms, sample.profile, sample.rings, sample.dpr)
+
+
+class DeviceEvent(BaseModel):
+    stage: Literal["apertura_microfono", "apertura_camara", "captura_navegador"]
+    ms: float = Field(ge=0, le=3_600_000, allow_inf_nan=False)
+    result: Literal["ok", "error"]
+    detail: str = Field(default="", pattern=r"^[A-Za-z]{0,48}$")
+
+
+@app.post("/api/device-event", status_code=204)
+async def device_event(event: DeviceEvent):
+    record(uuid4().hex[:12], event.stage, event.ms, event.result, event.detail)
+
+
+class ProfileUpdate(BaseModel):
+    note: str = Field(max_length=2000)
+    revision: int = Field(ge=0)
+
+
+class LearningUpdate(BaseModel):
+    confirmed: str = Field(max_length=1000)
+    difficulty: str = Field(max_length=1000)
+    pending: str = Field(max_length=1000)
+    revision: int = Field(ge=0)
+
+
+@app.get("/api/learning")
+def read_learning(request: Request):
+    return request.app.state.profile.read_learning()
+
+
+@app.put("/api/learning")
+def edit_learning(update: LearningUpdate, request: Request):
+    saved = request.app.state.profile.save_learning(update.model_dump(exclude={"revision"}), update.revision)
+    if saved is None:
+        raise HTTPException(409, "El registro cambió en otra pestaña. Recargalo antes de guardar.")
+    return saved
+
+
+@app.get("/api/cards")
+def list_cards(request: Request):
+    return request.app.state.profile.list_cards()
+
+
+@app.get("/api/cards/{card_id}")
+def get_card(card_id: str, request: Request):
+    card = request.app.state.profile.find_card(card_id)
+    if card is None:
+        raise HTTPException(404, "La tarjeta no está disponible.")
+    return card
+
+
+@app.post("/api/cards/{card_id}")
+def save_card(card_id: str, request: Request):
+    if not request.app.state.profile.save_card(card_id):
+        raise HTTPException(404, "Esta respuesta salió del historial temporal.")
+    return {"saved": True}
+
+
+class CardTitle(BaseModel):
+    title: str = Field(min_length=1, max_length=140)
+
+
+@app.patch("/api/cards/{card_id}")
+def rename_card(card_id: str, change: CardTitle, request: Request):
+    if not change.title.strip():
+        raise HTTPException(422, "Escribí un título.")
+    if not request.app.state.profile.rename_card(card_id, change.title.strip()):
+        raise HTTPException(404, "La tarjeta aún no está guardada.")
+    return {"title": change.title.strip()}
+
+
+@app.delete("/api/cards/{card_id}")
+def delete_card(card_id: str, request: Request):
+    ok = request.app.state.profile.delete_card(card_id, to_trash=True)
+    if not ok:
+        raise HTTPException(404, "Tarjeta no encontrada.")
+    return {"deleted": True, "recoverable": True}
+
+
+@app.get("/api/profile")
+def read_profile(request: Request):
+    return request.app.state.profile.read()
+
+
+@app.put("/api/profile")
+def write_profile(update: ProfileUpdate, request: Request):
+    with timing(uuid4().hex[:12], "memoria_escritura"):
+        saved = request.app.state.profile.save(update.note, update.revision)
+        if saved is None:
+            raise HTTPException(409, "Otra pestaña cambió la ficha. Recargala antes de guardar.")
+        return saved
+
+
+# ==============================================================================
+# VISIÓN MULTIMODAL POR CÁMARA FÍSICA BAJO DEMANDA (/api/vision)
+# ==============================================================================
+
+@app.post("/api/vision")
+async def vision(request: Request, image: UploadFile = File(), question: str = Form(min_length=1, max_length=1500)):
+    """Captura bajo demanda desde la cámara física: usa Gemini multimodal con respaldo local."""
+    if not config.ENABLE_VISION:
+        raise HTTPException(503, "El módulo de visión está desactivado en la configuración actual (SERAPH_ENABLE_VISION=0).")
+    turn = uuid4().hex[:12]
+    try:
+        with timing(turn, "captura_jpeg"):
+            raw = await image.read(2_000_001)
+            if len(raw) > 2_000_000 or not question.strip():
+                raise Fault("Envía una pregunta y una captura de cámara de hasta 2 MB.")
+            photo_url = await asyncio.to_thread(jpeg_url, raw)
+    except Fault as exc:
+        raise HTTPException(422, str(exc)) from exc
+    finally:
+        await image.close()
+
+    q_clean = question.strip()
+    plan = classify_pedagogy(q_clean)
+    system_prompt = (
+        build_persona_prompt(level=plan.level, depth_note=plan.epistemic_note, plan=plan)
+        + "\nInstrucciones de observación por cámara física:\n"
+        "- Describe y analiza únicamente lo que sea realmente visible en la captura (objetos, circuitos, gráficas, texto o ecuaciones).\n"
+        "- Nunca inventes símbolos, valores ni componentes que no se distingan con claridad; si algo está borroso o fuera de foco, dilo abiertamente."
+    )
+    tokens: list[str] = []
+    llm_meta: dict[str, Any] = {}
+    try:
+        with timing(turn, "modelo_vision"):
+            async for chunk in cognitive_router.stream_response(
+                providers=request.app.state.providers,
+                question=q_clean,
+                context="",
+                history=[],
+                system_prompt=system_prompt,
+                images=[(raw, "image/jpeg")],
+                turn=turn,
+                profile=request.app.state.profile,
+            ):
+                if chunk.kind == "token" and chunk.text:
+                    tokens.append(chunk.text)
+                elif chunk.kind == "meta":
+                    llm_meta = chunk.meta
+        reply = "".join(tokens).strip()
+        if not reply:
+            reply = await request.app.state.providers.answer(q_clean, "", [], image=photo_url)
+        with timing(turn, "matematicas"):
+            rendered = await _safe_represent(reply, turn=turn, lang=plan.language)
+        step = dict(rendered, id=turn + "-1", role="paso", title="Observación visual", brief=rendered["spoken"])
+        card = {
+            "id": turn,
+            "title": q_clean[:95],
+            "question": q_clean,
+            "math": any("latex" in p for p in rendered["parts"]),
+            "open_pedagogy": False,
+            "steps": [step],
+            "llm": llm_meta,
+            "status": "pending",
+        }
+        request.app.state.profile.remember(card)
+        return {"turn": turn, "card": card, "llm": llm_meta, **rendered}
+    except Fault as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+# ==============================================================================
+# RELOJ, PLANIFICADOR PERSISTENTE, PERSONALIDAD, APARIENCIA, MEMORIA Y GESTOS
+# ==============================================================================
+
+@app.get("/api/time")
+def get_time_endpoint(request: Request):
+    return request.app.state.temporal.now()
+
+
+class TimezoneBody(BaseModel):
+    timezone: str = Field(min_length=2, max_length=80)
+
+
+@app.post("/api/time/timezone")
+def set_timezone_endpoint(body: TimezoneBody, request: Request):
+    try:
+        return request.app.state.temporal.set_timezone(body.timezone)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/schedule")
+def list_schedule_endpoint(request: Request, kind: str | None = None, status: str | None = None, today_only: bool = False):
+    return {"events": request.app.state.temporal.list_events(kind=kind, status=status, today_only=today_only)}
+
+
+class ScheduleCreateBody(BaseModel):
+    kind: Literal["timer", "reminder", "event"] = "reminder"
+    description: str = Field(min_length=1, max_length=300)
+    when: str = Field(min_length=1, max_length=120)
+    priority: Literal["low", "normal", "high", "urgent"] = "normal"
+    recurrence: str = Field(default="", max_length=40)
+
+
+@app.post("/api/schedule")
+def create_schedule_endpoint(body: ScheduleCreateBody, request: Request):
+    parsed = request.app.state.temporal.parse_natural_time(body.when)
+    if not parsed.get("ok"):
+        return JSONResponse(status_code=422, content={"ok": False, "detail": parsed.get("detail", "Hora no interpretable.")})
+    ev = request.app.state.temporal.create_event(
+        kind=body.kind,
+        description=body.description,
+        scheduled_at=parsed["scheduled_at"],
+        priority=body.priority,
+        recurrence=body.recurrence,
+    )
+    return {"ok": True, "event": ev}
+
+
+@app.delete("/api/schedule/{event_id}")
+def delete_schedule_endpoint(event_id: str, request: Request):
+    if not request.app.state.temporal.delete_event(event_id):
+        raise HTTPException(404, "Evento programado no encontrado.")
+    return {"deleted": True}
+
+
+@app.get("/api/personality")
+def get_personality_endpoint(request: Request):
+    return request.app.state.profile.read_personality_config()
+
+
+@app.patch("/api/personality")
+def patch_personality_endpoint(body: dict[str, Any], request: Request):
+    return request.app.state.profile.update_personality_config(body)
+
+
+@app.get("/api/appearance")
+def get_appearance_endpoint(request: Request):
+    return {
+        "appearance": request.app.state.profile.read_appearance_config(),
+        "presets": request.app.state.profile.list_appearance_presets(),
+    }
+
+
+@app.patch("/api/appearance")
+def patch_appearance_endpoint(body: dict[str, Any], request: Request):
+    return request.app.state.profile.update_appearance_config(body)
+
+
+@app.post("/api/appearance/reset")
+def reset_appearance_endpoint(request: Request):
+    return request.app.state.profile.reset_appearance_config()
+
+
+class PresetBody(BaseModel):
+    name: str = Field(min_length=1, max_length=48)
+
+
+@app.post("/api/appearance/presets")
+def save_preset_endpoint(body: PresetBody, request: Request):
+    return request.app.state.profile.save_appearance_preset(body.name)
+
+
+@app.post("/api/appearance/presets/{name}/load")
+def load_preset_endpoint(name: str, request: Request):
+    cfg = request.app.state.profile.load_appearance_preset(name)
+    if not cfg:
+        raise HTTPException(404, "Preset visual no encontrado.")
+    return cfg
+
+
+@app.get("/api/memories")
+def list_memories_endpoint(request: Request, query: str = "", category: str = "", include_inactive: bool = False):
+    return {"memories": request.app.state.profile.query_memories(query=query, category=category, include_inactive=include_inactive)}
+
+
+class MemoryRecordBody(BaseModel):
+    category: str = "user"
+    content: str = Field(min_length=1, max_length=1200)
+    epistemic_type: str = "user_provided"
+    key: str = ""
+    reviewed: bool = False
+
+
+@app.post("/api/memories")
+def create_memory_endpoint(body: MemoryRecordBody, request: Request):
+    return request.app.state.profile.record_memory(
+        category=body.category,
+        content=body.content,
+        epistemic_type=body.epistemic_type,
+        mem_key=body.key,
+        reviewed=body.reviewed,
+    )
+
+
+class MemoryCorrectBody(BaseModel):
+    target: str = Field(min_length=1, max_length=160)
+    new_content: str = Field(min_length=1, max_length=1200)
+    category: str = ""
+    epistemic_type: str = "user_provided"
+
+
+@app.post("/api/memories/correct")
+def correct_memory_endpoint(body: MemoryCorrectBody, request: Request):
+    return request.app.state.profile.correct_memory(
+        old_query_or_id=body.target,
+        new_content=body.new_content,
+        category=body.category,
+        epistemic_type=body.epistemic_type,
+    )
+
+
+@app.delete("/api/memories/{memory_id}")
+def delete_memory_endpoint(memory_id: str, request: Request):
+    if not request.app.state.profile.delete_memory(memory_id):
+        raise HTTPException(404, "Registro de memoria no encontrado.")
+    return {"deleted": True}
+
+
+@app.get("/api/memories/export")
+def export_memories_endpoint(request: Request):
+    return {"examples": request.app.state.profile.export_reviewed_examples()}
+
+
+@app.get("/api/gestures")
+def list_gestures_endpoint(request: Request):
+    return {
+        "hardware": request.app.state.gestures.hardware_status(),
+        "gestures": request.app.state.gestures.list_gestures(),
+    }
+
+
+@app.post("/api/gestures")
+def upsert_gesture_endpoint(body: dict[str, Any], request: Request):
+    try:
+        return request.app.state.gestures.upsert_gesture(body)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+class GestureSimBody(BaseModel):
+    gesture_id: str = Field(min_length=1, max_length=60)
+    confidence: float = 0.9
+    hold_ms: int = 500
+    context: str = "speaking"
+
+
+@app.post("/api/gestures/simulate")
+async def simulate_gesture_endpoint(body: GestureSimBody, request: Request):
+    res = request.app.state.gestures.evaluate_observation(
+        gesture_id=body.gesture_id,
+        confidence=body.confidence,
+        hold_ms=body.hold_ms,
+        context=body.context,
+        simulated=True,
+    )
+    if res.get("triggered"):
+        ev = SeraphEvent(
+            source="gesture",
+            kind="gesture_detected",
+            title=res["name"],
+            message=f"Gesto simulado detectado: {res['name']} → {res['action']}.",
+            priority="high",
+            speak=False,
+            payload={"gesture": dict(res), "gesture_action": res["action"]},
+        )
+        res["dispatched"] = await request.app.state.events.emit(ev)
+    return res
+
+
+@app.get("/api/events/status")
+def events_status_endpoint(request: Request):
+    return {
+        **request.app.state.events.status(),
+        "contextual_suggestion": request.app.state.events.build_contextual_suggestion(),
+    }
+
+
+@app.post("/api/events/tick")
+async def events_tick_endpoint(request: Request):
+    fired = await request.app.state.events.tick_once()
+    return {"fired": fired}
+
+
+# ==============================================================================
+# INFRAESTRUCTURA DE INVESTIGACIÓN ASTRONÓMICA (IRSA/SPHEREx, Gaia, Exoplanets, CDS, Horizons)
+# ==============================================================================
+
+@app.get("/api/astro/status")
+def astro_status_endpoint(request: Request):
+    import importlib.util
+    return {
+        "ok": True,
+        "astropy_available": bool(importlib.util.find_spec("astropy")),
+        "active_archives": [
+            "STScI MAST (JWST / HST / HLSP — CAOM v0 + WCS Overlay)",
+            "CDS Sesame / SIMBAD / NED / VizieR + Subregion Catalog",
+            "NASA/IPAC IRSA (SIA2 + TAP + SPHEREx/2MASS/WISE)",
+            "ESA Gaia Archive (DR3 TAP/ADQL)",
+            "NASA Exoplanet Archive (TAP pscomppars/ps)",
+            "NASA/JPL Horizons (State Vectors & Ephemerides)",
+            "CDS Aladin Lite v3.9.4 (local vendored, LGPL-3.0, lazy-loaded)",
+        ],
+        "cache_stats": astro_cache_stats(),
+        "last_layer_confirmation": getattr(request.app.state, "last_astro_confirmation", None),
+        "spherex_detectors": SPHEREX_DETECTORS,
+        "planned_integrations": FUTURE_INTEGRATIONS,
+    }
+
+
+@app.get("/api/astro/mast")
+async def astro_mast_endpoint(
+    request: Request,
+    target: str = "",
+    ra: float | None = None,
+    dec: float | None = None,
+    radius_deg: float = 0.08,
+    mission: str = "JWST",
+    instrument: str = "",
+    filters: str = "",
+    product_type: str = "image",
+    hlsp: str = "",
+    limit: int = 30,
+):
+    obj_name = target
+    preferred_proposals: list[str] = []
+    resolved = None
+    if (ra is None or dec is None) and target:
+        resolved = await resolve_astronomical_object(request.app.state.providers.http, target, mission_hint=mission)
+        if resolved.get("ambiguous"):
+            return JSONResponse(status_code=200, content=resolved)
+        if not resolved.get("ok"):
+            return JSONResponse(status_code=422, content=resolved)
+        ra, dec = resolved["ra_deg"], resolved["dec_deg"]
+        obj_name = resolved.get("canonical_name", target)
+        preferred_proposals = list(resolved.get("preferred_proposals") or [])
+        if resolved.get("search_radius_deg") and radius_deg == 0.08:
+            radius_deg = float(resolved["search_radius_deg"])
+    if ra is None or dec is None:
+        return JSONResponse(status_code=422, content={"ok": False, "error": "Indica `target` o coordenadas `ra` y `dec`."})
+    res = await query_mast_observations(
+        request.app.state.providers.http,
+        ra_deg=float(ra),
+        dec_deg=float(dec),
+        radius_deg=radius_deg,
+        mission=mission,
+        instrument=instrument,
+        filters=filters,
+        product_type=product_type,
+        hlsp=hlsp,
+        preferred_proposals=preferred_proposals,
+        object_name=obj_name,
+        limit=limit,
+    )
+    if resolved:
+        res["resolved_object"] = resolved
+    return res
+
+
+@app.get("/api/astro/jwst/overlay.fits")
+async def astro_jwst_overlay_fits(
+    request: Request,
+    obs_id: str,
+    data_uri: str,
+    jpeg_uri: str,
+    max_edge: int = 768,
+):
+    """Entrega un archivo FITS con WCS oficial STScI (_i2d.fits Range) y píxeles calibrados _i2d.jpg para Aladin Lite."""
+    try:
+        edge = max(256, min(1024, int(max_edge)))
+        fits_bytes, meta = await build_jwst_wcs_overlay_fits(
+            request.app.state.providers.http,
+            obs_id=obs_id,
+            data_uri=data_uri,
+            jpeg_uri=jpeg_uri,
+            max_edge=edge,
+        )
+        return Response(
+            content=fits_bytes,
+            media_type="application/fits",
+            headers={
+                "Cache-Control": "public, max-age=1800",
+                "X-Seraph-Obs-Id": obs_id,
+                "X-Seraph-WCS-Source": "STScI-i2d-header",
+                "X-Seraph-Overlay-Cached": "1" if meta.get("cached") else "0",
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, f"No se pudo construir la capa FITS/WCS JWST: {str(exc)[:160]}") from exc
+
+
+@app.get("/api/astro/jwst/preview.jpg")
+async def astro_jwst_preview_jpg(request: Request, uri: str):
+    """Proxy acreditado del quicklook oficial STScI MAST (_i2d.jpg) para el panel de vista previa separado."""
+    try:
+        jpg_bytes = await fetch_mast_preview_jpeg(request.app.state.providers.http, uri)
+        return Response(
+            content=jpg_bytes,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=1800", "X-Seraph-Source": "STScI-MAST"},
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, f"No se pudo obtener la vista previa oficial MAST: {str(exc)[:140]}") from exc
+
+
+@app.get("/api/astro/fits/proxy")
+async def astro_fits_proxy(request: Request, url: str):
+    """Proxy SSRF-seguro para superponer archivos FITS científicos pequeños (<= 15 MB) directamente en Aladin Lite."""
+    parsed = urlsplit(url)
+    allowed_hosts = ("irsa.ipac.caltech.edu", "mast.stsci.edu", "archive.stsci.edu", "alasky.cds.unistra.fr", "gea.esac.esa.int")
+    if parsed.scheme not in {"https", "http"} or not any(parsed.netloc.lower().endswith(h) for h in allowed_hosts):
+        raise HTTPException(422, f"Dominio FITS no autorizado: {parsed.netloc}")
+    chunks = bytearray()
+    try:
+        async with request.app.state.providers.http.stream("GET", url, timeout=22.0, follow_redirects=True) as resp:
+            if resp.status_code != 200:
+                raise HTTPException(502, f"Archivo remoto devolvió HTTP {resp.status_code}")
+            async for chunk in resp.aiter_bytes(65536):
+                chunks.extend(chunk)
+                if len(chunks) > 15 * 1024 * 1024:
+                    raise HTTPException(413, "El FITS excede 15 MB (límite Raspberry Pi 5).")
+        return Response(content=bytes(chunks), media_type="application/fits", headers={"Cache-Control": "public, max-age=600"})
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, f"Error descargando FITS remoto: {str(exc)[:140]}") from exc
+
+
+@app.get("/api/astro/resolve")
+async def astro_resolve_endpoint(request: Request, q: str):
+    return await resolve_astronomical_object(request.app.state.providers.http, q)
+
+
+@app.get("/api/astro/identify")
+async def astro_identify_endpoint(
+    request: Request,
+    ra: float,
+    dec: float,
+    fov_deg: float = 0.15,
+    radius_arcsec: float | None = None,
+    check_pulsar: bool = False,
+):
+    return await identify_objects_at_coordinates(
+        request.app.state.providers.http,
+        ra_deg=ra,
+        dec_deg=dec,
+        fov_deg=fov_deg,
+        radius_arcsec=radius_arcsec,
+        check_pulsar=check_pulsar,
+    )
+
+
+@app.get("/api/astro/irsa")
+async def astro_irsa_endpoint(
+    request: Request,
+    ra: float | None = None,
+    dec: float | None = None,
+    target: str = "",
+    radius_deg: float = 0.15,
+    collection: str = "spherex_qr3",
+    detector: int | None = None,
+    limit: int = 16,
+):
+    obj_name = target
+    if (ra is None or dec is None) and target:
+        res = await resolve_astronomical_object(request.app.state.providers.http, target)
+        if not res.get("ok"):
+            return JSONResponse(status_code=422, content=res)
+        ra, dec = res["ra_deg"], res["dec_deg"]
+        obj_name = res.get("canonical_name", target)
+    if ra is None or dec is None:
+        return JSONResponse(status_code=422, content={"ok": False, "error": "Indica `target` o coordenadas `ra` y `dec`."})
+    return await query_irsa_observations(
+        request.app.state.providers.http,
+        ra_deg=ra, dec_deg=dec, radius_deg=radius_deg, collection=collection, detector=detector, max_records=limit, object_name=obj_name,
+    )
+
+
+@app.get("/api/astro/irsa/discover")
+async def astro_irsa_discover_endpoint(request: Request, keyword: str = "spherex"):
+    return await discover_irsa_collections(request.app.state.providers.http, keyword=keyword)
+
+
+class FitsInspectBody(BaseModel):
+    url: str = Field(min_length=8, max_length=1200)
+    stretch: Literal["linear", "log", "asinh", "sqrt"] = "asinh"
+
+
+@app.post("/api/astro/fits")
+async def astro_fits_endpoint(body: FitsInspectBody, request: Request):
+    return await fetch_and_inspect_fits(request.app.state.providers.http, body.url, stretch=body.stretch)
+
+
+@app.get("/api/astro/gaia")
+async def astro_gaia_endpoint(
+    request: Request,
+    ra: float | None = None,
+    dec: float | None = None,
+    target: str = "",
+    radius_arcmin: float = 5.0,
+    limit: int = 20,
+):
+    obj_name = target
+    if (ra is None or dec is None) and target:
+        res = await resolve_astronomical_object(request.app.state.providers.http, target)
+        if not res.get("ok"):
+            return JSONResponse(status_code=422, content=res)
+        ra, dec = res["ra_deg"], res["dec_deg"]
+        obj_name = res.get("canonical_name", target)
+    if ra is None or dec is None:
+        return JSONResponse(status_code=422, content={"ok": False, "error": "Indica `target` o `ra` y `dec`."})
+    return await query_gaia_region(
+        request.app.state.providers.http, ra_deg=ra, dec_deg=dec, radius_arcmin=radius_arcmin, limit=limit, object_name=obj_name,
+    )
+
+
+@app.get("/api/astro/exoplanets")
+async def astro_exoplanets_endpoint(request: Request, q: str, table: str = "pscomppars", limit: int = 12):
+    return await query_exoplanets(request.app.state.providers.http, query=q, table=table, limit=limit)
+
+
+@app.get("/api/astro/vizier")
+async def astro_vizier_endpoint(request: Request, ra: float, dec: float, radius_arcmin: float = 5.0, catalog: str = "II/246/out", limit: int = 15):
+    return await query_vizier_catalog(request.app.state.providers.http, ra_deg=ra, dec_deg=dec, radius_arcmin=radius_arcmin, catalog=catalog, limit=limit)
+
+
+@app.get("/api/astro/horizons")
+async def astro_horizons_endpoint(request: Request, body: str = "Mars", center: str = "500@10", epoch: str = ""):
+    return await query_horizons_vectors(request.app.state.providers.http, body=body, center=center, epoch_utc=epoch)
+
+
+# ==============================================================================
+# MESA CIENTÍFICA KRONOX (SPHEREx 102 ch, FITS multi-HDU, E1, E2, Fotometría WCS)
+# ==============================================================================
+
+@app.get("/api/astro/kronox/assets")
+async def kronox_assets_endpoint():
+    return await asyncio.to_thread(discover_kronox_assets)
+
+
+@app.get("/api/astro/kronox/cube")
+async def kronox_cube_endpoint():
+    try:
+        return await asyncio.to_thread(get_spherex_cube_summary)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+class KronoxRgbBody(BaseModel):
+    r_idx: int = Field(default=15, ge=0, le=101)
+    g_idx: int = Field(default=8, ge=0, le=101)
+    b_idx: int = Field(default=1, ge=0, le=101)
+    stretch: Literal["linear", "log", "asinh", "sqrt"] = "asinh"
+
+
+@app.post("/api/astro/kronox/rgb")
+async def kronox_rgb_endpoint(body: KronoxRgbBody):
+    return await asyncio.to_thread(compose_spherex_rgb, r_idx=body.r_idx, g_idx=body.g_idx, b_idx=body.b_idx, stretch=body.stretch)
+
+
+class KronoxSpectrumBody(BaseModel):
+    x: float | None = None
+    y: float | None = None
+    ra_deg: float | None = None
+    dec_deg: float | None = None
+    radius_px: float = Field(default=2.5, ge=0.5, le=20.0)
+    subtract_zodi: bool = True
+
+
+@app.post("/api/astro/kronox/spectrum")
+async def kronox_spectrum_endpoint(body: KronoxSpectrumBody):
+    return await asyncio.to_thread(
+        extract_spherex_spectrum,
+        x=body.x, y=body.y, ra_deg=body.ra_deg, dec_deg=body.dec_deg,
+        radius_px=body.radius_px, subtract_zodi=body.subtract_zodi,
+    )
+
+
+class KronoxE1Body(BaseModel):
+    seed_x: int | None = None
+    seed_y: int | None = None
+    ra_deg: float | None = None
+    dec_deg: float | None = None
+    threshold: float = Field(default=0.72, ge=0.0, le=0.999)
+    opacity: float = Field(default=0.72, ge=0.0, le=1.0)
+    dataset: Literal["v2", "temporal"] = "v2"
+
+
+@app.post("/api/astro/kronox/e1")
+async def kronox_e1_endpoint(body: KronoxE1Body):
+    return await asyncio.to_thread(
+        run_e1_similarity,
+        seed_x=body.seed_x, seed_y=body.seed_y, ra_deg=body.ra_deg, dec_deg=body.dec_deg,
+        threshold=body.threshold, opacity=body.opacity, dataset=body.dataset,
+    )
+
+
+@app.get("/api/astro/kronox/e2")
+async def kronox_e2_endpoint(detector: str = "det1", x: int | None = None, y: int | None = None):
+    return await asyncio.to_thread(run_e2_temporal, detector=detector, x=x, y=y)
+
+
+class KronoxSourcesBody(BaseModel):
+    band_index: int = Field(default=8, ge=0, le=101)
+    sigma_threshold: float = Field(default=4.0, ge=1.5, le=20.0)
+    max_sources: int = Field(default=20, ge=1, le=60)
+    near_x: float | None = None
+    near_y: float | None = None
+    search_radius_px: float = Field(default=14.0, ge=2.0, le=60.0)
+
+
+@app.post("/api/astro/kronox/sources")
+async def kronox_sources_endpoint(body: KronoxSourcesBody):
+    return await asyncio.to_thread(
+        detect_sources_in_bundle,
+        band_index=body.band_index, sigma_threshold=body.sigma_threshold,
+        max_sources=body.max_sources, near_x=body.near_x, near_y=body.near_y,
+        search_radius_px=body.search_radius_px,
+    )
+
+
+class KronoxPhotometryBody(BaseModel):
+    x: float
+    y: float
+    r_ap_px: float = Field(default=3.5, ge=1.0, le=20.0)
+    r_in_px: float = Field(default=5.5, ge=2.0, le=30.0)
+    r_out_px: float = Field(default=8.5, ge=3.5, le=45.0)
+    band_index: int = Field(default=8, ge=0, le=101)
+
+
+@app.post("/api/astro/kronox/photometry")
+async def kronox_photometry_endpoint(body: KronoxPhotometryBody):
+    return await asyncio.to_thread(
+        aperture_photometry_in_bundle,
+        x=body.x, y=body.y, r_ap_px=body.r_ap_px,
+        r_in_px=body.r_in_px, r_out_px=body.r_out_px, band_index=body.band_index,
+    )
+
+
+class KronoxCompareBody(BaseModel):
+    ap1: dict[str, Any]
+    ap2: dict[str, Any]
+    band_index: int = Field(default=8, ge=0, le=101)
+
+
+@app.post("/api/astro/kronox/compare")
+async def kronox_compare_endpoint(body: KronoxCompareBody):
+    return await asyncio.to_thread(compare_two_apertures, ap1=body.ap1, ap2=body.ap2, band_index=body.band_index)
+
+
+@app.post("/api/astro/kronox/fits/upload")
+async def kronox_fits_upload_endpoint(file: UploadFile = File(), stretch: str = Form(default="asinh")):
+    try:
+        raw = await file.read(15 * 1024 * 1024 + 1)
+        if len(raw) > 15 * 1024 * 1024:
+            raise HTTPException(413, "El archivo FITS supera 15 MB (límite Raspberry Pi 5).")
+        return await asyncio.to_thread(inspect_local_or_uploaded_fits, raw, filename=file.filename or "upload.fits", stretch=stretch)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(422, f"No se pudo analizar el archivo FITS: {str(exc)[:160]}") from exc
+    finally:
+        await file.close()
+
+
+class KronoxReportBody(BaseModel):
+    format: Literal["json", "csv", "md"] = "json"
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+@app.post("/api/astro/kronox/report")
+async def kronox_report_endpoint(body: KronoxReportBody):
+    content, media = await asyncio.to_thread(build_scientific_report, body.payload, fmt=body.format)
+    ext = body.format
+    return Response(
+        content=content.encode("utf-8"),
+        media_type=media,
+        headers={"Content-Disposition": f'attachment; filename="seraph_observatory_report.{ext}"'},
+    )
+
+
+# ==============================================================================
+# MOTOR DE MECÁNICA DE FLUIDOS (HIDRÁULICA 1D + NAVIER–STOKES 2D)
+# ==============================================================================
+
+from .cognitive.fluids_1d import (
+    build_fluid_1d_simulation_spec,
+    solve_circuit_1d,
+    solve_ideal_bernoulli,
+)
+from .cognitive.fluids_2d import (
+    build_fluid_2d_simulation_spec,
+    fluid_2d_jobs,
+    run_poiseuille_mesh_convergence,
+    sample_probe_2d,
+)
+
+
+class Fluid1DSolveBody(BaseModel):
+    params: dict[str, Any] = Field(default_factory=dict)
+    previous_result: dict[str, Any] | None = None
+    sim_id: str | None = None
+    save: bool = False
+
+
+@app.post("/api/fluids/1d/solve")
+async def fluid_1d_solve_endpoint(body: Fluid1DSolveBody, request: Request):
+    try:
+        spec = await asyncio.to_thread(
+            build_fluid_1d_simulation_spec,
+            body.params,
+            sim_id=body.sim_id,
+            previous_result=body.previous_result,
+        )
+        spec = enrich_simulation_math(spec)
+        if body.save:
+            spec = await asyncio.to_thread(request.app.state.profile.save_simulation, spec)
+        request.app.state.last_lab_simulation = spec
+        return {"ok": True, "simulation": spec, "fluid_1d": spec["fluid_1d"]}
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+class FluidBernoulliBody(BaseModel):
+    rho: float = 1000.0
+    g: float = 9.81
+    alpha1: float = 1.0
+    alpha2: float = 1.0
+    z1_m: float = 0.0
+    z2_m: float = 0.0
+    p1_pa: float | None = 101325.0
+    p2_pa: float | None = None
+    v1_m_s: float | None = None
+    v2_m_s: float | None = None
+    d1_m: float | None = None
+    d2_m: float | None = None
+    q_m3_s: float | None = None
+    pressure_ref: str = "absolute"
+    p_atm_pa: float = 101325.0
+
+
+@app.post("/api/fluids/1d/bernoulli")
+async def fluid_bernoulli_endpoint(body: FluidBernoulliBody):
+    try:
+        return await asyncio.to_thread(solve_ideal_bernoulli, **body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+class Fluid2DRunBody(BaseModel):
+    case: Literal["lid_driven_cavity", "poiseuille_channel"] = "lid_driven_cavity"
+    params: dict[str, Any] = Field(default_factory=dict)
+    session_key: str = Field(default="default", max_length=64)
+    sync: bool = False
+
+
+@app.post("/api/fluids/2d/run")
+async def fluid_2d_run_endpoint(body: Fluid2DRunBody, request: Request):
+    try:
+        if body.sync:
+            p = dict(body.params)
+            p["case"] = body.case
+            spec = await asyncio.to_thread(build_fluid_2d_simulation_spec, p)
+            spec = enrich_simulation_math(spec)
+            request.app.state.last_lab_simulation = spec
+            return {"ok": True, "status": "completed", "simulation": spec, "result": spec["fluid_2d"]}
+        status = fluid_2d_jobs.start_job(body.case, body.params, session_key=body.session_key)
+        return status
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/fluids/2d/status/{job_id}")
+async def fluid_2d_status_endpoint(job_id: str):
+    return fluid_2d_jobs.get_status(job_id)
+
+
+@app.post("/api/fluids/2d/cancel/{job_id}")
+async def fluid_2d_cancel_endpoint(job_id: str):
+    return fluid_2d_jobs.cancel(job_id)
+
+
+class Fluid2DProbeBody(BaseModel):
+    job_id: str | None = None
+    x_norm: float = Field(ge=0.0, le=1.0)
+    y_norm: float = Field(ge=0.0, le=1.0)
+
+
+@app.post("/api/fluids/2d/probe")
+async def fluid_2d_probe_endpoint(body: Fluid2DProbeBody, request: Request):
+    res = None
+    if body.job_id:
+        st = fluid_2d_jobs.get_status(body.job_id)
+        res = st.get("result")
+    if res is None:
+        last_sim = getattr(request.app.state, "last_lab_simulation", None)
+        if isinstance(last_sim, dict) and last_sim.get("fluid_2d"):
+            res = last_sim["fluid_2d"]
+    if not res:
+        raise HTTPException(404, "No hay un campo 2D de Navier–Stokes activo para muestrear.")
+    return {"ok": True, "probe": sample_probe_2d(res, body.x_norm, body.y_norm)}
+
+
+class Fluid2DConvBody(BaseModel):
+    height_m: float = 0.01
+    mu: float = 0.001
+    rho: float = 1000.0
+    dp_dx_neg_pa_m: float = 0.12
+    grids: list[int] = Field(default_factory=lambda: [12, 24, 48])
+
+
+@app.post("/api/fluids/2d/convergence")
+async def fluid_2d_convergence_endpoint(body: Fluid2DConvBody):
+    grids = tuple(max(8, min(64, int(g))) for g in body.grids[:4])
+    return await asyncio.to_thread(
+        run_poiseuille_mesh_convergence,
+        height_m=body.height_m,
+        mu=body.mu,
+        rho=body.rho,
+        dp_dx_neg_pa_m=body.dp_dx_neg_pa_m,
+        grids=grids,
+    )
+
+
+# ==============================================================================
+# BÚSQUEDA EXTERNA SEGURA Y NAVEGADOR CONTROLADO (Secciones 27-29)
+# ==============================================================================
+
+class WebSearchBody(BaseModel):
+    query: str = Field(min_length=2, max_length=400)
+    urls: list[str] = Field(default_factory=list)
+
+
+@app.post("/api/web/search")
+async def web_search_endpoint(body: WebSearchBody, request: Request):
+    return await web_search_external(
+        request.app.state.providers.http,
+        body.query,
+        urls=body.urls or None,
+        profile=request.app.state.profile,
+    )
+
+
+class WebInspectBody(BaseModel):
+    url: str = Field(min_length=4, max_length=1200)
+
+
+@app.post("/api/web/inspect")
+async def web_inspect_endpoint(body: WebInspectBody, request: Request):
+    return await inspect_public_url(request.app.state.providers.http, body.url)
+
+
+# ==============================================================================
+# WEBSOCKET PRINCIPAL
+# ==============================================================================
+
+@app.get("/api/hil/ports")
+def hil_ports():
+    from serial.tools.list_ports import comports
+    return {"ports": [{"device": p.device, "description": p.description} for p in comports()]}
+
+
+@app.websocket("/ws/hil")
+async def hil_socket(socket: WebSocket):
+    if not same_origin(socket.headers):
+        await socket.close(code=1008)
+        return
+    from .hil.api import serve
+    await serve(socket)
+
+
+@app.websocket("/ws")
+async def chat(socket: WebSocket):
+    if not same_origin(socket.headers):
+        await socket.close(code=1008)
+        return
+    await socket.accept()
+    session = Session(socket, socket.app.state.providers, socket.app.state.profile)
+    session.app_state = socket.app.state
+    session.temporal = getattr(socket.app.state, "temporal", None)
+    session.events = getattr(socket.app.state, "events", None)
+    session.gestures = getattr(socket.app.state, "gestures", None)
+    if session.events is not None:
+        session.events.register_session(session)
+    try:
+        await session.send("ready")
+        while True:
+            message = await socket.receive()
+            if message["type"] == "websocket.disconnect":
+                break
+            try:
+                if message.get("bytes") is not None:
+                    await session.audio(message["bytes"])
+                else:
+                    raw = message["text"]
+                    if len(raw) > 20000:
+                        raise ValueError("Mensaje demasiado largo.")
+                    action = json.loads(raw)
+                    if not isinstance(action, dict):
+                        raise ValueError("Formato de mensaje incorrecto.")
+                    await session.control(action)
+            except (ValueError, Fault) as exc:
+                record(session.turn, "entrada", 0, "error", type(exc).__name__)
+                await session.send("error", message=str(exc))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if session.events is not None:
+            session.events.unregister_session(session)
+        await session.close()
