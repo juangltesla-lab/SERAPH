@@ -1459,15 +1459,66 @@ async def query_gaia_region(
 
     try:
         if payload is None:
-            raise RuntimeError(last_err or "Todos los servidores TAP de Gaia DR3 no respondieron JSON válido.")
+            # Respaldo oficial en Harvard CfA / CDS VizieR I/355/gaiadr3 cuando ESA TAP no responde
+            viz_params = {
+                "-source": "I/355/gaiadr3",
+                "-c": f"{ra_deg:.6f} {dec_deg:+.6f}",
+                "-c.rm": f"{max(0.2, min(45.0, float(radius_arcmin))):.2f}",
+                "-out": "Source,RA_ICRS,DE_ICRS,Plx,e_Plx,RPlx,pmRA,pmDE,Gmag,BPmag,RPmag,BP-RP,RV,RUWE,_r",
+                "-sort": "Gmag",
+                "-out.max": str(lim),
+            }
+            viz_rows: list[dict[str, Any]] = []
+            for ep in VIZIER_ASU_ENDPOINTS:
+                try:
+                    vr = await http.get(ep, params=viz_params, timeout=11.0, follow_redirects=True)
+                    if vr.status_code == 200:
+                        viz_rows = _parse_vizier_asu_tsv(vr.text)
+                        used_endpoint = f"{ep} (I/355/gaiadr3)"
+                        break
+                except Exception as exc_v:
+                    last_err = f"{last_err}; VizieR-Gaia: {type(exc_v).__name__}"
+            if viz_rows:
+                # Preservar source_id exacto como texto leyendo sin conversión float desde la columna Source
+                raw_source_ids: list[str] = []
+                for ln in [l for l in vr.text.splitlines() if l.strip() and not l.startswith("#")][3:]:
+                    raw_source_ids.append(ln.split("\t")[0].strip())
+                payload = {
+                    "metadata": [
+                        {"name": n} for n in (
+                            "source_id", "ra", "dec", "parallax", "parallax_error", "parallax_over_error",
+                            "pmra", "pmdec", "phot_g_mean_mag", "phot_bp_mean_mag", "phot_rp_mean_mag",
+                            "bp_rp", "radial_velocity", "ruwe",
+                        )
+                    ],
+                    "data": [
+                        [
+                            raw_source_ids[i] if i < len(raw_source_ids) else str(r.get("Source", "")),
+                            r.get("RA_ICRS"), r.get("DE_ICRS"), r.get("Plx"), r.get("e_Plx"), r.get("RPlx"),
+                            r.get("pmRA"), r.get("pmDE"), r.get("Gmag"), r.get("BPmag"), r.get("RPmag"),
+                            r.get("BP-RP"), r.get("RV"), r.get("RUWE"),
+                        ]
+                        for i, r in enumerate(viz_rows)
+                    ],
+                }
+        if payload is None:
+            raise RuntimeError(last_err or "Todos los servidores TAP/VizieR de Gaia DR3 no respondieron datos válidos.")
         cols = [c["name"] for c in payload.get("metadata") or []]
         sources: list[dict[str, Any]] = []
         reliable_3d_count = 0
+        seen_ids: set[str] = set()
         for raw_row in payload.get("data") or []:
             row = dict(zip(cols, raw_row))
+            sid_str = str(row.get("source_id", "")).strip()
+            if sid_str and sid_str in seen_ids:
+                continue
+            if sid_str:
+                seen_ids.add(sid_str)
             plx = row.get("parallax")
             plx_err = row.get("parallax_error")
             snr = row.get("parallax_over_error")
+            if snr is None and isinstance(plx, (int, float)) and isinstance(plx_err, (int, float)) and plx_err > 0:
+                snr = round(float(plx) / float(plx_err), 2)
             reliable = bool(isinstance(plx, (int, float)) and plx > 0 and isinstance(snr, (int, float)) and snr >= 5.0)
             dist_pc = None
             dist_note = "Paralaje no invertible de forma fiable (negativo o SNR < 5; requiere estimación bayesiana tipo Bailer-Jones)."
@@ -1476,16 +1527,23 @@ async def query_gaia_region(
                 dist_pc = round(1000.0 / float(plx), 2)
                 frac_err = abs(float(plx_err) / float(plx)) if isinstance(plx_err, (int, float)) and plx else 0.0
                 dist_note = f"Estimación 1/ϖ ≈ {dist_pc} pc (±{round(dist_pc * frac_err, 2)} pc, SNR={snr:.1f})."
-                ra_r = math.radians(float(row["ra"]))
-                dec_r = math.radians(float(row["dec"]))
-                pos_3d_pc = [
-                    round(dist_pc * math.cos(dec_r) * math.cos(ra_r), 3),
-                    round(dist_pc * math.cos(dec_r) * math.sin(ra_r), 3),
-                    round(dist_pc * math.sin(dec_r), 3),
-                ]
+                if isinstance(row.get("ra"), (int, float)) and isinstance(row.get("dec"), (int, float)):
+                    ra_r = math.radians(float(row["ra"]))
+                    dec_r = math.radians(float(row["dec"]))
+                    pos_3d_pc = [
+                        round(dist_pc * math.cos(dec_r) * math.cos(ra_r), 3),
+                        round(dist_pc * math.cos(dec_r) * math.sin(ra_r), 3),
+                        round(dist_pc * math.sin(dec_r), 3),
+                    ]
                 reliable_3d_count += 1
+            pmra = row.get("pmra")
+            pmdec = row.get("pmdec")
+            pm_tot = round(math.hypot(float(pmra), float(pmdec)), 2) if (isinstance(pmra, (int, float)) and isinstance(pmdec, (int, float))) else None
+            bp_rp_v = row.get("bp_rp")
+            if bp_rp_v is None and isinstance(row.get("phot_bp_mean_mag"), (int, float)) and isinstance(row.get("phot_rp_mean_mag"), (int, float)):
+                bp_rp_v = round(float(row["phot_bp_mean_mag"]) - float(row["phot_rp_mean_mag"]), 3)
             sources.append({
-                "source_id": str(row.get("source_id", "")),
+                "source_id": sid_str,
                 "ra_deg": row.get("ra"),
                 "dec_deg": row.get("dec"),
                 "parallax_mas": plx,
@@ -1495,10 +1553,13 @@ async def query_gaia_region(
                 "distance_pc_est": dist_pc,
                 "distance_note": dist_note,
                 "pos_3d_pc": pos_3d_pc,
-                "pmra_mas_yr": row.get("pmra"),
-                "pmdec_mas_yr": row.get("pmdec"),
+                "pmra_mas_yr": pmra,
+                "pmdec_mas_yr": pmdec,
+                "pm_total_mas_yr": pm_tot,
                 "phot_g_mag": row.get("phot_g_mean_mag"),
-                "bp_rp": row.get("bp_rp"),
+                "mag_bp": row.get("phot_bp_mean_mag"),
+                "mag_rp": row.get("phot_rp_mean_mag"),
+                "bp_rp": bp_rp_v,
                 "radial_velocity_km_s": row.get("radial_velocity"),
                 "ruwe": row.get("ruwe"),
             })
@@ -2985,10 +3046,41 @@ async def identify_objects_at_coordinates(
         for p in atnf_items:
             if not any(p["main_id"].lower() in c["main_id"].lower() for c in all_candidates):
                 all_candidates.append(p)
-        all_candidates.sort(key=lambda x: x["sep_arcsec"] if x.get("sep_arcsec") is not None else 9999.0)
+
+        # Deduplicación estricta + verificación esférica Haversine de separación angular (Sec. 8 y 12)
+        def _haversine_arcsec(r1: float, d1: float, r2: float, d2: float) -> float:
+            rr1, dd1 = math.radians(r1), math.radians(d1)
+            rr2, dd2 = math.radians(r2), math.radians(d2)
+            a = math.sin(0.5 * (dd2 - dd1)) ** 2 + math.cos(dd1) * math.cos(dd2) * math.sin(0.5 * (rr2 - rr1)) ** 2
+            return round(math.degrees(2.0 * math.asin(min(1.0, math.sqrt(max(0.0, a))))) * 3600.0, 2)
+
+        deduped_candidates: list[dict[str, Any]] = []
+        seen_cand_keys: set[str] = set()
+        for c in all_candidates:
+            # Recalcular separación exacta si tiene coordenadas ICRS
+            if c.get("ra_deg") is not None and c.get("dec_deg") is not None:
+                c["sep_arcsec"] = _haversine_arcsec(ra, dec, float(c["ra_deg"]), float(c["dec_deg"]))
+            sep_v = c.get("sep_arcsec")
+            if sep_v is not None:
+                c["within_radius"] = bool(float(sep_v) <= rad_arcsec + 0.5 or c.get("is_pulsar"))
+                c["position_relation"] = (
+                    "under_crosshair"
+                    if float(sep_v) <= crosshair_tol_arcsec
+                    else ("field_candidate" if c["within_radius"] else "outside_radius_nearby")
+                )
+            key_c = re.sub(r"\s+", " ", str(c.get("main_id") or "").strip().lower())
+            if key_c and key_c in seen_cand_keys:
+                continue
+            if key_c:
+                seen_cand_keys.add(key_c)
+            deduped_candidates.append(c)
+
+        deduped_candidates.sort(key=lambda x: x["sep_arcsec"] if x.get("sep_arcsec") is not None else 9999.0)
+        all_candidates = [c for c in deduped_candidates if c.get("position_relation") != "outside_radius_nearby"]
+        outside_radius_nearby = [c for c in deduped_candidates if c.get("position_relation") == "outside_radius_nearby"]
 
         under_crosshair = [c for c in all_candidates if c.get("position_relation") == "under_crosshair"]
-        field_candidates = [c for c in all_candidates if c.get("position_relation") != "under_crosshair"]
+        field_candidates = [c for c in all_candidates if c.get("position_relation") == "field_candidate"]
         pulsar_under_crosshair = [p for p in all_pulsars if p.get("position_relation") == "under_crosshair"]
 
         if pulsar_under_crosshair:
@@ -3026,6 +3118,7 @@ async def identify_objects_at_coordinates(
             "crosshair_tolerance_arcsec": round(crosshair_tol_arcsec, 1),
             "under_crosshair": under_crosshair[:6],
             "field_candidates": field_candidates[:8],
+            "outside_radius_nearby": outside_radius_nearby[:4],
             "pulsars_found": all_pulsars[:5],
             "top_candidate": top_c,
             "foreground_star_caveat": fg_caveat,
@@ -3052,3 +3145,162 @@ async def identify_objects_at_coordinates(
         return out
 
     return await _coalesced_call(cache_key, _query_both)
+
+
+# ==============================================================================
+# 8. EXTRACCIÓN DE SED FOTOMÉTRICA MULTIBANDA CALIBRADA (Gaia DR3 + 2MASS + AllWISE)
+# ==============================================================================
+
+# Puntos cero oficiales Vega en Jy (Riello+2021 Gaia DR3; Cohen+2003 2MASS; Wright+2010 WISE)
+_MULTIBAND_SPEC: tuple[dict[str, Any], ...] = (
+    {"band": "Gaia BP", "wave_um": 0.504, "f0_jy": 3552.01, "survey": "Gaia DR3 (I/355/gaiadr3)", "mag_col": "BPmag", "err_col": "e_BPmag"},
+    {"band": "Gaia G", "wave_um": 0.622, "f0_jy": 3228.75, "survey": "Gaia DR3 (I/355/gaiadr3)", "mag_col": "Gmag", "err_col": "e_Gmag"},
+    {"band": "Gaia RP", "wave_um": 0.773, "f0_jy": 2554.95, "survey": "Gaia DR3 (I/355/gaiadr3)", "mag_col": "RPmag", "err_col": "e_RPmag"},
+    {"band": "2MASS J", "wave_um": 1.235, "f0_jy": 1594.0, "survey": "2MASS (II/246/out)", "mag_col": "Jmag", "err_col": "e_Jmag"},
+    {"band": "2MASS H", "wave_um": 1.662, "f0_jy": 1024.0, "survey": "2MASS (II/246/out)", "mag_col": "Hmag", "err_col": "e_Hmag"},
+    {"band": "2MASS Ks", "wave_um": 2.159, "f0_jy": 666.7, "survey": "2MASS (II/246/out)", "mag_col": "Kmag", "err_col": "e_Kmag"},
+    {"band": "WISE W1", "wave_um": 3.353, "f0_jy": 309.540, "survey": "AllWISE (II/328/allwise)", "mag_col": "W1mag", "err_col": "e_W1mag"},
+    {"band": "WISE W2", "wave_um": 4.603, "f0_jy": 171.787, "survey": "AllWISE (II/328/allwise)", "mag_col": "W2mag", "err_col": "e_W2mag"},
+    {"band": "WISE W3", "wave_um": 11.561, "f0_jy": 31.674, "survey": "AllWISE (II/328/allwise)", "mag_col": "W3mag", "err_col": "e_W3mag"},
+    {"band": "WISE W4", "wave_um": 22.088, "f0_jy": 8.363, "survey": "AllWISE (II/328/allwise)", "mag_col": "W4mag", "err_col": "e_W4mag"},
+)
+
+
+async def query_multiband_sed_vizier(
+    http: httpx.AsyncClient,
+    *,
+    ra_deg: float,
+    dec_deg: float,
+    radius_arcsec: float = 25.0,
+    object_name: str = "",
+) -> dict[str, Any]:
+    """Extrae una SED fotométrica calibrada REAL (0.50–22.1 µm) desde VizieR CfA (Gaia DR3 + 2MASS + AllWISE).
+
+    Nunca inventa ni interpola bandas faltantes; cada banda ausente queda explícitamente con `flux_mjy: None, masked: True`.
+    """
+    ra = float(ra_deg) % 360.0
+    dec = max(-90.0, min(90.0, float(dec_deg)))
+    rad_am = max(0.08, min(5.0, float(radius_arcsec) / 60.0))
+    cache_key = f"sed:{_CACHE_SCHEMA_VERSION}:{ra:.5f}:{dec:.5f}:r={rad_am:.3f}"
+    cached = _cache_get(cache_key)
+    if cached:
+        return cached
+
+    t0 = time.perf_counter()
+
+    async def _fetch_cat(source: str, cols: str) -> tuple[dict[str, Any] | None, str]:
+        params = {
+            "-source": source,
+            "-c": f"{ra:.6f} {dec:+.6f}",
+            "-c.rm": f"{rad_am:.3f}",
+            "-out": cols,
+            "-sort": "_r",
+            "-out.max": "3",
+        }
+        for ep in VIZIER_ASU_ENDPOINTS:
+            try:
+                resp = await http.get(ep, params=params, timeout=10.0, follow_redirects=True)
+                if resp.status_code == 200:
+                    rows = _parse_vizier_asu_tsv(resp.text)
+                    return (rows[0] if rows else None), ep
+            except Exception:
+                continue
+        return None, ""
+
+    (gaia_row, ep_g), (tmass_row, ep_2m), (wise_row, ep_w) = await asyncio.gather(
+        _fetch_cat("I/355/gaiadr3", "Source,Gmag,e_Gmag,BPmag,e_BPmag,RPmag,e_RPmag,_r"),
+        _fetch_cat("II/246/out", "2MASS,Jmag,e_Jmag,Hmag,e_Hmag,Kmag,e_Kmag,_r"),
+        _fetch_cat("II/328/allwise", "AllWISE,W1mag,e_W1mag,W2mag,e_W2mag,W3mag,e_W3mag,W4mag,e_W4mag,_r"),
+    )
+
+    row_by_survey = {
+        "Gaia DR3 (I/355/gaiadr3)": gaia_row,
+        "2MASS (II/246/out)": tmass_row,
+        "AllWISE (II/328/allwise)": wise_row,
+    }
+
+    points: list[dict[str, Any]] = []
+    valid_count = 0
+    for spec in _MULTIBAND_SPEC:
+        row = row_by_survey.get(spec["survey"])
+        mag = row.get(spec["mag_col"]) if isinstance(row, dict) else None
+        err = row.get(spec["err_col"]) if isinstance(row, dict) else None
+        if isinstance(mag, (int, float)) and math.isfinite(float(mag)):
+            flux_mjy = float(spec["f0_jy"]) * (10.0 ** (-0.4 * float(mag))) * 1000.0
+            sigma_mjy = (
+                flux_mjy * 0.921034 * abs(float(err))
+                if isinstance(err, (int, float)) and math.isfinite(float(err)) and float(err) > 0
+                else None
+            )
+            snr = round(flux_mjy / sigma_mjy, 1) if (sigma_mjy and sigma_mjy > 0) else None
+            valid_count += 1
+            points.append({
+                "band": spec["band"],
+                "wave_um": spec["wave_um"],
+                "mag": round(float(mag), 3),
+                "mag_err": round(float(err), 3) if isinstance(err, (int, float)) else None,
+                "flux": round(flux_mjy, 4),
+                "flux_mjy": round(flux_mjy, 4),
+                "sigma": round(sigma_mjy, 4) if sigma_mjy is not None else None,
+                "sigma_mjy": round(sigma_mjy, 4) if sigma_mjy is not None else None,
+                "snr": snr,
+                "survey": spec["survey"],
+                "masked": False,
+            })
+        else:
+            points.append({
+                "band": spec["band"],
+                "wave_um": spec["wave_um"],
+                "mag": None,
+                "mag_err": None,
+                "flux": None,
+                "flux_mjy": None,
+                "sigma": None,
+                "sigma_mjy": None,
+                "snr": None,
+                "survey": spec["survey"],
+                "masked": True,
+            })
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    used_surveys = [
+        name for name, r in row_by_survey.items() if isinstance(r, dict)
+    ]
+    out = {
+        "ok": valid_count >= 2,
+        "mode": "multiband_photometric_sed",
+        "spectrum_kind": "Distribución Espectral de Energía (SED) fotométrica calibrada",
+        "object_name": object_name or f"ICRS ({ra:.5f}, {dec:+.5f})",
+        "sky": {"ra_deg": round(ra, 6), "dec_deg": round(dec, 6), "hms_dms": format_icrs_hms_dms(ra, dec)},
+        "search_radius_arcsec": round(rad_am * 60.0, 1),
+        "bunit": "mJy",
+        "valid_channels": valid_count,
+        "total_channels": len(points),
+        "missing_channels": len(points) - valid_count,
+        "surveys_matched": used_surveys,
+        "spectrum": points,
+        "sed_caveat": (
+            "Esta gráfica corresponde a una Distribución Espectral de Energía (SED) fotométrica de banda ancha "
+            "(Gaia DR3 + 2MASS + AllWISE convertida a densidad de flujo en mJy con puntos cero Vega oficiales); "
+            "no es un espectro continuo de alta resolución ni sustituye espectrometría SPHEREx/JWST."
+        ),
+        "elapsed_ms": elapsed_ms,
+        "provenance": _make_provenance(
+            object_name=object_name or f"ICRS ({ra:.5f}, {dec:+.5f})",
+            mission="VizieR CfA (Gaia DR3 + 2MASS + AllWISE)",
+            dataset="I/355/gaiadr3 + II/246/out + II/328/allwise",
+            ra_deg=ra,
+            dec_deg=dec,
+            source_url=ep_g or ep_2m or ep_w or VIZIER_ASU_ENDPOINTS[0],
+            data_category="observational_multiband_sed",
+        ),
+    }
+    if not out["ok"]:
+        out["error"] = (
+            f"No se encontraron al menos 2 bandas fotométricas calibradas (Gaia/2MASS/AllWISE) dentro de {rad_am * 60.0:.0f}″ "
+            f"de AR {ra:.5f}°, Dec {dec:+.5f}°; no se fabrica ningún espectro sintético."
+        )
+    else:
+        _cache_put(cache_key, out)
+    record("astro", "multiband_sed", elapsed_ms, "ok" if out["ok"] else "empty", f"bands={valid_count}/10")
+    return out

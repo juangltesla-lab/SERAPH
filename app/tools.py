@@ -29,9 +29,12 @@ from .cognitive.astronomy import (
     query_horizons_vectors,
     query_irsa_observations,
     query_mast_observations,
+    query_multiband_sed_vizier,
     query_vizier_catalog,
     resolve_astronomical_object,
 )
+from .cognitive.sipe import process_tool_result
+from .cognitive.viz_science import render_spectrum_svg
 from .cognitive.kronox_science import (
     analyze_kronox_region_auto,
     aperture_photometry_in_bundle,
@@ -135,8 +138,8 @@ class ToolRegistry:
             for t in self._tools.values()
         ]
 
-    def families_for_query(self, text: str) -> set[str]:
-        """Descubrimiento selectivo de familias de herramientas según intención (Sección 2)."""
+    def families_for_query(self, text: str, session: Any = None) -> set[str]:
+        """Descubrimiento selectivo de familias de herramientas según intención Y contexto activo de sesión."""
         q = _norm(text)
         fams: set[str] = set()
         if re.search(
@@ -157,12 +160,28 @@ class ToolRegistry:
             r"aladin|atlas\s+celeste|mapa\s+del\s+cielo|infrarrojo|2mass|wise|paralaje|campo\s+de\s+vision|"
             r"webb|jwst|mast|nircam|miri|nirspec|niriss|hubble|hst|hlsp|phangs|ceers|jades|"
             r"pilares|pillars|m16|m101|aguila|carina|stephan|smacs|tarantula|kronox|"
-            r"pulsar|mira|coordenadas|donde\s+estoy|estoy\s+situado|flujo|medi(?:r)?|candidato|seleccion|"
-            r"filtro|filtros|apertura|aperturas|espectro|espectros|umbral|opacidad|fotometria|epoca|epocas|informe|exporta\w*|"
+            r"pulsar|mira|coordenadas|donde\s+estoy|estoy\s+situado|flujo|medi(?:r)?|candidato|seleccion\w*|"
+            r"senal\w*|region\w*|zona\w*|espectr\w*|grafic\w*|sed|exhaustiv\w*|"
+            r"filtro|filtros|apertura|aperturas|umbral|opacidad|fotometria|epoca|epocas|informe|exporta\w*|"
             r"corazon|barnard|andromeda|orion|marte|jupiter|saturno|mercurio|venus)\b",
             q,
         ):
             fams.add("astronomy")
+        # Contexto activo de sesión: si el observatorio o fluidos están abiertos y el usuario pide analizar/continuar,
+        # SIEMPRE exponer herramientas reales para que Gemini jamás alucine bloques <tool_code>.
+        if session is not None:
+            has_astro = bool(getattr(session, "astro_viewport_state", None) or getattr(session, "active_astro_context", None))
+            has_fluid = bool(getattr(session, "fluid_state", None) or getattr(session, "fluid_current_1d", None))
+            if has_astro and re.search(
+                r"\b(analiza\w*|analisis|habla\w*|dime|hazlo|continua\w*|procede|profund\w*|detall\w*|aqui|aca|esto|eso|objeto|fuente|datos|grafic\w*)\b",
+                q,
+            ):
+                fams.add("astronomy")
+            if has_fluid and re.search(
+                r"\b(analiza\w*|cambia\w*|ajusta\w*|aqui|aca|esto|eso|perdida|presion|velocidad|caudal|compara\w*)\b",
+                q,
+            ):
+                fams.add("fluids")
         if re.search(
             r"\b(internet|web|pagina|sitio|url|http|precio|comprar|tienda|noticias|"
             r"articulo|articulos|enlace|busca\s+(?:en|donde|precios|info|sobre)|investiga\s+en)\b",
@@ -198,9 +217,9 @@ class ToolRegistry:
             fams.add("system")
         return fams
 
-    def declarations_for_query(self, text: str) -> list[dict[str, Any]] | None:
-        """Devuelve SOLO las declaraciones de familias relevantes para reducir tokens y latencia."""
-        fams = self.families_for_query(text)
+    def declarations_for_query(self, text: str, session: Any = None) -> list[dict[str, Any]] | None:
+        """Devuelve SOLO las declaraciones de familias relevantes (considerando sesión activa) para reducir tokens y evitar alucinaciones."""
+        fams = self.families_for_query(text, session=session)
         if not fams:
             return None
         decls = []
@@ -299,6 +318,14 @@ class ToolRegistry:
                 "data": result.get("data", {}),
                 "ui_events": result.get("ui_events", []),
             }
+            # Capa SIPE (Scientific Information Processing Engine): convierte resultados científicos crudos
+            # en resumen verificado, narración natural, tablas, gráficas SVG y tarjeta estructurada.
+            if spec.family in {"astronomy", "fluids", "simulation"}:
+                try:
+                    sipe_res = process_tool_result(resolved, payload)
+                    payload["sipe"] = sipe_res.to_dict()
+                except Exception:
+                    payload["sipe"] = None
             if payload["ok"]:
                 self._executed_ids.add(exec_id)
                 if len(self._executed_ids) > 512:
@@ -1481,6 +1508,12 @@ class ToolRegistry:
                     "summary": "Todavía no tengo una posición activa del visor astronómico Aladin Lite en esta pestaña. Abrí el Laboratorio → Astronomía y centrá o desplazá el atlas para leer sus coordenadas.",
                     "data": {"has_viewport": False},
                 }
+            if args.get("require_selection") and not (isinstance(vp.get("selection"), dict) and vp["selection"].get("ra_deg") is not None):
+                return {
+                    "ok": False,
+                    "summary": "No hay ninguna selección activa en Aladin Lite en este momento (la selección previa fue limpiada). Marcá un nuevo punto o región en el atlas para analizarlo.",
+                    "data": {"has_viewport": True, "has_selection": False, "selection_cleared": True},
+                }
             c = vp["center"]
             ra = float(c["ra_deg"])
             dec = float(c["dec_deg"])
@@ -1545,6 +1578,11 @@ class ToolRegistry:
                     )
 
             rad_override = args.get("radius_arcsec")
+            if rad_override is None and vp and isinstance(vp.get("selection"), dict) and vp["selection"].get("radius_arcmin") is not None:
+                try:
+                    rad_override = max(10.0, min(600.0, float(vp["selection"]["radius_arcmin"]) * 60.0))
+                except (TypeError, ValueError):
+                    pass
             res = await _with_http(
                 ctx,
                 lambda h: identify_objects_at_coordinates(
@@ -1773,6 +1811,143 @@ class ToolRegistry:
                 "summary": f"Espectro calibrado SPHEREx extraído en ({res['pixel']['x']}, {res['pixel']['y']}) [ICRS {res['sky']['ra_deg']}°, {res['sky']['dec_deg']}°] con {len(valid_pts)} bandas ({res['bunit']}).{peak_txt}",
                 "data": res,
                 "ui_events": [{"action": "astro_view", "view": "kronox_spectrum", "data": res, "open_lab": True}, {"action": "mode", "mode": "lab"}],
+            }
+
+        async def astro_extract_region_spectrum(args, ctx):
+            """Extrae un espectro calibrado real + gráfica SVG para CUALQUIER selección/región del cielo:
+            1) Cubo calibrado SPHEREx Kronox si está activo y las coordenadas/apertura corresponden;
+            2) De lo contrario, SED fotométrica calibrada real (Gaia DR3 + 2MASS + AllWISE en mJy, 0.50–22.1 µm)
+               junto con cobertura real de NASA/IPAC IRSA SPHEREx (D1–D6). Jamás fabrica puntos sintéticos.
+            """
+            session = ctx.get("session")
+            vp = _get_session_viewport(ctx) or {}
+            ks = vp.get("kronox_state") or {}
+            astro_ctx = getattr(session, "active_astro_context", None) or {}
+
+            # Opción 1: si Kronox está activo con apertura/semilla explícita y NO se pidieron coordenadas externas lejanas
+            use_kronox = bool(args.get("use_kronox")) or (
+                bool(ks.get("active") or astro_ctx.get("kronox_active"))
+                and args.get("ra_deg") is None
+                and not (isinstance(vp.get("selection"), dict) and vp["selection"].get("ra_deg") is not None)
+            )
+            if use_kronox:
+                ap_a = ks.get("apA")
+                seed = ks.get("seed") or astro_ctx.get("kronox_seed") or [110, 110]
+                x_px = float(args["x"]) if args.get("x") is not None else (float(ap_a["x"]) if isinstance(ap_a, dict) and ap_a.get("x") is not None else float(seed[0]))
+                y_px = float(args["y"]) if args.get("y") is not None else (float(ap_a["y"]) if isinstance(ap_a, dict) and ap_a.get("y") is not None else float(seed[1]))
+                r_px = float(args.get("radius_px") or (ap_a.get("r_ap_px", 2.5) if isinstance(ap_a, dict) else 2.5))
+                res_k = await asyncio.to_thread(extract_spherex_spectrum, x=x_px, y=y_px, radius_px=r_px)
+                if res_k.get("ok"):
+                    pts_k = [
+                        {"wave_um": pt.get("wave_um"), "flux": pt.get("flux_mjy_sr"), "sigma": pt.get("sigma_mjy_sr"), "band": pt.get("band") or pt.get("detector"), "masked": pt.get("flux_mjy_sr") is None}
+                        for pt in (res_k.get("spectrum") or [])
+                    ]
+                    svg_obj = render_spectrum_svg(
+                        pts_k,
+                        title=f"Espectro calibrado SPHEREx · ({res_k['pixel']['x']}, {res_k['pixel']['y']})",
+                        subtitle=f"ICRS AR {res_k['sky']['ra_deg']}°, Dec {res_k['sky']['dec_deg']}° · {res_k.get('bunit', 'MJy/sr')}",
+                        y_label="Brillo superficial",
+                        units=str(res_k.get("bunit") or "MJy/sr"),
+                        provenance="SPHEREx DR1 (NASA/IPAC IRSA)",
+                    )
+                    res_k["chart"] = svg_obj
+                    if session is not None:
+                        session.active_astro_context = {**astro_ctx, "last_spectrum": res_k}
+                    valid_k = [p for p in pts_k if p.get("flux") is not None]
+                    return {
+                        "ok": True,
+                        "summary": f"Espectro calibrado SPHEREx extraído con {len(valid_k)} bandas válidas en AR {res_k['sky']['ra_deg']}°, Dec {res_k['sky']['dec_deg']}° ({res_k.get('bunit', 'MJy/sr')}). Gráfica vectorial lista en pantalla.",
+                        "data": res_k,
+                        "ui_events": [
+                            {"action": "astro_view", "view": "region_spectrum", "data": res_k, "open_lab": True},
+                            {"action": "mode", "mode": "lab"},
+                        ],
+                    }
+
+            # Opción 2: cualquier coordenada / selección activa en Aladin Lite -> SED fotométrica calibrada real + cobertura SPHEREx IRSA
+            ra = args.get("ra_deg")
+            dec = args.get("dec_deg")
+            obj_name = str(args.get("object_name") or "").strip()
+            rad_arcsec = float(args.get("radius_arcsec") or 25.0)
+            if (ra is None or dec is None) and obj_name:
+                r_obj = await _with_http(ctx, lambda h: resolve_astronomical_object(h, obj_name))
+                if r_obj.get("ok"):
+                    ra, dec = float(r_obj["ra_deg"]), float(r_obj["dec_deg"])
+                    obj_name = r_obj.get("canonical_name") or obj_name
+            if ra is None or dec is None:
+                sel = vp.get("selection")
+                if isinstance(sel, dict) and sel.get("ra_deg") is not None:
+                    ra, dec = float(sel["ra_deg"]), float(sel["dec_deg"])
+                    obj_name = obj_name or str(sel.get("label") or "")
+                    if sel.get("radius_arcmin") is not None:
+                        rad_arcsec = max(15.0, min(120.0, float(sel["radius_arcmin"]) * 60.0))
+                elif isinstance(vp.get("center"), dict) and vp["center"].get("ra_deg") is not None:
+                    ra, dec = float(vp["center"]["ra_deg"]), float(vp["center"]["dec_deg"])
+                    obj_name = obj_name or str(vp.get("last_queried_object") or "")
+            if ra is None or dec is None:
+                return {
+                    "ok": False,
+                    "summary": "Necesito una selección activa, coordenadas ICRS o un objeto para extraer su espectro o SED fotométrica.",
+                }
+
+            async def _fetch_both_sed_irsa(h):
+                sed_r, irsa_r = await asyncio.gather(
+                    query_multiband_sed_vizier(h, ra_deg=float(ra), dec_deg=float(dec), radius_arcsec=rad_arcsec, object_name=obj_name),
+                    query_irsa_observations(h, ra_deg=float(ra), dec_deg=float(dec), radius_deg=0.12, collection="spherex_qr3", object_name=obj_name),
+                )
+                return sed_r, irsa_r
+
+            sed_res, irsa_res = await _with_http(ctx, _fetch_both_sed_irsa)
+            spherex_cov = irsa_res.get("detector_coverage") if isinstance(irsa_res, dict) else {}
+            spherex_count = int(irsa_res.get("count") or 0) if isinstance(irsa_res, dict) and irsa_res.get("ok") else 0
+            sed_res["spherex_irsa_count"] = spherex_count
+            sed_res["spherex_detector_coverage"] = spherex_cov
+
+            if not sed_res.get("ok"):
+                return {
+                    "ok": False,
+                    "summary": (
+                        f"En AR {float(ra):.5f}°, Dec {float(dec):+.5f}° no se encontraron suficientes bandas calibradas "
+                        f"(Gaia DR3 / 2MASS / AllWISE) dentro de {rad_arcsec:.0f}″ para trazar una SED sin inventar datos. "
+                        f"En IRSA SPHEREx figuran {spherex_count} observaciones en el campo."
+                    ),
+                    "data": sed_res,
+                }
+
+            svg_chart = render_spectrum_svg(
+                sed_res["spectrum"],
+                title=f"SED fotométrica calibrada · {sed_res['object_name']}",
+                subtitle=f"ICRS AR {sed_res['sky']['ra_deg']}°, Dec {sed_res['sky']['dec_deg']}° · {sed_res['valid_channels']}/{sed_res['total_channels']} bandas reales · IRSA SPHEREx: {spherex_count} obs.",
+                x_label="Longitud de onda (µm)",
+                y_label="Densidad de flujo Fν",
+                units="mJy",
+                provenance="VizieR CfA (Gaia DR3 + 2MASS + AllWISE)",
+                gap_threshold_um=3.8,
+            )
+            sed_res["chart"] = svg_chart
+            if session is not None:
+                session.active_astro_context = {**astro_ctx, "last_spectrum": sed_res}
+
+            valid_pts = [p for p in sed_res["spectrum"] if p.get("flux_mjy") is not None]
+            peak = max(valid_pts, key=lambda p: p["flux_mjy"]) if valid_pts else None
+            peak_txt = f" El mayor flujo observado aparece en {peak['band']} ({peak['wave_um']} µm) con {peak['flux_mjy']:.2f} mJy." if peak else ""
+            sp_txt = (
+                f" Además se detectaron {spherex_count} observaciones de NASA/IPAC SPHEREx en esta región."
+                if spherex_count > 0
+                else " Sin observaciones públicas de SPHEREx disponibles en IRSA para esta coordenada."
+            )
+            return {
+                "ok": True,
+                "summary": (
+                    f"Extraje la distribución espectral de energía fotométrica calibrada ({sed_res['valid_channels']} de {sed_res['total_channels']} bandas reales entre "
+                    f"{valid_pts[0]['wave_um']} y {valid_pts[-1]['wave_um']} micrómetros, en milijaynskys) a partir de {', '.join(sed_res['surveys_matched'])}.{peak_txt}{sp_txt} "
+                    "Nota: se trata de fotometría multibanda de banda ancha, no de un espectro continuo de alta resolución."
+                ),
+                "data": sed_res,
+                "ui_events": [
+                    {"action": "astro_view", "view": "region_spectrum", "data": sed_res, "open_lab": True},
+                    {"action": "mode", "mode": "lab"},
+                ],
             }
 
         async def astro_kronox_rgb(args, ctx):
@@ -2529,6 +2704,8 @@ class ToolRegistry:
                      {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "r_ap_px": {"type": "number"}, "band_index": {"type": "integer"}}}, astro_measure_flux, family="astronomy", timeout_s=15.0),
             ToolSpec("astro.extract_spectrum", "Extrae el espectro calibrado (MJy/sr + sigma + SNR) en la selección o apertura activa sobre datos científicos calibrados.", "reversible",
                      {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "radius_px": {"type": "number"}}}, astro_extract_spectrum, family="astronomy", timeout_s=15.0),
+            ToolSpec("astro.extract_region_spectrum", "Extrae un espectro calibrado real (SPHEREx Kronox o SED multibanda Gaia DR3 + 2MASS + AllWISE + cobertura IRSA SPHEREx) y genera su gráfica SVG para cualquier selección o coordenada.", "reversible",
+                     {"type": "object", "properties": {"ra_deg": {"type": "number"}, "dec_deg": {"type": "number"}, "object_name": {"type": "string"}, "radius_arcsec": {"type": "number"}, "use_kronox": {"type": "boolean"}}}, astro_extract_region_spectrum, family="astronomy", timeout_s=24.0),
             ToolSpec("astro.kronox_rgb", "Compone una imagen RGB calibrada SPHEREx eligiendo 3 índices de banda y estiramiento (linear, log, asinh, sqrt).", "reversible",
                      {"type": "object", "properties": {"r_idx": {"type": "integer"}, "g_idx": {"type": "integer"}, "b_idx": {"type": "integer"}, "stretch": {"type": "string"}}}, astro_kronox_rgb, family="astronomy", timeout_s=14.0),
             ToolSpec("astro.export_report", "Exporta un informe científico reproducible (JSON, CSV o Markdown) con estado WCS, identificaciones, mediciones y procedencia.", "reversible",

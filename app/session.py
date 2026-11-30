@@ -38,8 +38,17 @@ from .cognitive import (
     reformulate_speech_segment,
 )
 from .cognitive.capabilities import build_capability_prompt_block
+from .cognitive.channel_guard import (
+    ChannelEnvelope,
+    MessageChannel,
+    authorize_for_tts,
+    detect_hallucinated_tool_or_empty_promise,
+    sanitize_for_speech_channel,
+    strip_tool_and_raw_artifacts,
+)
 from .cognitive.math_repr import represent
 from .cognitive.pedagogy import classify_pedagogy
+from .cognitive.sipe import process_tool_result
 from .cognitive.task_orchestrator import execute_task_plan, plan_composite_task
 from .cognitive.validation import audit_llm_response
 from .cognitive.verbal import validate_speech_text
@@ -170,6 +179,15 @@ class Session:
         if prev.get("selection") and state.get("selection") and state.get("selection") != prev.get("selection"):
             self.astro_previous_selection = dict(prev["selection"])
         merged = {**prev, **state, "server_received_at": time.time()}
+        # Si el usuario limpió explícitamente la selección, borrarla por completo para no analizarla jamás
+        if ("selection" in state and state.get("selection") is None) or state.get("selection_cleared") is True:
+            merged["selection"] = None
+            merged["selection_cleared"] = True
+            if isinstance(self.active_astro_context, dict):
+                self.active_astro_context.pop("last_identify", None)
+                self.active_astro_context.pop("last_spectrum", None)
+        elif isinstance(state.get("selection"), dict) and state["selection"].get("ra_deg") is not None:
+            merged["selection_cleared"] = False
         self.astro_viewport_state = merged
         return True
 
@@ -184,6 +202,8 @@ class Session:
             "pulsar", "púlsar", "estrella", "galaxia", "nebulosa", "objeto", "laboratorio", "lab",
             "aladin", "atlas", "visor", "filtro", "capa", "flujo", "espectro", "apertura", "umbral",
             "webb", "jwst", "spherex", "dss2", "m101", "m 101", "pilares", "informe", "exporta",
+            "señal", "senal", "selecci", "región", "region", "zona", "gráfic", "grafic",
+            "analiza", "exhaustiv", "hazlo", "continúa", "continua", "gaia", "simbad", "fuente",
         )
         if not any(h in q_low for h in astro_hints):
             return ""
@@ -198,7 +218,10 @@ class Session:
             f"Fondo base: {st.get('base_survey', 'desconocido')}. Capa científica: {sl.get('status', 'none')} ({sl.get('obs_id', 'ninguna')}).",
         ]
         if sel:
-            parts.append(f"Selección explícita: RA={sel.get('ra_deg')}°, Dec={sel.get('dec_deg')}° ({sel.get('label', '')}).")
+            r_txt = f", radio={sel.get('radius_arcmin')}′" if sel.get("radius_arcmin") is not None else ""
+            parts.append(f"Selección explícita ACTIVA ({sel.get('kind', 'point')}): RA={sel.get('ra_deg')}°, Dec={sel.get('dec_deg')}°{r_txt} ({sel.get('label', '')}).")
+        elif st.get("selection_cleared"):
+            parts.append("Selección explícita: NINGUNA (fue limpiada por el usuario; NO reutilices selecciones eliminadas).")
         if ptr:
             parts.append(f"Último puntero en lienzo: RA={ptr.get('ra_deg')}°, Dec={ptr.get('dec_deg')}°.")
         if st.get("last_queried_object"):
@@ -206,7 +229,7 @@ class Session:
         if st.get("kronox_state"):
             ks = st["kronox_state"]
             parts.append(f"Mesa Kronox: dataset={ks.get('dataset_id', 'ninguno')}, apA={ks.get('apA')}, apB={ks.get('apB')}, umbralE1={ks.get('threshold')}.")
-        parts.append("Regla obligatoria: usa las herramientas `astro.*` para consultar catálogos o medir; JAMÁS afirmes haber revisado telemetría o catálogos sin un resultado real de herramienta en este turno.]")
+        parts.append("Regla obligatoria: invoca directamente herramientas reales `astro.*` mediante function calling; JAMÁS escribas `<tool_code>`, `<tool_output>`, JSON crudo ni pidas coordenadas que ya aparecen arriba.]")
         return "\n".join(parts)
 
     def update_fluid_state(self, state: dict | None) -> bool:
@@ -404,13 +427,31 @@ class Session:
         seen_text_keys: set[str] = set()
 
         while (item := await queue.get()) is not None:
+            # COMPUERTA ARQUITECTÓNICA DE CANALES (FASE 1 · Sec. 6):
+            # Solo el canal SPEECH_CONTENT puede cruzar hacia el sintetizador TTS.
+            raw_chan = item.get("channel", MessageChannel.SPEECH_CONTENT)
+            if isinstance(raw_chan, str):
+                try:
+                    raw_chan = MessageChannel(raw_chan)
+                except ValueError:
+                    raw_chan = MessageChannel.INTERNAL_LOG
             reading = item["spoken"] if detailed else item["brief"]
             if not reading or item.get("warning"):
+                continue
+            env = ChannelEnvelope(
+                channel=raw_chan,
+                payload=reading,
+                turn_id=self.turn,
+                execution_id=str(item.get("id") or ""),
+            )
+            authorized_reading = authorize_for_tts(env, full_precision=False)
+            if not authorized_reading:
+                record(self.turn, "tts_channel_guard", 0, "blocked", f"channel={raw_chan.value}")
                 continue
             item_lang = item.get("language") or lang
             item_ctx = item.get("context_mode") or context_mode
             clean_reading, _ = reformulate_speech_segment(
-                reading, context_mode=item_ctx, lang=item_lang, detailed=detailed
+                authorized_reading, context_mode=item_ctx, lang=item_lang, detailed=detailed
             )
             if not clean_reading:
                 continue
@@ -630,8 +671,79 @@ class Session:
         await self.send("done")
         return True
 
+    def _merge_sipe_structured_card(self, records: list[dict], summary_text: str) -> dict | None:
+        """Consolida las salidas SIPE de múltiples herramientas en una tarjeta científica estructurada (sin duplicados)."""
+        sipe_items = [r.get("sipe") for r in records if isinstance(r.get("sipe"), dict)]
+        if not sipe_items:
+            return None
+        key_findings: list[str] = []
+        magnitudes: list[dict] = []
+        charts: list[dict] = []
+        tables: list[dict] = []
+        sources: list[str] = []
+        limitations: list[str] = []
+        methodologies: list[str] = []
+        raw_expandable: dict = {}
+        seen_charts: set[str] = set()
+        seen_tables: set[str] = set()
+        seen_lims: set[str] = set()
+        seen_srcs: set[str] = set()
+        seen_mags: set[str] = set()
+
+        for sp in sipe_items:
+            sc = sp.get("structured_card") if isinstance(sp.get("structured_card"), dict) else {}
+            for kf in sc.get("key_findings") or []:
+                if kf and kf not in key_findings:
+                    key_findings.append(str(kf))
+            for mg in sc.get("physical_magnitudes") or []:
+                if isinstance(mg, dict) and mg.get("label"):
+                    mk = f"{mg['label']}|{mg.get('value', '')}"
+                    if mk not in seen_mags:
+                        seen_mags.add(mk)
+                        magnitudes.append({"label": str(mg["label"]), "value": str(mg.get("value", ""))})
+            for ch in (sp.get("charts") or sc.get("charts") or []):
+                if isinstance(ch, dict) and ch.get("ok") and ch.get("svg"):
+                    ck = f"{ch.get('kind', '')}|{ch.get('title', '')}"
+                    if ck not in seen_charts:
+                        seen_charts.add(ck)
+                        charts.append(ch)
+            for tb in (sp.get("tables") or sc.get("tables") or []):
+                if isinstance(tb, dict) and tb.get("rows"):
+                    tk = str(tb.get("title") or "")
+                    if tk not in seen_tables:
+                        seen_tables.add(tk)
+                        tables.append(tb)
+            for src in sc.get("sources") or []:
+                s_str = str(src).strip()
+                if s_str and s_str not in seen_srcs:
+                    seen_srcs.add(s_str)
+                    sources.append(s_str)
+            for lm in (sp.get("limitations") or sc.get("limitations") or []):
+                l_str = str(lm).strip()
+                if l_str and l_str not in seen_lims:
+                    seen_lims.add(l_str)
+                    limitations.append(l_str)
+            meth = str(sc.get("methodology") or "").strip()
+            if meth and meth not in methodologies:
+                methodologies.append(meth)
+            if sc.get("raw_data_expandable"):
+                raw_expandable[str(sp.get("tool_name") or "tool")] = sc["raw_data_expandable"]
+
+        return {
+            "summary": summary_text,
+            "key_findings": key_findings[:10],
+            "physical_magnitudes": magnitudes[:10],
+            "equations": [],
+            "charts": charts,
+            "tables": tables,
+            "methodology": " ".join(methodologies[:3]),
+            "sources": sources[:8],
+            "limitations": limitations[:6],
+            "raw_data_expandable": raw_expandable,
+        }
+
     async def execute_composite_plan(self, task_plan, question: str, speak: bool):
-        """Ejecuta un plan de subtareas con dependencias (PENDING→RUNNING→COMPLETED/FAILED) y sintetiza resultados reales."""
+        """Ejecuta un plan de subtareas con dependencias (10 estados + SIPE) y sintetiza resultados reales."""
         my_gen = self.generation
         await self.emit_state("procesando", science_active=True, layer="orquestacion_tareas")
         self.active_task_plan = task_plan
@@ -655,21 +767,23 @@ class Session:
         if self.generation != my_gen or task_plan.cancelled:
             return
 
-        evidence_lines = [
-            f"- [{r['status']}] {r['title']} ({r['tool']}, exec={r['execution_id']}): {r['summary'] or r['error']}"
-            for r in records
-        ]
+        # Alimentar al razonamiento con el resumen SIPE verificado (JÁMAS con volcados JSON crudos)
+        evidence_lines = []
+        for r in records:
+            sipe_b = (r.get("sipe") or {}).get("scientific_brief") if isinstance(r.get("sipe"), dict) else ""
+            line_txt = sipe_b or r.get("summary") or r.get("error") or ""
+            evidence_lines.append(f"- [{r['status']}] {r['title']} ({r['tool']}): {line_txt}")
+
         cap_ctx = build_capability_prompt_block(session=self, tool_registry=tool_registry)
         synth_prompt = (
-            f"Solicitud compuesta del usuario: {question}\n\n"
-            f"[Plan ejecutado ({task_plan.overall_status}, {task_plan.to_dict()['completed']}/{len(task_plan.subtasks)} completadas)]:\n"
+            f"Solicitud del usuario: {question}\n\n"
+            f"[Resultados científicos reales procesados por SIPE ({task_plan.overall_status}, {task_plan.to_dict()['completed']}/{len(task_plan.subtasks)} completadas)]:\n"
             + "\n".join(evidence_lines)
-            + "\n\nElabora una respuesta científica completa y rigurosa que cubra TODAS las etapas pedidas por el usuario, "
-            "basándote EXCLUSIVAMENTE en los resultados reales anteriores. Indica explícitamente qué se ejecutó correctamente, "
-            "qué datos faltan o qué servicio falló (sin inventar espectros ni coordenadas)."
+            + "\n\nRedacta una síntesis científica clara en español natural (sin bloques `<tool_code>`, sin JSON, sin nombres internos snake_case ni listas largas de IDs de 19 dígitos). "
+            "Explica el significado físico de lo hallado basándote EXCLUSIVAMENTE en los resultados reales anteriores, indicando con transparencia si faltó algún dato o falló algún catálogo."
         )
 
-        # Intentar síntesis con el motor cognitivo activo (conservando todos los resultados si falla el LLM)
+        # Intentar síntesis con el motor cognitivo activo (conservando resultados SIPE si falla el LLM)
         synthesized = ""
         try:
             use_gemini, _ = cognitive_router.should_use_gemini(profile=self.profile, privacy_local_only=self.privacy_local_only)
@@ -695,18 +809,90 @@ class Session:
         except Exception:
             synthesized = ""
 
+        if synthesized:
+            synthesized, _ = strip_tool_and_raw_artifacts(synthesized)
         if not synthesized:
-            synthesized = "\n".join(
-                f"• {r['title']} ({r['status']}): {r['summary'] or r['error']}" for r in records
-            )
+            speech_parts = [
+                (r.get("sipe") or {}).get("speech_summary") or r.get("summary") or r.get("error")
+                for r in records
+                if (r.get("sipe") or {}).get("speech_summary") or r.get("summary") or r.get("error")
+            ]
+            synthesized = " ".join(speech_parts).strip() or "Análisis completado."
 
         clean_display, _ = strip_internal_cues(synthesized)
-        clean_speech, _ = validate_speech_text(clean_display)
+        clean_display, _ = strip_tool_and_raw_artifacts(clean_display)
+        speech_sanitized, _ = sanitize_for_speech_channel(clean_display)
+        clean_speech, _ = validate_speech_text(speech_sanitized or clean_display)
+
+        sipe_card = self._merge_sipe_structured_card(records, clean_display)
+        if sipe_card and (sipe_card.get("charts") or sipe_card.get("tables") or sipe_card.get("physical_magnitudes")):
+            rendered = await _safe_represent(clean_display, spoken_override=clean_speech, turn=self.turn)
+            step_id = f"{self.turn}-1"
+            step = dict(
+                rendered,
+                role="resumen",
+                title="Análisis científico verificado",
+                id=step_id,
+                step_id=step_id,
+                brief=clean_speech,
+                spoken=clean_speech,
+                language="es",
+                structured_card=sipe_card,
+            )
+            card = {
+                "id": self.turn,
+                "title": question[:95],
+                "question": question,
+                "math": any("latex" in p for p in rendered.get("parts", [])),
+                "card_type": "cientifica_estructurada",
+                "open_pedagogy": True,
+                "language": "es",
+                "steps": [step],
+                "structured_card": sipe_card,
+                "charts": sipe_card.get("charts", []),
+                "tables": sipe_card.get("tables", []),
+                "display_text": clean_display,
+                "speech_text": clean_speech,
+                "speech_segments": split_speech_segments(clean_speech),
+                "equations": rendered.get("equations", []),
+                "definitions": [],
+                "validation": ValidationReport(status="verified", verified=True, method="SIPE + herramientas científicas reales").to_dict(),
+                "visual_state": build_visual_state("listo", science_active=True).to_dict(),
+                "visuals": [],
+                "status": "verified",
+            }
+            self.profile.remember(card)
+            self.last_card = card
+            await self.send(
+                "block",
+                response_id=self.turn,
+                question=question,
+                math=card["math"],
+                card_type="cientifica_estructurada",
+                open_pedagogy=True,
+                step=step,
+            )
+            await self.send(
+                "answer",
+                source=clean_display,
+                card=card,
+                open_pedagogy=True,
+                display_text=clean_display,
+                speech_text=clean_speech,
+                speech_segments=card["speech_segments"],
+                equations=card["equations"],
+                definitions=[],
+                validation=card["validation"],
+                visual_state=card["visual_state"],
+                structured_card=sipe_card,
+            )
+
         await self.send("subtitle", text=clean_speech)
         await self.send(
             "tool_result",
-            results=[r for r in records],
+            results=[{k: v for k, v in r.items() if k != "data"} for r in records],
             summary=clean_display,
+            structured_card=sipe_card,
             task_status=task_plan.to_dict(),
         )
         try:
@@ -718,7 +904,14 @@ class Session:
 
         if speak and clean_speech and self.generation == my_gen:
             queue = asyncio.Queue()
-            queue.put_nowait({"id": f"{self.turn}-comp", "spoken": clean_speech, "brief": clean_speech, "warning": ""})
+            queue.put_nowait({
+                "id": f"{self.turn}-comp",
+                "step_id": f"{self.turn}-1",
+                "channel": MessageChannel.SPEECH_CONTENT,
+                "spoken": clean_speech,
+                "brief": clean_speech,
+                "warning": "",
+            })
             queue.put_nowait(None)
             await self.speak_steps(queue, self.turn, True)
         if self.generation == my_gen:
@@ -739,16 +932,63 @@ class Session:
                 )
             results.append(res)
             await self._dispatch_ui_events(res.get("ui_events", []))
-            if res.get("summary"):
+            sipe_sp = (res.get("sipe") or {}).get("speech_summary") if isinstance(res.get("sipe"), dict) else ""
+            if sipe_sp:
+                summaries.append(sipe_sp)
+            elif res.get("summary"):
                 summaries.append(res["summary"])
             elif res.get("error"):
                 await self.emit_system_notice(res["error"], level="warn", code="tool_error")
 
         summary_text = " ".join(summaries).strip() or "Acciones ejecutadas sobre tu espacio de trabajo."
         summary_text, _ = strip_internal_cues(summary_text)
-        clean_speech, _ = validate_speech_text(summary_text)
+        summary_text, _ = strip_tool_and_raw_artifacts(summary_text)
+        speech_sanitized, _ = sanitize_for_speech_channel(summary_text)
+        clean_speech, _ = validate_speech_text(speech_sanitized or summary_text)
+
+        sipe_card = self._merge_sipe_structured_card(results, summary_text)
+        if sipe_card and (sipe_card.get("charts") or sipe_card.get("tables")):
+            rendered = await _safe_represent(summary_text, spoken_override=clean_speech, turn=self.turn)
+            step = dict(
+                rendered,
+                role="resumen",
+                title="Resultado científico verificado",
+                id=f"{self.turn}-1",
+                step_id=f"{self.turn}-1",
+                brief=clean_speech,
+                spoken=clean_speech,
+                language="es",
+                structured_card=sipe_card,
+            )
+            card = {
+                "id": self.turn,
+                "title": question[:95],
+                "question": question,
+                "math": False,
+                "card_type": "cientifica_estructurada",
+                "open_pedagogy": True,
+                "language": "es",
+                "steps": [step],
+                "structured_card": sipe_card,
+                "charts": sipe_card.get("charts", []),
+                "tables": sipe_card.get("tables", []),
+                "display_text": summary_text,
+                "speech_text": clean_speech,
+                "speech_segments": split_speech_segments(clean_speech),
+                "equations": [],
+                "definitions": [],
+                "validation": ValidationReport(status="verified", verified=True, method="SIPE").to_dict(),
+                "visual_state": build_visual_state("listo", science_active=True).to_dict(),
+                "visuals": [],
+                "status": "verified",
+            }
+            self.profile.remember(card)
+            self.last_card = card
+            await self.send("block", response_id=self.turn, question=question, math=False, card_type="cientifica_estructurada", open_pedagogy=True, step=step)
+            await self.send("answer", source=summary_text, card=card, open_pedagogy=True, display_text=summary_text, speech_text=clean_speech, speech_segments=card["speech_segments"], equations=[], definitions=[], validation=card["validation"], visual_state=card["visual_state"], structured_card=sipe_card)
+
         await self.send("subtitle", text=clean_speech)
-        await self.send("tool_result", results=results, summary=summary_text)
+        await self.send("tool_result", results=results, summary=summary_text, structured_card=sipe_card)
         try:
             self.orchestrator.memory.record_turn(question, summary_text)
             self._persist_conversation_turn(question, summary_text, topic="observatorio")
@@ -758,7 +998,14 @@ class Session:
 
         if speak and clean_speech:
             queue = asyncio.Queue()
-            queue.put_nowait({"id": f"{self.turn}-tool", "spoken": clean_speech, "brief": clean_speech, "warning": ""})
+            queue.put_nowait({
+                "id": f"{self.turn}-tool",
+                "step_id": f"{self.turn}-1",
+                "channel": MessageChannel.SPEECH_CONTENT,
+                "spoken": clean_speech,
+                "brief": clean_speech,
+                "warning": "",
+            })
             queue.put_nowait(None)
             await self.speak_steps(queue, self.turn, True)
         await self.emit_state("listo")
@@ -1002,15 +1249,17 @@ class Session:
                         asyncio.to_thread(infer_dynamic_viz_from_question, text)
                     )
 
-                # En charla libre sin tarjetas/código, streaming vocal directo de baja latencia;
-                # en explicaciones científicas con tarjetas, streaming progresivo de <<<VOZ>>> mientras
-                # se completa <<<PIZARRA>>> para reducir drásticamente el tiempo hasta la primera voz (Parte II, Sec. 5).
-                live_stream_speech = speak and (not plan.needs_cards) and (not plan.is_code)
-                progressive_voz_stream = speak and plan.needs_cards and (not plan.is_code)
+                # Determinar herramientas relevantes ANTES de habilitar streaming especulativo:
+                # si hay herramientas disponibles, NO hacemos streaming vocal especulativo en la Ronda 1
+                # (esto impide anunciar «Permítame obtener…» y quedar en silencio tras ejecutar herramientas).
+                tool_decls = tool_registry.declarations_for_query(text, session=self)
+                live_stream_speech = speak and (not plan.needs_cards) and (not plan.is_code) and (not tool_decls)
+                progressive_voz_stream = speak and plan.needs_cards and (not plan.is_code) and (not tool_decls)
                 voz_stream_started = False
                 voz_stream_closed = False
                 voz_stream_buf = ""
                 streamed_voz_live = False
+                already_queued_final_speech = False
                 executed_tools_in_turn: list[str] = []
                 executed_tool_records: list[dict] = []
                 voz_cue_filter = StreamingCueFilter()
@@ -1024,7 +1273,6 @@ class Session:
                 )
                 capability_ctx = build_capability_prompt_block(session=self, tool_registry=tool_registry)
                 with timing(self.turn, "modelo_texto"):
-                    tool_decls = tool_registry.declarations_for_query(text)
                     async for chunk in self.orchestrator.reasoning.stream_events(
                         llm_question,
                         context,
@@ -1061,6 +1309,7 @@ class Session:
                                 "ok": bool(res.get("ok")),
                                 "summary": res.get("summary") or res.get("error", ""),
                                 "data": res.get("data", {}),
+                                "sipe": res.get("sipe"),
                             })
                             await self._dispatch_ui_events(res.get("ui_events", []))
                             if res.get("summary"):
@@ -1202,26 +1451,71 @@ class Session:
 
                 full_raw_text = _close_dangling_math("".join(full_raw_tokens).strip())
 
-                # BUCLE MULTI-RONDA DE HERRAMIENTAS (Sección 3 — evita abandono tras 1ª llamada o preámbulo parcial):
-                # Incluso si Gemini emitió un preámbulo («Primero vamos a centrar Aladin Lite…») junto a una tool_call,
-                # devolvemos los resultados REALES al razonamiento y permitimos encadenar herramientas hasta completar la solicitud.
+                # RECUPERACIÓN AUTÓNOMA (FASE 1 & 2 · Sec. 6 y 7):
+                # Si el modelo alucinó <tool_code>/<tool_output>/JSON crudo o solo prometió «Permítame consultar…»
+                # sin ejecutar ninguna herramienta real, interceptamos y ejecutamos el pipeline real automáticamente.
+                guard_check = detect_hallucinated_tool_or_empty_promise(
+                    full_raw_text,
+                    executed_tools_count=len(executed_tool_records),
+                )
+                if guard_check["needs_autonomous_recovery"]:
+                    record(
+                        self.turn,
+                        "autonomous_recovery",
+                        0,
+                        "triggered",
+                        f"fake={guard_check['has_fake_tool_syntax']}:promise={guard_check['is_empty_promise']}",
+                    )
+                    full_raw_text = ""
+                    if self.astro_viewport_state or re.search(
+                        r"\b(estrella|regi[oó]n|zona|seleccion|se[nñ]al|espectr|gr[aá]fic|gaia|simbad|aladin|spherex)\b",
+                        text,
+                        re.I,
+                    ):
+                        auto_tools = ["astro.get_viewport_state", "astro.identify_at_position", "astro.query_gaia"]
+                        if re.search(r"\b(espectr|gr[aá]fic|sed|exhaustiv|complet)\b", text, re.I):
+                            auto_tools.append("astro.extract_region_spectrum")
+                        for tname in auto_tools:
+                            fc_index += 1
+                            ares = await tool_registry.execute(
+                                tname,
+                                {},
+                                self._tool_ctx(),
+                                execution_id=f"{self.turn}-rec-{fc_index}",
+                            )
+                            if ares.get("ok"):
+                                executed_tools_in_turn.append(tname)
+                            executed_tool_records.append({
+                                "tool": tname,
+                                "ok": bool(ares.get("ok")),
+                                "summary": ares.get("summary") or ares.get("error", ""),
+                                "data": ares.get("data", {}),
+                                "sipe": ares.get("sipe"),
+                            })
+                            await self._dispatch_ui_events(ares.get("ui_events", []))
+                            if ares.get("summary"):
+                                executed_summaries.append(ares["summary"])
+
+                # BUCLE MULTI-RONDA DE HERRAMIENTAS (Sec. 7 — alimentado con resúmenes SIPE, nunca con JSON crudo):
                 if executed_tool_records:
                     round_records = list(executed_tool_records)
                     for round_idx in range(1, 4):
-                        tool_evidence_lines = [
-                            f"- {tr['tool']} (ok={tr['ok']}): {tr['summary']}"
-                            for tr in round_records
-                        ]
+                        tool_evidence_lines = []
+                        for tr in round_records:
+                            sipe_brief = (tr.get("sipe") or {}).get("scientific_brief") if isinstance(tr.get("sipe"), dict) else ""
+                            tool_evidence_lines.append(
+                                f"- {tr['tool']} (ok={tr['ok']}): {sipe_brief or tr['summary']}"
+                            )
                         allow_more_tools = tool_decls if round_idx < 3 else None
                         followup_prompt = (
                             f"Solicitud original del usuario: {text}\n\n"
-                            + (f"Tu avance previo fue: {full_raw_text}\n\n" if full_raw_text else "")
-                            + "[Resultados REALES de herramientas ya ejecutadas en este turno]:\n"
+                            + "[Resultados REALES procesados por SIPE en este turno]:\n"
                             + "\n".join(tool_evidence_lines)
                             + "\n\nContinúa hasta completar TODAS las partes de la solicitud del usuario. "
-                            + ("Si falta alguna etapa (p. ej. consultar MAST/IRSA, identificar objeto o analizar espectro), invoca ahora la herramienta correspondiente. " if allow_more_tools else "")
-                            + "Si ya tienes todos los datos necesarios, redacta la explicación científica final completa basándote EXCLUSIVAMENTE en estos resultados reales. "
-                            "Nunca afirmes haber ejecutado acciones que no figuran arriba ni inventes datos."
+                            + ("Si falta alguna etapa (p. ej. extraer espectro/gráfica o consultar MAST/IRSA), invoca ahora la herramienta correspondiente. " if allow_more_tools else "")
+                            + "Cuando ya tengas todos los datos necesarios, redacta la explicación científica final en español natural claro "
+                            "(SIN bloques `<tool_code>`, SIN `<tool_output>`, SIN JSON crudo, SIN claves snake_case ni IDs de 19 dígitos). "
+                            "Básate EXCLUSIVAMENTE en los resultados reales anteriores y señala explícitamente cualquier dato ausente."
                         )
                         synth_tokens: list[str] = []
                         new_calls_in_round: list[dict] = []
@@ -1252,6 +1546,7 @@ class Session:
                                         "ok": bool(res2.get("ok")),
                                         "summary": res2.get("summary") or res2.get("error", ""),
                                         "data": res2.get("data", {}),
+                                        "sipe": res2.get("sipe"),
                                     }
                                     round_records.append(rec2)
                                     executed_tool_records.append(rec2)
@@ -1264,40 +1559,37 @@ class Session:
                         except Exception:
                             synth_tokens = []
                         synthesized = _close_dangling_math("".join(synth_tokens).strip())
+                        synthesized, _ = strip_tool_and_raw_artifacts(synthesized)
                         if synthesized:
                             full_raw_text = synthesized
                         if not new_calls_in_round:
                             break
 
                     if not full_raw_text:
-                        full_raw_text = " ".join(executed_summaries)
-                    if speak and full_raw_text and not streamed_voz_live and speech_chunk_idx == 0:
-                        sp_clean, _ = strip_internal_cues(full_raw_text)
-                        queue.put_nowait({
-                            "id": f"{self.turn}-1",
-                            "step_id": f"{self.turn}-1",
-                            "spoken": sp_clean,
-                            "brief": sp_clean,
-                            "warning": "",
-                            "language": lang,
-                            "context_mode": "general",
-                        })
+                        sipe_speeches = [
+                            (tr.get("sipe") or {}).get("speech_summary") or tr.get("summary")
+                            for tr in executed_tool_records
+                            if (tr.get("sipe") or {}).get("speech_summary") or tr.get("summary")
+                        ]
+                        full_raw_text = " ".join(sipe_speeches).strip() or " ".join(executed_summaries)
                 elif not full_raw_text and executed_summaries:
                     full_raw_text = " ".join(executed_summaries)
-                    if speak:
-                        sp_clean, _ = strip_internal_cues(full_raw_text)
-                        queue.put_nowait({
-                            "id": f"{self.turn}-1",
-                            "step_id": f"{self.turn}-1",
-                            "spoken": sp_clean,
-                            "brief": sp_clean,
-                            "warning": "",
-                            "language": lang,
-                            "context_mode": "general",
-                        })
 
+                # Defensa en profundidad: jamás dejar escapar <tool_code>/<tool_output>/JSON crudo al usuario
+                full_raw_text, _stripped_art = strip_tool_and_raw_artifacts(full_raw_text, preserve_user_code=plan.is_code)
+                if _stripped_art:
+                    record(self.turn, "channel_guard_strip", 0, "warn", ",".join(_stripped_art[:4]))
                 if not full_raw_text:
-                    raise Fault("No se recibió contenido del motor cognitivo para esta consulta.")
+                    if executed_summaries:
+                        full_raw_text = " ".join(executed_summaries)
+                    else:
+                        raise Fault("No se recibió contenido del motor cognitivo para esta consulta.")
+
+                # Consolidar tarjeta científica estructurada SIPE si se ejecutaron herramientas científicas
+                sipe_card_merged = self._merge_sipe_structured_card(executed_tool_records, full_raw_text) if executed_tool_records else None
+                if sipe_card_merged is not None:
+                    meta["structured_card"] = sipe_card_merged
+                    meta["card_type"] = "cientifica_estructurada"
 
                 # GUARDIA DE EVIDENCIA DE OBSERVATORIO (Prioridad B):
                 # Jamás afirmar haber revisado telemetría o catálogos astronómicos sin herramienta astro.* ejecutada en el turno.
@@ -1379,7 +1671,8 @@ class Session:
 
                 # 3) Construir tarjetas por unidades semánticas de conocimiento con eq_id estables
                 has_math_or_code = bool(re.search(r"\\\[|\\\(|```", full_clean_markdown))
-                should_have_cards = plan.needs_cards or has_math_or_code
+                has_sipe_card = bool(meta.get("structured_card"))
+                should_have_cards = plan.needs_cards or has_math_or_code or has_sipe_card
                 open_pedagogy = should_have_cards
 
                 semantic_cards = build_semantic_cards(
@@ -1449,6 +1742,10 @@ class Session:
                             st["spoken"] = joined
                             st["synced_segments"] = segs
 
+                # Adjuntar tarjeta científica estructurada SIPE al primer paso si existe
+                if meta.get("structured_card") and rendered_steps:
+                    rendered_steps[0]["structured_card"] = meta["structured_card"]
+
                 # Emitir las tarjetas científicas al frontend ANTES de reproducir los segmentos sincronizados
                 for st in rendered_steps:
                     await self.send(
@@ -1467,6 +1764,7 @@ class Session:
                         for seg in synced_segments:
                             queue.put_nowait({
                                 **seg,
+                                "channel": MessageChannel.SPEECH_CONTENT,
                                 "language": lang,
                                 "context_mode": ctx_mode,
                             })
@@ -1475,6 +1773,7 @@ class Session:
                             queue.put_nowait({
                                 "id": st["id"],
                                 "step_id": st["id"],
+                                "channel": MessageChannel.SPEECH_CONTENT,
                                 "spoken": st["spoken"],
                                 "brief": st["brief"],
                                 "warning": st.get("warning", ""),
@@ -1530,6 +1829,9 @@ class Session:
                 "pedagogy": structured.pedagogy,
                 "llm": meta.get("llm", {}),
                 "lab_spec": meta.get("lab_spec"),
+                "structured_card": meta.get("structured_card"),
+                "charts": (meta.get("structured_card") or {}).get("charts", []),
+                "tables": (meta.get("structured_card") or {}).get("tables", []),
                 "status": structured.validation.get("status", "pending"),
             }
             self.profile.remember(card)
@@ -1552,6 +1854,7 @@ class Session:
                 visual_state=structured.visual_state,
                 llm=meta.get("llm", {}),
                 lab_spec=meta.get("lab_spec"),
+                structured_card=meta.get("structured_card"),
             )
 
             # Activar el canal experimental SOLO si se generó una visualización pertinente
