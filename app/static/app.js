@@ -880,6 +880,15 @@ function releaseMic() {
   el("mic").setAttribute("aria-pressed", "false");
 }
 
+const _seenWsEventKeys = new Set();
+function _dedupWsEvent(key) {
+  if (!key) return false;
+  if (_seenWsEventKeys.has(key)) return true;
+  _seenWsEventKeys.add(key);
+  if (_seenWsEventKeys.size > 600) _seenWsEventKeys.clear();
+  return false;
+}
+
 function connect() {
   socket = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
   socket.onmessage = ({ data }) => {
@@ -912,14 +921,15 @@ function connect() {
       showSystemToast(m.message || "", m.level || "info");
       return;
     }
-    if (m.type === "task_status" && m.plan) {
-      const subs = m.plan.subtasks || [];
+    const taskPayload = m.task_status || m.plan;
+    if (m.type === "task_status" && taskPayload) {
+      const subs = taskPayload.subtasks || [];
       const doneN = subs.filter((s) => s.status === "COMPLETED").length;
-      const cur = subs.find((s) => s.status === "RUNNING");
+      const cur = subs.find((s) => ["RUNNING", "WAITING_FOR_TOOL", "PROCESSING", "VALIDATING", "INTERPRETING"].includes(s.status));
       if (cur) {
-        setSubtitle(`Ejecutando tarea (${doneN}/${subs.length}): ${cur.title}…`);
-      } else if (m.plan.status === "COMPLETED" && subs.length > 1) {
-        showSystemToast(`Plan compuesto completado (${doneN}/${subs.length} subtareas).`, "info");
+        setSubtitle(`Ejecutando (${doneN}/${subs.length}): ${cur.title}…`);
+      } else if ((taskPayload.status === "COMPLETED" || taskPayload.status === "PARTIAL_COMPLETED") && subs.length > 1) {
+        showSystemToast(`Plan científico completado (${doneN}/${subs.length} subtareas).`, "info");
       }
       return;
     }
@@ -965,6 +975,7 @@ function connect() {
       }
     }
     if (m.type === "tool_result" && m.summary) {
+      if (_dedupWsEvent(`tool_result:${m.turn || ""}:${(m.summary || "").slice(0, 80)}`)) return;
       const box = document.createElement("article");
       box.className = "message assistant";
       const who = document.createElement("div");
@@ -978,6 +989,7 @@ function connect() {
     }
     if (m.type === "ui_command") void handleUiCommand(m);
     if (m.type === "block") {
+      if (_dedupWsEvent(`block:${m.response_id || m.turn}:${m.step?.id || ""}`)) return;
       book.block(m);
       if (!subtitleDrivenByAudio && !el("read")?.checked && m.step?.brief) {
         lastSpokenFallbackText = m.step.brief;
@@ -986,6 +998,7 @@ function connect() {
       }
     }
     if (m.type === "answer" && m.card) {
+      if (_dedupWsEvent(`answer:${m.card.id || m.turn}`)) return;
       if (m.visual_state) setVisualState(m.visual_state);
       book.answer(m.card);
       if (m.speech_text) {

@@ -611,3 +611,41 @@ body[data-bg-theme="minimal"]{background:#071016!important}
 .hil-table{overflow-x:auto}.hil-table table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
 .hil-table th,.hil-table td{padding:.25rem .4rem;text-align:right}.hil-table th:first-child{text-align:left}
 @media(max-width:600px){.hil-bench dl{grid-template-columns:1fr}.hil-bench dd{margin-bottom:.45rem}}
+
+
+/* ===== SERAPH V3: SIPE Structured Scientific Cards, SVG Charts & Observatory Selection Controls ===== */
+.sipe-card-bundle{display:flex;flex-direction:column;gap:.85rem;margin-top:.85rem;padding-top:.8rem;border-top:1px solid rgba(114,214,200,.18)}
+.sipe-section{display:flex;flex-direction:column;gap:.45rem}
+.sipe-sec-title{margin:0;font-size:.76rem;letter-spacing:.08em;text-transform:uppercase;color:#8ad8cc}
+.sipe-mag-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:.45rem}
+.sipe-mag-chip{background:rgba(10,24,33,.78);border:1px solid rgba(114,214,200,.22);border-radius:10px;padding:.45rem .6rem;display:flex;flex-direction:column;gap:.15rem}
+.sipe-mag-label{font-size:.7rem;color:#8eb0bc}
+.sipe-mag-val{font-size:.86rem;color:#eaf6f4;font-family:Consolas,monospace}
+.sipe-chart-card{margin:0;background:rgba(6,16,22,.85);border:1px solid rgba(114,214,200,.22);border-radius:12px;padding:.55rem}
+.sipe-chart-svg-wrap{width:100%;overflow-x:auto}
+.sipe-chart-svg-wrap svg,.sci-chart-svg{width:100%;height:auto;max-height:340px;display:block}
+.sipe-chart-card figcaption{font-size:.73rem;color:#8fb3bd;margin-top:.35rem;font-family:Consolas,monospace}
+.sipe-table-wrap{width:100%;overflow-x:auto;border:1px solid rgba(114,214,200,.2);border-radius:10px;background:rgba(7,18,25,.82)}
+.sipe-table{width:100%;border-collapse:collapse;font-size:.78rem}
+.sipe-table th{text-align:left;padding:.42rem .55rem;background:rgba(21,51,64,.6);color:#9ee3d8;font-weight:600;border-bottom:1px solid rgba(114,214,200,.2)}
+.sipe-table td{padding:.38rem .55rem;border-bottom:1px solid rgba(114,214,200,.09);color:#dceef0;font-family:Consolas,monospace;white-space:nowrap}
+.sipe-meta-box{background:rgba(12,28,38,.55);border-left:3px solid rgba(231,191,124,.55);border-radius:0 8px 8px 0;padding:.55rem .75rem;font-size:.79rem;color:#b8d4dc}
+.sipe-meta-line{margin:0 0 .25rem 0}
+.sipe-lim-head{display:block;color:#e7bf7c;margin-top:.25rem;font-size:.76rem}
+.sipe-lim-list{margin:.2rem 0 0 1.1rem;padding:0}
+.sipe-lim-list li{margin:.15rem 0}
+.sipe-raw-details{border:1px solid rgba(114,214,200,.18);border-radius:8px;padding:.4rem .65rem;background:rgba(6,15,21,.65);font-size:.76rem}
+.sipe-raw-details summary{cursor:pointer;color:#8ad8cc;user-select:none}
+.sipe-raw-pre{max-height:220px;overflow:auto;margin:.45rem 0 0;font-size:.72rem;color:#9fc1cb;white-space:pre-wrap;word-break:break-word}
+.astro-sel-panel{margin-top:.65rem;padding:.65rem .75rem;border:1px solid rgba(114,214,200,.25);border-radius:12px;background:rgba(8,21,30,.85);display:flex;flex-direction:column;gap:.5rem}
+.astro-sel-list{display:flex;flex-wrap:wrap;gap:.35rem}
+.astro-sel-pill{display:inline-flex;align-items:center;gap:.35rem;padding:.24rem .5rem;border-radius:999px;font-size:.75rem;background:rgba(20,52,66,.75);border:1px solid rgba(114,214,200,.3);color:#dff4f1;cursor:pointer}
+.astro-sel-pill.active{background:rgba(69,196,176,.28);border-color:#45c4b0}
+.astro-sel-pill button{background:none;border:none;color:#f3a89a;cursor:pointer;padding:0 .15rem;font-size:.82rem}
+.astro-sel-actions{display:flex;flex-wrap:wrap;gap:.38rem}
+.astro-layer-toggles{display:flex;flex-wrap:wrap;gap:.55rem;align-items:center;font-size:.75rem;color:#a5c7d0}
+.astro-layer-toggles label{display:inline-flex;align-items:center;gap:.25rem;cursor:pointer}
+.kronox-det-strip{display:flex;flex-wrap:wrap;gap:.3rem;margin:.35rem 0}
+.kronox-det-btn{padding:.26rem .52rem;font-size:.74rem;border-radius:8px;border:1px solid rgba(114,214,200,.28);background:rgba(10,27,37,.8);color:#cce8e5;cursor:pointer}
+.kronox-det-btn.active{background:rgba(69,196,176,.32);border-color:#45c4b0;color:#fff}
+.kronox-det-btn.missing{opacity:.55;border-style:dashed}

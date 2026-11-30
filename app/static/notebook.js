@@ -229,12 +229,15 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
         sub.dataset.step = st.id;
         sub.append(node("h4", `Etapa ${idx + 1} · ${st.title || ROLE_LABELS[st.role] || "Desarrollo"}`));
         renderRichMath(sub, st, { onExpandEquation: (eq) => onOpenLab(activeCard, eq) });
+        if (st.structured_card) renderStructuredScientificCard(sub, st.structured_card);
         bodyScroll.append(sub);
       });
     } else {
       const focusBox = node("div", undefined, "focused-step-content");
       focusBox.dataset.step = step.id;
       renderRichMath(focusBox, step, { onExpandEquation: (eq) => onOpenLab(activeCard, eq) });
+      const sc = step.structured_card || (stepIndex === 0 ? activeCard.structured_card : null);
+      if (sc) renderStructuredScientificCard(focusBox, sc);
       bodyScroll.append(focusBox);
     }
 
@@ -421,6 +424,97 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
     };
   }
 
+  function renderStructuredScientificCard(host, sc) {
+    if (!sc || typeof sc !== "object") return;
+    const wrap = node("div", undefined, "sipe-card-bundle");
+
+    // 1. Magnitudes físicas clave (chips legibles)
+    if (Array.isArray(sc.physical_magnitudes) && sc.physical_magnitudes.length) {
+      const sec = node("section", undefined, "sipe-section");
+      sec.append(node("h4", "Magnitudes físicas verificadas", "sipe-sec-title"));
+      const grid = node("div", undefined, "sipe-mag-grid");
+      for (const m of sc.physical_magnitudes) {
+        const chip = node("div", undefined, "sipe-mag-chip");
+        chip.append(node("span", m.label || "", "sipe-mag-label"), node("strong", m.value || "—", "sipe-mag-val"));
+        grid.append(chip);
+      }
+      sec.append(grid);
+      wrap.append(sec);
+    }
+
+    // 2. Gráficas científicas vectoriales SVG (espectros, SED, CMD Gaia, histogramas E1)
+    if (Array.isArray(sc.charts) && sc.charts.length) {
+      const sec = node("section", undefined, "sipe-section");
+      sec.append(node("h4", "Gráficas científicas", "sipe-sec-title"));
+      for (const ch of sc.charts) {
+        if (!ch?.svg) continue;
+        const fig = node("figure", undefined, "sipe-chart-card");
+        const svgHost = node("div", undefined, "sipe-chart-svg-wrap");
+        appendSafeSvg(svgHost, ch.svg);
+        fig.append(svgHost);
+        if (ch.provenance || ch.units) {
+          fig.append(node("figcaption", `${ch.title || "Gráfica"} · Unidades: ${ch.units || "—"} · ${ch.provenance || ""}`));
+        }
+        sec.append(fig);
+      }
+      wrap.append(sec);
+    }
+
+    // 3. Tablas científicas ordenadas (preservando IDs exactos como texto)
+    if (Array.isArray(sc.tables) && sc.tables.length) {
+      for (const tb of sc.tables) {
+        if (!Array.isArray(tb.rows) || !tb.rows.length) continue;
+        const sec = node("section", undefined, "sipe-section");
+        sec.append(node("h4", tb.title || "Tabla científica", "sipe-sec-title"));
+        const tWrap = node("div", undefined, "sipe-table-wrap");
+        const table = document.createElement("table");
+        table.className = "sipe-table";
+        const thead = document.createElement("thead");
+        const trH = document.createElement("tr");
+        for (const h of (tb.headers || [])) trH.append(node("th", String(h)));
+        thead.append(trH);
+        const tbody = document.createElement("tbody");
+        for (const row of tb.rows) {
+          const tr = document.createElement("tr");
+          for (const cell of row) tr.append(node("td", cell === null || cell === undefined ? "—" : String(cell)));
+          tbody.append(tr);
+        }
+        table.append(thead, tbody);
+        tWrap.append(table);
+        sec.append(tWrap);
+        wrap.append(sec);
+      }
+    }
+
+    // 4. Metodología, Fuentes y Limitaciones científicas explícitas
+    const hasMeta = Boolean(sc.methodology) || (Array.isArray(sc.sources) && sc.sources.length) || (Array.isArray(sc.limitations) && sc.limitations.length);
+    if (hasMeta) {
+      const metaBox = node("section", undefined, "sipe-section sipe-meta-box");
+      if (sc.methodology) metaBox.append(node("p", `Metodología: ${sc.methodology}`, "sipe-meta-line"));
+      if (Array.isArray(sc.sources) && sc.sources.length) {
+        metaBox.append(node("p", `Fuentes: ${sc.sources.join(" · ")}`, "sipe-meta-line"));
+      }
+      if (Array.isArray(sc.limitations) && sc.limitations.length) {
+        const limUl = node("ul", undefined, "sipe-lim-list");
+        for (const lm of sc.limitations) limUl.append(node("li", lm));
+        metaBox.append(node("strong", "Limitaciones y alcance científico:", "sipe-lim-head"), limUl);
+      }
+      wrap.append(metaBox);
+    }
+
+    // 5. Datos técnicos expandibles (RAW_DATA aislado, nunca volcado como texto principal)
+    if (sc.raw_data_expandable && Object.keys(sc.raw_data_expandable).length) {
+      const det = document.createElement("details");
+      det.className = "sipe-raw-details";
+      det.append(node("summary", "Datos técnicos expandibles (JSON trazable · RAW_DATA)"));
+      const pre = node("pre", JSON.stringify(sc.raw_data_expandable, null, 2), "sipe-raw-pre");
+      det.append(pre);
+      wrap.append(det);
+    }
+
+    if (wrap.childElementCount) host.append(wrap);
+  }
+
   function block(m) {
     if (!activeCard || activeCard.id !== m.response_id) {
       activeCard = {
@@ -440,7 +534,15 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
     }
     activeCard.math |= Boolean(m.math);
     if (m.card_type) activeCard.card_type = m.card_type;
-    activeCard.steps.push(m.step);
+    // Deduplicación estricta por step.id (Test G)
+    const stepId = m.step?.id;
+    const existingIdx = stepId ? activeCard.steps.findIndex((s) => s.id === stepId) : -1;
+    if (existingIdx >= 0) {
+      activeCard.steps[existingIdx] = m.step;
+    } else {
+      activeCard.steps.push(m.step);
+    }
+    if (m.step?.structured_card) activeCard.structured_card = m.step.structured_card;
 
     // Activar Modo Pedagógico SOLO cuando la respuesta lleva tarjetas de sustentación científica/técnica
     if (m.open_pedagogy === true) {

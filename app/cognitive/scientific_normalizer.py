@@ -144,7 +144,10 @@ def _expand_unit_suffix(unit_raw: str) -> str:
         "rpm": "revoluciones por minuto",
         "arcmin": "minutos de arco",
         "arcsec": "segundos de arco",
+        "mas/año": "milisegundos de arco por año",
+        "mas/yr": "milisegundos de arco por año",
         "mas": "milisegundos de arco",
+        "mag": "magnitudes",
         "pc": "pársecs",
         "kpc": "kilopársecs",
         "Mpc": "megapársecs",
@@ -275,7 +278,7 @@ def normalize_scientific_spanish(text: str, *, context: str = "general") -> str:
     s = s.replace("∂", " derivada parcial ")
 
     # Unidades físicas seguidas de número antes de convertir decimales
-    unit_pat = r"(?<=\d)\s*(m/s²|m/s2|m/s|km/s|km/h|m³/h|m3/h|m³/s|m3/s|L/s|l/s|kg/m³|kg/m3|Pa·s|kPa|Pa|kW|MW|µm|μm|nm|Å|mJy|MJy/sr|Jy|GHz|MHz|kHz|Hz|GeV|MeV|keV|eV|rpm|arcmin|arcsec|mas|kpc|Mpc|pc)\b"
+    unit_pat = r"(?<=\d)\s*(m/s²|m/s2|m/s|km/s|km/h|m³/h|m3/h|m³/s|m3/s|L/s|l/s|kg/m³|kg/m3|Pa·s|kPa|Pa|kW|MW|µm|μm|nm|Å|mJy|MJy/sr|Jy|GHz|MHz|kHz|Hz|GeV|MeV|keV|eV|rpm|arcmin|arcsec|mas/año|mas/yr|mas|mag|kpc|Mpc|pc)\b"
     s = re.sub(unit_pat, lambda m: " " + _expand_unit_suffix(m.group(1)), s)
 
     # Símbolos griegos Unicode sueltos (evitar tocar µm ya convertido arriba)

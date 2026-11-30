@@ -48,9 +48,11 @@ from .cognitive.astronomy import (
     query_horizons_vectors,
     query_irsa_observations,
     query_mast_observations,
+    query_multiband_sed_vizier,
     query_vizier_catalog,
     resolve_astronomical_object,
 )
+from .cognitive.viz_science import render_cmd_svg, render_histogram_svg, render_spectrum_svg
 from .cognitive.kronox_science import (
     analyze_kronox_region_auto,
     aperture_photometry_in_bundle,
@@ -749,6 +751,31 @@ async def get_metrics():
     return metrics_snapshot()
 
 
+@app.get("/api/observability/metrics")
+async def get_observability_metrics():
+    """Métricas estructuradas de observabilidad (SERAPH V3 · Sec. 31)."""
+    import os
+    snap = metrics_snapshot()
+    rss_mb = None
+    try:
+        import psutil
+        rss_mb = round(psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024), 1)
+    except Exception:
+        rss_mb = None
+    recent = snap.get("recent", [])
+    return {
+        "ok": True,
+        "process_pid": os.getpid(),
+        "memory_rss_mb": rss_mb,
+        "runtime_state": snap.get("runtime_state", {}),
+        "stages": snap.get("stages", {}),
+        "tts_guard_blocks": sum(1 for r in recent if r.get("stage") == "tts_channel_guard"),
+        "autonomous_recoveries": sum(1 for r in recent if r.get("stage") == "autonomous_recovery"),
+        "astro_services": get_astro_services_health(),
+        "total_recorded_events": len(recent),
+    }
+
+
 @app.post("/api/metrics", status_code=204)
 async def post_metrics(sample: GraphicsMetrics):
     record_frontend_metrics(sample.fps, sample.frame_ms, sample.profile, sample.rings, sample.dpr)
@@ -1365,9 +1392,57 @@ async def astro_gaia_endpoint(
         obj_name = res.get("canonical_name", target)
     if ra is None or dec is None:
         return JSONResponse(status_code=422, content={"ok": False, "error": "Indica `target` o `ra` y `dec`."})
-    return await query_gaia_region(
+    out = await query_gaia_region(
         request.app.state.providers.http, ra_deg=ra, dec_deg=dec, radius_arcmin=radius_arcmin, limit=limit, object_name=obj_name,
     )
+    if out.get("ok") and out.get("sources"):
+        cmd_svg = render_cmd_svg(out["sources"], title=f"Diagrama Color–Magnitud · {obj_name or f'({ra:.3f}, {dec:+.3f})'}")
+        if cmd_svg.get("ok"):
+            out["cmd_chart"] = cmd_svg
+    return out
+
+
+class AstroRegionSpectrumBody(BaseModel):
+    ra_deg: float | None = None
+    dec_deg: float | None = None
+    target: str = ""
+    radius_arcsec: float = Field(default=25.0, ge=5.0, le=300.0)
+
+
+@app.post("/api/astro/spectrum")
+async def astro_region_spectrum_endpoint(body: AstroRegionSpectrumBody, request: Request):
+    """Extrae una SED fotométrica calibrada real (Gaia DR3 + 2MASS + AllWISE en mJy) + cobertura SPHEREx IRSA + gráfica SVG."""
+    ra = body.ra_deg
+    dec = body.dec_deg
+    obj_name = body.target.strip()
+    if (ra is None or dec is None) and obj_name:
+        res = await resolve_astronomical_object(request.app.state.providers.http, obj_name)
+        if not res.get("ok"):
+            return JSONResponse(status_code=422, content=res)
+        ra, dec = float(res["ra_deg"]), float(res["dec_deg"])
+        obj_name = res.get("canonical_name") or obj_name
+    if ra is None or dec is None:
+        return JSONResponse(status_code=422, content={"ok": False, "error": "Indica `ra_deg`/`dec_deg` o `target`."})
+    http = request.app.state.providers.http
+    sed_res, irsa_res = await asyncio.gather(
+        query_multiband_sed_vizier(http, ra_deg=float(ra), dec_deg=float(dec), radius_arcsec=body.radius_arcsec, object_name=obj_name),
+        query_irsa_observations(http, ra_deg=float(ra), dec_deg=float(dec), radius_deg=0.12, collection="spherex_qr3", object_name=obj_name),
+    )
+    spherex_count = int(irsa_res.get("count") or 0) if isinstance(irsa_res, dict) and irsa_res.get("ok") else 0
+    sed_res["spherex_irsa_count"] = spherex_count
+    sed_res["spherex_detector_coverage"] = irsa_res.get("detector_coverage") if isinstance(irsa_res, dict) else {}
+    if sed_res.get("ok"):
+        sed_res["chart"] = render_spectrum_svg(
+            sed_res["spectrum"],
+            title=f"Espectro / SED calibrado · {sed_res['object_name']}",
+            subtitle=f"ICRS AR {sed_res['sky']['ra_deg']}°, Dec {sed_res['sky']['dec_deg']}° · {sed_res['valid_channels']}/{sed_res['total_channels']} bandas reales · IRSA SPHEREx: {spherex_count} obs.",
+            x_label="Longitud de onda (µm)",
+            y_label="Densidad de flujo Fν",
+            units="mJy",
+            provenance="VizieR CfA (Gaia DR3 + 2MASS + AllWISE)",
+            gap_threshold_um=3.8,
+        )
+    return sed_res
 
 
 @app.get("/api/astro/exoplanets")
