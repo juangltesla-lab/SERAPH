@@ -22,6 +22,35 @@ TOKENS = re.compile(
 RAW_TEX = re.compile(r"\\(?:[A-Za-z]+|[()[\]])|[_^]\{|\$\$|(?<!\\)\$(?=[A-Za-z\\({])")
 DERIVATIVE_LINE = re.compile(r"d/d([xyzt])\(([0-9xyzt +*/^²³-]+)\)\s*=\s*([0-9xyzt +*/^²³-]+)")
 
+# Reparador de pseudo-LaTeX sin delimitar (ej. T^(phi)_mu_nu, g_mu_nu, partial_mu, phi^2) fuera de código
+_PSEUDO_LATEX_PATTERNS = (
+    (re.compile(r"(?<![\\A-Za-z0-9_])T\^\((?:\\?phi|φ)\)_\\?mu_?\\?nu\b"), lambda _m: r"\(T_{\mu\nu}^{(\phi)}\)"),
+    (re.compile(r"(?<![\\A-Za-z0-9_])T_\\?mu_?\\?nu\^\((?:\\?phi|φ)\)"), lambda _m: r"\(T_{\mu\nu}^{(\phi)}\)"),
+    (re.compile(r"(?<![\\A-Za-z0-9_])([GgRT])_\\?mu_?\\?nu\b"), lambda m: rf"\({m.group(1)}_{{\mu\nu}}\)"),
+    (re.compile(r"(?<![\\A-Za-z0-9_])([GgRT])\^\\?mu_?\\?nu\b"), lambda m: rf"\({m.group(1)}^{{\mu\nu}}\)"),
+    (re.compile(r"(?<![\\A-Za-z0-9_])partial_([a-z]|mu|nu|alpha|beta|gamma|lambda|sigma)\b"), lambda m: rf"\(\partial_{{{'\\' + m.group(1) if len(m.group(1)) > 1 else m.group(1)}}}\)" ),
+    (re.compile(r"(?<![\\A-Za-z0-9_])nabla_([a-z]|mu|nu|alpha|beta|gamma|lambda|sigma)\b"), lambda m: rf"\(\nabla_{{{'\\' + m.group(1) if len(m.group(1)) > 1 else m.group(1)}}}\)" ),
+    (re.compile(r"(?<![\\A-Za-z0-9_])(phi|psi|theta|lambda|omega|sigma|rho|alpha|beta|gamma)\^([0-9n+-]+)\b"), lambda m: rf"\(\\{m.group(1)}^{{{m.group(2)}}}\)"),
+)
+
+
+def _auto_wrap_pseudo_latex(source: str) -> str:
+    """Convierte notaciones tipo programación (T^(phi)_mu_nu, g_mu_nu, partial_mu, phi^2) en LaTeX delimitado, respetando código y math existente."""
+    if not source:
+        return source
+    out_chunks: list[str] = []
+    for chunk in TOKENS.split(source):
+        if not chunk:
+            continue
+        if TOKENS.fullmatch(chunk):
+            out_chunks.append(chunk)
+            continue
+        repaired = chunk
+        for pat, rep in _PSEUDO_LATEX_PATTERNS:
+            repaired = pat.sub(rep, repaired)
+        out_chunks.append(repaired)
+    return "".join(out_chunks)
+
 
 def render_mathml_batch(formulas: list[dict]) -> list[dict]:
     try:
@@ -65,6 +94,7 @@ async def enrich_definitions(definitions: list[dict]) -> list[dict]:
 
 async def represent(source: str, *, spoken_override: str | None = None) -> dict:
     """Construye la representación visual (MathML + equations) y verbal natural."""
+    source = _auto_wrap_pseudo_latex(source)
     parts: list[dict] = []
     formulas: list[dict] = []
     for chunk in TOKENS.split(source):

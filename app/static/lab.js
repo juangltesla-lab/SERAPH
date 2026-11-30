@@ -613,11 +613,53 @@ function mountNBodyPlayback(host, playback, { initialRunning = true } = {}) {
 // 2. viewer_init_error (fallo en A.init / WebGL / WASM)
 // 3. tile_load_error (fallo del proveedor de imágenes del cielo HiPS)
 const DEFAULT_ALADIN_SCRIPT_URL = "/static/vendor/aladin/aladin.js";
+// URLs HiPS verificadas en NASA/IPAC IRSA (evitan caídas DNS/404 de alasky.cds.unistra.fr)
 const SURVEY_HIPS_URLS = {
-  "P/DSS2/color": "https://alasky.cds.unistra.fr/DSS/DSSColor",
-  "P/2MASS/color": "https://alasky.cds.unistra.fr/2MASS/Color",
-  "P/allWISE/color": "https://alasky.cds.unistra.fr/AllWISE/RGB-W4-W2-W1",
+  "P/DSS2/color": "https://irsa.ipac.caltech.edu/data/hips/CDS/DSS2/color",
+  "P/2MASS/color": "https://irsa.ipac.caltech.edu/data/hips/CDS/2MASS/Color",
+  "P/allWISE/color": "https://irsa.ipac.caltech.edu/data/hips/CDS/AllWISE/RGB-W4-W2-W1",
+  "P/SPHEREx/color": "https://irsa.ipac.caltech.edu/data/hips/SPHEREx/spherex_allsky_cube",
 };
+const SURVEY_METADATA = {
+  "P/DSS2/color": {
+    label: "Óptico DSS2",
+    bands: "B / R / IR fotográfico (0.4–0.9 µm)",
+    origin: "CDS / STScI vía NASA/IPAC IRSA HiPS",
+    note: "Mosaico óptico visual RGB (no calibrado fotométricamente).",
+  },
+  "P/2MASS/color": {
+    label: "2MASS NIR",
+    bands: "J (1.25 µm), H (1.65 µm), Ks (2.17 µm)",
+    origin: "2MASS / IPAC vía NASA/IPAC IRSA HiPS",
+    note: "Infrarrojo cercano visual RGB (penetra polvo óptico; no sustituye fotometría calibrada).",
+  },
+  "P/allWISE/color": {
+    label: "AllWISE MIR",
+    bands: "W1 (3.4 µm), W2 (4.6 µm), W4 (22 µm)",
+    origin: "NASA WISE / AllWISE vía NASA/IPAC IRSA HiPS",
+    note: "Infrarrojo medio falso color RGB (polvo tibio y emisión PAH).",
+  },
+  "P/SPHEREx/color": {
+    label: "SPHEREx 102 ch",
+    bands: "LVF D1–D6 (0.75–5.0 µm)",
+    origin: "NASA/IPAC IRSA SPHEREx All-Sky HiPS",
+    note: "Vista HiPS de exploración SPHEREx; para espectro calibrado usar Mesa Kronox o FITS DR1/QR3.",
+  },
+};
+
+function greatCircleSepDeg(ra1, dec1, ra2, dec2) {
+  const r1 = (ra1 * Math.PI) / 180, d1 = (dec1 * Math.PI) / 180;
+  const r2 = (ra2 * Math.PI) / 180, d2 = (dec2 * Math.PI) / 180;
+  const cosSep = Math.sin(d1) * Math.sin(d2) + Math.cos(d1) * Math.cos(d2) * Math.cos(r1 - r2);
+  return (Math.acos(Math.max(-1, Math.min(1, cosSep))) * 180) / Math.PI;
+}
+
+function formatAngularSep(deg) {
+  if (!Number.isFinite(deg)) return "—";
+  if (deg < 1 / 60) return `${(deg * 3600).toFixed(2)}″`;
+  if (deg < 1) return `${(deg * 60).toFixed(2)}′ (${(deg * 3600).toFixed(1)}″)`;
+  return `${deg.toFixed(4)}° (${(deg * 60).toFixed(2)}′)`;
+}
 
 let _aladinLoadPromise = null;
 let _aladinLoadedUrl = "";
@@ -806,6 +848,10 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
   let livePointerCoord = null;
   let activeSelectionObj = null;
   let activeBaseSurvey = "P/DSS2/color";
+  let atlasInteractMode = "pan"; // pan | pick_point | pick_region | measure_dist
+  let measureAnchorPt = null;
+  let lastMeasureResult = null;
+  let activeRegionRadiusArcmin = 3.0;
   let savedAstroViewport = (() => {
     try {
       const raw = sessionStorage.getItem(`seraph.astroViewport.${TAB_SESSION_ID}`);
@@ -897,8 +943,32 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
   function normalizeSurveyId(rawId) {
     if (!rawId) return activeBaseSurvey || "P/DSS2/color";
     const s = String(rawId).trim();
+    if (SURVEY_HIPS_URLS[s]) return s;
     if (s.startsWith("CDS/P/") && SURVEY_HIPS_URLS[s.slice(4)]) return s.slice(4);
-    return s;
+    const low = s.toLowerCase();
+    if (low.includes("2mass")) return "P/2MASS/color";
+    if (low.includes("allwise") || low.includes("wise")) return "P/allWISE/color";
+    if (low.includes("spherex")) return "P/SPHEREx/color";
+    if (low.includes("dss2") || low.includes("dss")) return "P/DSS2/color";
+    return activeBaseSurvey || s;
+  }
+
+  function updateSurveyButtonsUI(surveyId) {
+    const canon = normalizeSurveyId(surveyId);
+    const wrap = liveRefs.surveyBtnsWrap;
+    if (wrap) {
+      for (const btn of wrap.querySelectorAll("button[data-survey-id]")) {
+        btn.classList.toggle("active", btn.dataset.surveyId === canon);
+      }
+    }
+    const metaEl = liveRefs.surveyMetaBar;
+    if (metaEl) {
+      const m = SURVEY_METADATA[canon];
+      metaEl.textContent = m
+        ? `Relevamiento activo: ${m.label} · ${m.bands} · ${m.origin} — ${m.note}`
+        : `Relevamiento activo: ${canon}`;
+      metaEl.dataset.activeSurvey = canon;
+    }
   }
 
   function captureLiveAladinSnapshot({ viewActive = true, flush = false, incrementRev = true } = {}) {
@@ -1061,19 +1131,84 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       if (moved > 5) {
         // Fin de arrastre manual: volcar inmediatamente la posición final exacta al backend
         setTimeout(() => captureLiveAladinSnapshot({ viewActive: true, flush: true }), 40);
-      } else if (ev.shiftKey && typeof aladinInstance.pix2world === "function") {
-        // Shift+clic fija selección explícita en cielo
-        const rect = host.getBoundingClientRect();
-        try {
-          const world = aladinInstance.pix2world(ev.clientX - rect.left, ev.clientY - rect.top, "icrs");
-          if (isNumPair(world)) {
-            const sRa = ((Number(world[0]) % 360) + 360) % 360;
-            const sDec = Number(world[1]);
-            activeSelectionObj = { ra_deg: Number(sRa.toFixed(6)), dec_deg: Number(sDec.toFixed(6)), label: "Punto seleccionado", source: "aladin_shift_click" };
-            captureLiveAladinSnapshot({ viewActive: true, flush: true });
-          }
-        } catch {}
+        return;
       }
+      if (typeof aladinInstance.pix2world !== "function") return;
+      const shouldPick = ev.shiftKey || atlasInteractMode !== "pan";
+      if (!shouldPick) return;
+      const rect = host.getBoundingClientRect();
+      try {
+        const world = aladinInstance.pix2world(ev.clientX - rect.left, ev.clientY - rect.top, "icrs");
+        if (!isNumPair(world)) return;
+        const sRa = Number((((Number(world[0]) % 360) + 360) % 360).toFixed(6));
+        const sDec = Number(Number(world[1]).toFixed(6));
+
+        if (atlasInteractMode === "measure_dist") {
+          if (!measureAnchorPt) {
+            measureAnchorPt = { ra_deg: sRa, dec_deg: sDec };
+            if (liveRefs.astroInteractStatus) {
+              liveRefs.astroInteractStatus.textContent = `Medición: punto A fijado (${sRa.toFixed(5)}°, ${sDec >= 0 ? "+" : ""}${sDec.toFixed(5)}°). Haz clic en el punto B…`;
+            }
+            if (window.A?.catalog && window.A?.source) {
+              const cat = window.A.catalog({ name: "Regla angular A", color: "#58d5c9", sourceSize: 12, shape: "cross" });
+              aladinInstance.addCatalog(cat);
+              cat.addSources([window.A.source(sRa, sDec, { name: "Punto A" })]);
+            }
+          } else {
+            const sepDeg = greatCircleSepDeg(measureAnchorPt.ra_deg, measureAnchorPt.dec_deg, sRa, sDec);
+            const sepStr = formatAngularSep(sepDeg);
+            lastMeasureResult = { a: measureAnchorPt, b: { ra_deg: sRa, dec_deg: sDec }, sep_deg: Number(sepDeg.toFixed(6)), formatted: sepStr };
+            if (window.A?.graphicOverlay && window.A?.polyline) {
+              const ov = window.A.graphicOverlay({ color: "#58d5c9", lineWidth: 2, name: `Distancia ${sepStr}` });
+              aladinInstance.addOverlay(ov);
+              ov.add(window.A.polyline([[measureAnchorPt.ra_deg, measureAnchorPt.dec_deg], [sRa, sDec]]));
+            }
+            if (liveRefs.astroInteractStatus) {
+              liveRefs.astroInteractStatus.textContent = `Separación angular A→B: ${sepStr} · A(${measureAnchorPt.ra_deg.toFixed(4)}°, ${measureAnchorPt.dec_deg.toFixed(4)}°) → B(${sRa.toFixed(4)}°, ${sDec.toFixed(4)}°)`;
+            }
+            measureAnchorPt = null;
+          }
+          return;
+        }
+
+        if (atlasInteractMode === "pick_region") {
+          const radDeg = activeRegionRadiusArcmin / 60.0;
+          activeSelectionObj = {
+            ra_deg: sRa,
+            dec_deg: sDec,
+            region_radius_arcmin: activeRegionRadiusArcmin,
+            label: `Región circular r=${activeRegionRadiusArcmin}′`,
+            source: "aladin_region_select",
+          };
+          if (window.A?.graphicOverlay && window.A?.circle) {
+            const ov = window.A.graphicOverlay({ color: "#e7bf7c", lineWidth: 1.8, name: `Región r=${activeRegionRadiusArcmin}'` });
+            aladinInstance.addOverlay(ov);
+            ov.add(window.A.circle(sRa, sDec, radDeg));
+          }
+          if (liveRefs.astroInteractStatus) {
+            liveRefs.astroInteractStatus.textContent = `Región circular seleccionada: AR ${sRa.toFixed(5)}°, Dec ${sDec >= 0 ? "+" : ""}${sDec.toFixed(5)}° · radio ${activeRegionRadiusArcmin}′`;
+          }
+          captureLiveAladinSnapshot({ viewActive: true, flush: true });
+          return;
+        }
+
+        // pick_point o Shift+clic
+        activeSelectionObj = {
+          ra_deg: sRa,
+          dec_deg: sDec,
+          label: "Fuente / punto seleccionado",
+          source: ev.shiftKey ? "aladin_shift_click" : "aladin_point_select",
+        };
+        if (window.A?.catalog && window.A?.source) {
+          const cat = window.A.catalog({ name: "Selección usuario", color: "#e7bf7c", sourceSize: 14, shape: "plus" });
+          aladinInstance.addCatalog(cat);
+          cat.addSources([window.A.source(sRa, sDec, { name: "Selección" })]);
+        }
+        if (liveRefs.astroInteractStatus) {
+          liveRefs.astroInteractStatus.textContent = `Punto seleccionado: AR ${sRa.toFixed(5)}°, Dec ${sDec >= 0 ? "+" : ""}${sDec.toFixed(5)}° (${formatRaDecHmsDms(sRa, sDec)})`;
+        }
+        captureLiveAladinSnapshot({ viewActive: true, flush: true });
+      } catch {}
     }, { passive: true });
   }
 
@@ -1304,10 +1439,13 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       }
       if (cmd.survey && typeof inst.setImageSurvey === "function") {
         const cfg = window.__seraphAladinConfig || {};
-        activeBaseSurvey = cmd.survey;
-        const hipsArg = cmd.hipsUrl || cfg.hipsUrl || SURVEY_HIPS_URLS[cmd.survey] || cmd.survey;
+        const canonSurvey = normalizeSurveyId(cmd.survey);
+        activeBaseSurvey = canonSurvey;
+        if (lastAladinState) lastAladinState.survey = canonSurvey;
+        const hipsArg = cmd.hipsUrl || cfg.hipsUrl || SURVEY_HIPS_URLS[canonSurvey] || cmd.survey;
         inst.setImageSurvey(hipsArg);
-        const tileCheck = await probeHipsSurvey(cmd.survey, cmd.hipsUrl || cfg.hipsUrl || "");
+        updateSurveyButtonsUI(canonSurvey);
+        const tileCheck = await probeHipsSurvey(canonSurvey, cmd.hipsUrl || cfg.hipsUrl || "");
         if (!tileCheck.ok) {
           astroLayerState.base_hips = "error";
           if (liveRefs.aladinHost) liveRefs.aladinHost.dataset.aladinStatus = "tile_load_error";
@@ -1315,7 +1453,8 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         } else {
           astroLayerState.base_hips = "ready";
           if (liveRefs.aladinHost) liveRefs.aladinHost.dataset.aladinStatus = "ready";
-          setAladinDiag("ready", `Relevamiento ${cmd.survey}`);
+          const sm = SURVEY_METADATA[canonSurvey];
+          setAladinDiag("ready", `Relevamiento ${sm ? sm.label : canonSurvey}`);
         }
         updateAstroLayerBadges();
       }
@@ -2123,26 +2262,171 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     const atlasHead = el("div", undefined, "astro-card-head");
     atlasHead.append(el("h3", "Atlas celeste Aladin Lite (WCS)"));
     const surveyBtns = el("div", undefined, "astro-quick-btns");
-    for (const [label, survey] of [["Óptico DSS2", "P/DSS2/color"], ["2MASS NIR", "P/2MASS/color"], ["AllWISE MIR", "P/allWISE/color"]]) {
-      const sb = el("button", label, "ghost-btn");
+    liveRefs.surveyBtnsWrap = surveyBtns;
+    for (const [label, survey] of [
+      ["Óptico DSS2", "P/DSS2/color"],
+      ["2MASS NIR", "P/2MASS/color"],
+      ["AllWISE MIR", "P/allWISE/color"],
+      ["SPHEREx 102 ch", "P/SPHEREx/color"],
+    ]) {
+      const sb = el("button", label, "ghost-btn astro-survey-btn" + (normalizeSurveyId(activeBaseSurvey) === survey ? " active" : ""));
       sb.type = "button";
-      sb.onclick = () => void applyAladinCommand({ command: "survey", survey });
+      sb.dataset.surveyId = survey;
+      sb.onclick = () => {
+        activeBaseSurvey = survey;
+        updateSurveyButtonsUI(survey);
+        const curSnap = savedAstroViewport;
+        void applyAladinCommand({
+          command: "survey",
+          survey,
+          ra_deg: curSnap?.center?.ra_deg ?? lastAladinState?.ra_deg,
+          dec_deg: curSnap?.center?.dec_deg ?? lastAladinState?.dec_deg,
+          fov_deg: curSnap?.fov_deg ?? lastAladinState?.fov_deg,
+        });
+      };
       surveyBtns.append(sb);
     }
     const openAtlasBtn = el("button", "Cargar atlas", "ghost-btn");
     openAtlasBtn.type = "button";
     openAtlasBtn.onclick = () => {
-      if (pendingAladinCmd || lastAladinState) {
-        void applyAladinCommand(pendingAladinCmd || lastAladinState);
+      // Preservar siempre el relevamiento activo, posición y FoV (nunca revertir a DSS2)
+      const baseCmd = pendingAladinCmd || (savedAstroViewport?.center ? {
+        command: "goto",
+        ra_deg: savedAstroViewport.center.ra_deg,
+        dec_deg: savedAstroViewport.center.dec_deg,
+        fov_deg: savedAstroViewport.fov_deg || 0.6,
+        survey: activeBaseSurvey || savedAstroViewport.base_survey || "P/DSS2/color",
+      } : lastAladinState);
+      if (baseCmd) {
+        void applyAladinCommand({ ...baseCmd, survey: activeBaseSurvey || baseCmd.survey || "P/DSS2/color" });
       } else if (objInput.value.trim()) {
         void runManualQuery(objInput.value.trim(), srcSel.value);
-      } else if (onNotice) {
-        onNotice("Escribe un objeto o subregión arriba (por ejemplo «Pilares de la Creación») para centrar el atlas.", "info");
+      } else {
+        void applyAladinCommand({ command: "goto", ra_deg: 10.6847, dec_deg: 41.2687, fov_deg: 1.5, survey: activeBaseSurvey || "P/DSS2/color" });
       }
     };
-    surveyBtns.append(openAtlasBtn);
+    const fsBtn = el("button", "⛶ Pantalla completa", "ghost-btn");
+    fsBtn.type = "button";
+    fsBtn.onclick = () => {
+      const isFs = atlasCard.classList.toggle("fullscreen");
+      fsBtn.textContent = isFs ? "✕ Salir pantalla completa" : "⛶ Pantalla completa";
+      setTimeout(() => { try { window.dispatchEvent(new Event("resize")); } catch {} }, 80);
+    };
+    surveyBtns.append(openAtlasBtn, fsBtn);
     atlasHead.append(surveyBtns);
     atlasCard.append(atlasHead);
+
+    // Barra interactiva de selección, medición angular, Gaia DR3 e identificación inmediata
+    const interactBar = el("div", undefined, "astro-quick-btns");
+    interactBar.style.marginBottom = "6px";
+    const modeButtons = [];
+    for (const [mId, mLbl] of [
+      ["pan", "Explorar"],
+      ["pick_point", "⊕ Seleccionar fuente"],
+      ["pick_region", "◯ Región circular"],
+      ["measure_dist", "📏 Medir distancia"],
+    ]) {
+      const mb = el("button", mLbl, "ghost-btn astro-survey-btn" + (atlasInteractMode === mId ? " active" : ""));
+      mb.type = "button";
+      mb.dataset.interactMode = mId;
+      mb.onclick = () => {
+        atlasInteractMode = mId;
+        measureAnchorPt = null;
+        for (const b of modeButtons) b.classList.toggle("active", b.dataset.interactMode === mId);
+        if (liveRefs.astroInteractStatus) {
+          const hints = {
+            pan: "Modo explorar: arrastra para mover el cielo (Shift+clic selecciona un punto).",
+            pick_point: "Modo selección: haz clic sobre cualquier estrella o región en el atlas.",
+            pick_region: `Modo región circular (r=${activeRegionRadiusArcmin}′): haz clic en el centro de la región.`,
+            measure_dist: "Modo regla angular: haz clic en el punto A y luego en el punto B.",
+          };
+          liveRefs.astroInteractStatus.textContent = hints[mId] || "";
+        }
+      };
+      modeButtons.push(mb);
+      interactBar.append(mb);
+    }
+
+    const gaiaOverlayBtn = el("button", "+ Gaia DR3", "ghost-btn");
+    gaiaOverlayBtn.type = "button";
+    gaiaOverlayBtn.onclick = async () => {
+      const snap = captureLiveAladinSnapshot({ viewActive: true, flush: false }) || savedAstroViewport;
+      const ra = snap?.center?.ra_deg ?? 10.6847;
+      const dec = snap?.center?.dec_deg ?? 41.2687;
+      gaiaOverlayBtn.disabled = true;
+      gaiaOverlayBtn.textContent = "Gaia…";
+      try {
+        const gData = await api(`/api/astro/gaia?ra=${ra}&dec=${dec}&radius_arcmin=8&limit=40`);
+        if (gData?.ok && Array.isArray(gData.sources)) {
+          await applyAladinCommand({ command: "overlay_gaia", ra_deg: ra, dec_deg: dec, sources: gData.sources });
+          if (liveRefs.astroInteractStatus) {
+            liveRefs.astroInteractStatus.textContent = `Capa Gaia DR3 superpuesta: ${gData.count} fuentes (${gData.reliable_3d_sources} con paralaje SNR ≥ 5).`;
+          }
+        }
+      } catch (err) {
+        if (onNotice) onNotice(err.message, "warn");
+      } finally {
+        gaiaOverlayBtn.disabled = false;
+        gaiaOverlayBtn.textContent = "+ Gaia DR3";
+      }
+    };
+
+    const identifyBtn = el("button", "Identificar mira/selección", "ghost-btn");
+    identifyBtn.type = "button";
+    identifyBtn.onclick = async () => {
+      const snap = captureLiveAladinSnapshot({ viewActive: true, flush: true }) || savedAstroViewport;
+      const pt = activeSelectionObj || snap?.center;
+      if (!pt || !Number.isFinite(Number(pt.ra_deg))) return;
+      identifyBtn.disabled = true;
+      identifyBtn.textContent = "Identificando…";
+      try {
+        const fov = snap?.fov_deg || 0.25;
+        const idRes = await api(`/api/astro/identify?ra=${pt.ra_deg}&dec=${pt.dec_deg}&fov_deg=${fov}`);
+        if (idRes?.ok) {
+          const top = idRes.top_candidate;
+          if (top) {
+            const aliasStr = Array.isArray(top.aliases) && top.aliases.length ? ` [${top.aliases.slice(0, 3).join(", ")}]` : "";
+            const spStr = top.sp_type ? ` · ${top.sp_type}` : "";
+            const magStr = top.vmag != null ? ` · V=${top.vmag}` : "";
+            const distStr = top.approx_distance_ly ? ` · ~${top.approx_distance_ly} al` : "";
+            const msg = `Identificado (${top.catalog}): ${top.main_id}${aliasStr} (${top.otype_label}${spStr}${magStr}${distStr}) a ${top.sep_arcsec}″. ${idRes.foreground_star_caveat || ""}`;
+            if (liveRefs.astroInteractStatus) liveRefs.astroInteractStatus.textContent = msg;
+          } else {
+            if (liveRefs.astroInteractStatus) {
+              liveRefs.astroInteractStatus.textContent = `Sin objeto catalogado dentro de ${idRes.search_radius_arcsec}″ en (${idRes.ra_deg}°, ${idRes.dec_deg}°).`;
+            }
+          }
+        }
+      } catch (err) {
+        if (onNotice) onNotice(err.message, "warn");
+      } finally {
+        identifyBtn.disabled = false;
+        identifyBtn.textContent = "Identificar mira/selección";
+      }
+    };
+
+    const clearSelBtn = el("button", "Limpiar selección", "ghost-btn");
+    clearSelBtn.type = "button";
+    clearSelBtn.onclick = () => {
+      activeSelectionObj = null;
+      measureAnchorPt = null;
+      lastMeasureResult = null;
+      if (liveRefs.astroInteractStatus) liveRefs.astroInteractStatus.textContent = "Selección limpiada.";
+      captureLiveAladinSnapshot({ viewActive: true, flush: true });
+    };
+    interactBar.append(gaiaOverlayBtn, identifyBtn, clearSelBtn);
+    atlasCard.append(interactBar);
+
+    const surveyMetaBar = el("div", "", "lab-caption");
+    surveyMetaBar.id = "seraph-survey-meta";
+    liveRefs.surveyMetaBar = surveyMetaBar;
+    atlasCard.append(surveyMetaBar);
+    updateSurveyButtonsUI(activeBaseSurvey);
+
+    const astroInteractStatus = el("div", "", "lab-caption");
+    astroInteractStatus.id = "seraph-astro-interact-status";
+    liveRefs.astroInteractStatus = astroInteractStatus;
+    atlasCard.append(astroInteractStatus);
 
     // Estado independiente por capa: Fondo HiPS · Capa científica FITS/WCS · Vista previa STScI
     const layerBar = el("div", undefined, "astro-layer-bar");
@@ -2453,7 +2737,12 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
           clickMode: "e1",
           threshold: view === "kronox_e1" && d.threshold != null ? Number(d.threshold) : 0.72,
           opacity: 0.72,
+          subspace: "all",
+          e1Mode: "similarity",
+          kClusters: 6,
           rIdx: 15, gIdx: 8, bIdx: 1, stretch: "asinh",
+          pLow: 1.5, pHigh: 99.2, brightness: 0.0, contrast: 1.0,
+          benchmark: null,
         };
         if (d.cube) kState.cube = d.cube;
         if (d.assets) kState.assets = d.assets;
@@ -2489,7 +2778,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
             el("p", cube.channel_102_audit?.note || "", "lab-caption")
           );
 
-          // Compositor RGB (R, G, B + stretch)
+          // Compositor RGB avanzado (R, G, B + stretch + percentiles + brillo/contraste + histograma)
           const rgbRow = el("div", undefined, "kronox-controls-row");
           const mkBandSel = (val) => {
             const s = document.createElement("select");
@@ -2516,6 +2805,66 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
           rgbRow.append("R:", sR, "G:", sG, "B:", sB, "Escala:", sSt, applyRgbBtn);
           dataCard.append(rgbRow);
 
+          const rgbAdvRow = el("div", undefined, "kronox-controls-row");
+          const pLoIn = document.createElement("input");
+          pLoIn.type = "number"; pLoIn.min = "0"; pLoIn.max = "45"; pLoIn.step = "0.5"; pLoIn.value = String(kState.pLow ?? 1.5); pLoIn.style.width = "54px";
+          const pHiIn = document.createElement("input");
+          pHiIn.type = "number"; pHiIn.min = "55"; pHiIn.max = "100"; pHiIn.step = "0.5"; pHiIn.value = String(kState.pHigh ?? 99.2); pHiIn.style.width = "58px";
+          const brIn = document.createElement("input");
+          brIn.type = "range"; brIn.min = "-0.4"; brIn.max = "0.4"; brIn.step = "0.05"; brIn.value = String(kState.brightness ?? 0); brIn.style.width = "70px";
+          const ctIn = document.createElement("input");
+          ctIn.type = "range"; ctIn.min = "0.5"; ctIn.max = "2.2"; ctIn.step = "0.05"; ctIn.value = String(kState.contrast ?? 1.0); ctIn.style.width = "70px";
+          rgbAdvRow.append("P_low%:", pLoIn, "P_high%:", pHiIn, "Brillo:", brIn, "Contraste:", ctIn);
+          dataCard.append(rgbAdvRow);
+
+          // Selector de subespacios E1 (64D / 32D SED / 24D Morf / 8D Flujo) y modos latentes (Similitud / K-NN / Sorpresa / PCA RGB)
+          const subModeRow = el("div", undefined, "kronox-controls-row");
+          const subBtns = [];
+          for (const [sk, sl] of [["all", "64D"], ["sed", "32D SED"], ["morf", "24D Morf"], ["flux", "8D Flujo"]]) {
+            const b = el("button", sl, "ghost-btn astro-survey-btn" + ((kState.subspace || "all") === sk ? " active" : ""));
+            b.type = "button";
+            b.dataset.subspace = sk;
+            b.onclick = () => {
+              kState.subspace = sk;
+              for (const x of subBtns) x.classList.toggle("active", x.dataset.subspace === sk);
+              const sx = kState.e1?.seed?.x ?? kState.apA.x ?? 110;
+              const sy = kState.e1?.seed?.y ?? kState.apA.y ?? 110;
+              void runE1At(sx, sy, kState.threshold);
+            };
+            subBtns.push(b);
+            subModeRow.append(b);
+          }
+          const modeBtns = [];
+          for (const [mk, ml] of [["similarity", "Similitud"], ["knn", "K-NN (2–10)"], ["surprise", "⚡ Sorpresa"], ["pca_rgb", "PCA RGB"]]) {
+            const b = el("button", ml, "ghost-btn astro-survey-btn" + ((kState.e1Mode || "similarity") === mk ? " active" : ""));
+            b.type = "button";
+            b.dataset.e1Mode = mk;
+            b.onclick = () => {
+              kState.e1Mode = mk;
+              for (const x of modeBtns) x.classList.toggle("active", x.dataset.e1Mode === mk);
+              const sx = kState.e1?.seed?.x ?? kState.apA.x ?? 110;
+              const sy = kState.e1?.seed?.y ?? kState.apA.y ?? 110;
+              void runE1At(sx, sy, kState.threshold);
+            };
+            modeBtns.push(b);
+            subModeRow.append(b);
+          }
+          const kSel = document.createElement("select");
+          kSel.title = "Número de clases K-NN";
+          for (let kv = 2; kv <= 10; kv++) {
+            const o = document.createElement("option"); o.value = String(kv); o.textContent = `K=${kv}`;
+            if (kv === (kState.kClusters || 6)) o.selected = true;
+            kSel.append(o);
+          }
+          kSel.onchange = () => {
+            kState.kClusters = Number(kSel.value);
+            if (kState.e1Mode === "knn") {
+              void runE1At(kState.e1?.seed?.x ?? 110, kState.e1?.seed?.y ?? 110, kState.threshold);
+            }
+          };
+          subModeRow.append(kSel);
+          dataCard.append(subModeRow);
+
           // Lienzo interactivo WCS (clic para semilla E1 / Apertura A / Apertura B)
           const clickModeRow = el("div", undefined, "kronox-controls-row");
           const cmSel = document.createElement("select");
@@ -2527,7 +2876,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
           cmSel.onchange = () => { kState.clickMode = cmSel.value; };
           const thrLbl = el("span", `Umbral E1: ${kState.threshold.toFixed(2)}`, "lab-pill");
           const thrRange = document.createElement("input");
-          thrRange.type = "range"; thrRange.min = "0.4"; thrRange.max = "0.98"; thrRange.step = "0.01";
+          thrRange.type = "range"; thrRange.min = "-0.5"; thrRange.max = "0.99"; thrRange.step = "0.01";
           thrRange.value = String(kState.threshold);
           clickModeRow.append(cmSel, thrLbl, thrRange);
           dataCard.append(clickModeRow);
@@ -2562,12 +2911,32 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
             kOut.replaceChildren();
             if (kState.e1?.ok) {
               const e1 = kState.e1;
-              kOut.append(el(
-                "p",
-                `E1 (${e1.model}) · Semilla (${e1.seed?.x}, ${e1.seed?.y}) RA ${e1.seed?.ra_deg}° Dec ${e1.seed?.dec_deg}° · Umbral ${e1.threshold} · ` +
-                `${e1.connected_regions_count} regiones (${e1.matched_area_arcsec2} arcsec²) · ${e1.reused_cached_map ? "Caché mapa ✓" : "Inferencia nueva"} (${e1.elapsed_ms} ms)`,
-                "lab-invariants-bar"
-              ));
+              if (e1.mode === "knn") {
+                kOut.append(el("p", `K-NN (${e1.k_clusters} clases · ${e1.subspace_label}) · Semilla clase #${e1.seed?.class_id} · ${e1.elapsed_ms} ms`, "lab-invariants-bar"));
+              } else if (e1.mode === "surprise") {
+                kOut.append(el("p", `Sorpresa (${e1.subspace_label}) · z_semilla=${e1.seed?.surprise_z} · ≥3σ: ${e1.anomalous_pixels_ge_3z} px · ${e1.method_note || ""}`, "lab-invariants-bar"));
+              } else if (e1.mode === "pca_rgb") {
+                const ev = Array.isArray(e1.explained_variance_ratio_top3) && e1.explained_variance_ratio_top3.length ? ` · Var. PC1–3: ${e1.explained_variance_ratio_top3.map((v) => `${(v * 100).toFixed(1)}%`).join("/")}` : "";
+                kOut.append(el("p", `PCA RGB (${e1.subspace_label}${ev}) · ${e1.elapsed_ms} ms`, "lab-invariants-bar"));
+              } else {
+                kOut.append(el(
+                  "p",
+                  `E1 (${e1.model} · ${e1.subspace_label || "64D"}) · Semilla (${e1.seed?.x}, ${e1.seed?.y}) RA ${e1.seed?.ra_deg}° Dec ${e1.seed?.dec_deg}° · Umbral ${e1.threshold} · ` +
+                  `${e1.matched_pixels} px en ${e1.connected_regions_count} regiones (${e1.matched_area_arcsec2} arcsec²) · ${e1.reused_cached_map ? "Caché mapa ✓" : "Inferencia nueva"} (${e1.elapsed_ms} ms)`,
+                  "lab-invariants-bar"
+                ));
+              }
+              const refs = e1.reference_positions || kState.spectrum?.reference_positions || [];
+              if (refs.length) {
+                const rWrap = el("div", undefined, "lab-caption");
+                rWrap.textContent = "10 Posiciones λ de referencia (NO detección confirmada): " +
+                  refs.map((r) => `${r.label} ${r.wave_um}µm [${r.status}]`).join(" · ");
+                kOut.append(rWrap);
+              }
+            }
+            if (kState.benchmark?.ok) {
+              const bm = kState.benchmark;
+              kOut.append(el("p", `Auditoría Autoencoder vs PCA (${bm.sample_pixels} px): ${bm.objective_verdict}`, "lab-caption"));
             }
             if (kState.photometry?.ok) {
               const p = kState.photometry;
@@ -2637,8 +3006,10 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
             if (kState.e2?.ok) {
               const e2 = kState.e2;
               const st = e2.difference_stats || {};
+              const tm = e2.temporal_v1_bundle?.temporal_meta || {};
+              const gateTxt = tm.time_gate != null ? ` · temporal-v1 gate=${Number(tm.time_gate).toFixed(4)} (drift/d=${tm.mean_drift_per_day})` : "";
               kOut.append(
-                el("p", `E2 Temporal (${e2.detector}, ${e2.epochs?.length || 0} épocas, ΔMJD=${st.delta_mjd_days} d) · máx |S|=${st.max_abs_significance_sigma}σ · ≥3σ: ${st.pixels_ge_3sigma} px · ${e2.periodicity?.note || ""}`, "lab-invariants-bar")
+                el("p", `E2 Temporal Modo ${e2.temporal_mode || "B"} (${e2.detector}, ${e2.epochs?.length || 0} épocas, ΔMJD=${st.delta_mjd_days} d) · máx |S|=${st.max_abs_significance_sigma}σ · ≥3σ: ${st.pixels_ge_3sigma} px${gateTxt} · ${e2.periodicity?.note || ""}`, "lab-invariants-bar")
               );
               if (e2.diff_map_png && e2.significance_map_png) {
                 const pair = el("div", undefined, "kronox-dual-imgs");
@@ -2657,12 +3028,22 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
 
           applyRgbBtn.onclick = async () => {
             kState.rIdx = Number(sR.value); kState.gIdx = Number(sG.value); kState.bIdx = Number(sB.value); kState.stretch = sSt.value;
-            const r = await api("/api/astro/kronox/rgb", "POST", { r_idx: kState.rIdx, g_idx: kState.gIdx, b_idx: kState.bIdx, stretch: kState.stretch });
+            kState.pLow = Number(pLoIn.value); kState.pHigh = Number(pHiIn.value);
+            kState.brightness = Number(brIn.value); kState.contrast = Number(ctIn.value);
+            const r = await api("/api/astro/kronox/rgb", "POST", {
+              r_idx: kState.rIdx, g_idx: kState.gIdx, b_idx: kState.bIdx, stretch: kState.stretch,
+              p_low: kState.pLow, p_high: kState.pHigh, brightness: kState.brightness, contrast: kState.contrast,
+            });
             if (r?.image_data_url) { cube.rgb_preview = r; baseImg.src = r.image_data_url; }
           };
 
           const runE1At = async (sx, sy, thr) => {
-            const res = await api("/api/astro/kronox/e1", "POST", { seed_x: sx, seed_y: sy, threshold: thr, opacity: kState.opacity });
+            const res = await api("/api/astro/kronox/e1", "POST", {
+              seed_x: sx, seed_y: sy, threshold: thr, opacity: kState.opacity,
+              subspace: kState.subspace || "all",
+              mode: kState.e1Mode || "similarity",
+              k_clusters: kState.kClusters || 6,
+            });
             if (res?.ok) {
               kState.e1 = res;
               ovImg.src = res.overlay_png_data_url;
@@ -2707,12 +3088,33 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
 
           // Barra de acciones científicas Kronox (E1, E2, Fuentes, Comparar A/B, Subir FITS, Exportar)
           const actRow = el("div", undefined, "actions");
-          const bE1 = el("button", "Ejecutar E1 (64D)", "ghost-btn");
+          const bE1 = el("button", "Ejecutar E1", "ghost-btn");
           bE1.type = "button";
           bE1.onclick = () => void runE1At(kState.apA.x, kState.apA.y, kState.threshold);
+          const bAuto = el("button", "Auto-analizar región", "secondary");
+          bAuto.type = "button";
+          bAuto.onclick = async () => {
+            const ar = await api("/api/astro/kronox/analyze_region", "POST", {
+              x: kState.e1?.seed?.x ?? kState.apA.x,
+              y: kState.e1?.seed?.y ?? kState.apA.y,
+              threshold: kState.threshold,
+              subspace: kState.subspace || "all",
+            });
+            if (ar?.ok) {
+              kState.e1 = ar.e1; kState.spectrum = ar.spectrum; kState.photometry = ar.photometry;
+              if (ar.e1?.overlay_png_data_url) { ovImg.src = ar.e1.overlay_png_data_url; ovImg.hidden = false; }
+              renderKronoxOut();
+            }
+          };
+          const bBench = el("button", "Auditar Autoencoder vs PCA", "ghost-btn");
+          bBench.type = "button";
+          bBench.onclick = async () => {
+            kState.benchmark = await api("/api/astro/kronox/benchmark?sample_size=500");
+            renderKronoxOut();
+          };
           const bE2 = el("button", "Análisis Temporal E2", "ghost-btn");
           bE2.type = "button";
-          bE2.onclick = async () => { kState.e2 = await api("/api/astro/kronox/e2?detector=det1"); renderKronoxOut(); };
+          bE2.onclick = async () => { kState.e2 = await api("/api/astro/kronox/e2?detector=det1&mode=B"); renderKronoxOut(); };
           const bSrc = el("button", "Detectar fuentes", "ghost-btn");
           bSrc.type = "button";
           bSrc.onclick = async () => { kState.sources = await api("/api/astro/kronox/sources", "POST", { band_index: kState.gIdx, sigma_threshold: 4.0 }); renderKronoxOut(); };
@@ -2761,7 +3163,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
           const bExpMd = el("button", "Exportar MD", "ghost-btn"); bExpMd.type = "button"; bExpMd.onclick = () => void exportFmt("md");
           const bExpCsv = el("button", "Exportar CSV", "ghost-btn"); bExpCsv.type = "button"; bExpCsv.onclick = () => void exportFmt("csv");
 
-          actRow.append(bE1, bE2, bSrc, bCmp, bUp, fileIn, bExpJson, bExpCsv, bExpMd);
+          actRow.append(bE1, bAuto, bBench, bE2, bSrc, bCmp, bUp, fileIn, bExpJson, bExpCsv, bExpMd);
           dataCard.append(actRow);
           renderKronoxOut();
         }
@@ -2803,7 +3205,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
             btn.onclick = async () => {
               btn.disabled = true; btn.textContent = "Astropy…";
               try {
-                const f = await api("/api/astro/fits", "POST", { fits_url: fitsTarget, stretch: "asinh" });
+                const f = await api("/api/astro/fits", "POST", { url: fitsTarget, stretch: "asinh" });
                 activeAstroState.fits = f;
                 render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
               } catch (err) {

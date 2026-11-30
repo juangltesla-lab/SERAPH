@@ -23,6 +23,7 @@ class ReasoningEngine:
         *,
         include_tools_note: bool = False,
         temporal_context: str = "",
+        capability_context: str = "",
     ) -> str:
         debate = detect_debate_or_claim(question)
         p_cfg = self.profile.read_personality_config() if (self.profile and hasattr(self.profile, "read_personality_config")) else None
@@ -34,6 +35,7 @@ class ReasoningEngine:
             include_tools_note=include_tools_note,
             personality_config=p_cfg,
             temporal_context=temporal_context,
+            capability_context=capability_context,
         )
         if plan.discipline and plan.discipline not in {"general", "Ciencia e ingeniería"} and plan.needs_cards:
             prompt += f"\nDisciplina principal: {plan.discipline}."
@@ -51,12 +53,14 @@ class ReasoningEngine:
         privacy_local_only: bool = False,
         turn: str = "",
         temporal_context: str = "",
+        capability_context: str = "",
     ) -> AsyncIterator[StreamChunk]:
         system_prompt = self.build_system_prompt(
             question,
             plan,
             include_tools_note=bool(tool_declarations),
             temporal_context=temporal_context,
+            capability_context=capability_context,
         )
         # Si es un proveedor mock de prueba unitaria (sin atributo .http real), usar su text_stream directamente
         if not hasattr(self.providers, "http"):

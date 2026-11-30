@@ -912,6 +912,17 @@ function connect() {
       showSystemToast(m.message || "", m.level || "info");
       return;
     }
+    if (m.type === "task_status" && m.plan) {
+      const subs = m.plan.subtasks || [];
+      const doneN = subs.filter((s) => s.status === "COMPLETED").length;
+      const cur = subs.find((s) => s.status === "RUNNING");
+      if (cur) {
+        setSubtitle(`Ejecutando tarea (${doneN}/${subs.length}): ${cur.title}…`);
+      } else if (m.plan.status === "COMPLETED" && subs.length > 1) {
+        showSystemToast(`Plan compuesto completado (${doneN}/${subs.length} subtareas).`, "info");
+      }
+      return;
+    }
     if (m.type === "proactive_event" && m.event) {
       showSystemToast(m.event.message || m.event.title || "Evento de SERAPH", "info");
       if (m.event.message) setSubtitle(m.event.message);

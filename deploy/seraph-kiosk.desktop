@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=SERAPH DROID Kiosk (5" Touchscreen)
+Comment=Inicia SERAPH DROID en Chromium modo kiosko optimizado para pantalla táctil
+Exec=chromium-browser --kiosk --noerrdialogs --disable-infobars --disable-session-crashed-bubble http://127.0.0.1:8765/
+Terminal=false
+Categories=Science;Education;

@@ -67,7 +67,61 @@ SPHEREX_102_CHANNELS: list[dict[str, Any]] = _build_spherex_102_channels()
 # Cachés en memoria acotadas (RPi 5 friendly)
 _LOADED_BUNDLE_CACHE: dict[str, dict[str, Any]] = {}
 _E1_SIMILARITY_CACHE: dict[str, dict[str, Any]] = {}  # key -> {sim_map, meta, ...}
-_E1_CACHE_MAX = 12
+_E1_CACHE_MAX = 24
+
+# Subespacios oficiales del modelo Kronox E1 (64D = 32D SED + 24D Morfología + 8D Flujo)
+E1_SUBSPACES: dict[str, tuple[int, int, str]] = {
+    "all": (0, 64, "64D completo (SED + Morfología + Flujo)"),
+    "sed": (0, 32, "32D SED (perfil espectral)"),
+    "morf": (32, 56, "24D Morfología (estructura espacial)"),
+    "flux": (56, 64, "8D Flujo (calibración fotométrica)"),
+}
+
+# 10 posiciones espectrales de referencia (NO constituyen detección confirmada sin análisis de líneas/SNR)
+SPHEREX_REFERENCE_LINES: tuple[dict[str, Any], ...] = (
+    {"id": "he_i", "label": "He I", "desc": "Helio neutro", "detector": 1, "wave_um": 1.083},
+    {"id": "pa_b", "label": "H I (Pa-β)", "desc": "Hidrógeno Paschen-β", "detector": 2, "wave_um": 1.282},
+    {"id": "fe_ii", "label": "[Fe II]", "desc": "Hierro ionizado", "detector": 3, "wave_um": 1.644},
+    {"id": "pa_a", "label": "H I (Pa-α)", "desc": "Hidrógeno Paschen-α", "detector": 3, "wave_um": 1.875},
+    {"id": "h2", "label": "H₂", "desc": "Hidrógeno molecular", "detector": 3, "wave_um": 2.122},
+    {"id": "co_20", "label": "CO (2-0)", "desc": "Monóxido de carbono NIR", "detector": 3, "wave_um": 2.294},
+    {"id": "h2o_ice", "label": "H₂O (hielo)", "desc": "Hielo de agua", "detector": 4, "wave_um": 3.050},
+    {"id": "pah", "label": "PAH", "desc": "Hidrocarburos aromáticos policíclicos", "detector": 4, "wave_um": 3.290},
+    {"id": "br_a", "label": "H I (Br-α)", "desc": "Hidrógeno Brackett-α", "detector": 5, "wave_um": 4.052},
+    {"id": "co2_ice", "label": "CO₂ (hielo)", "desc": "Hielo de dióxido de carbono", "detector": 5, "wave_um": 4.270},
+)
+
+
+def evaluate_reference_positions(spectrum_pts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Evalúa las 10 posiciones λ de referencia sobre un espectro SPHEREx calibrado (siempre etiquetado como no confirmatorio)."""
+    valid = [(i, p) for i, p in enumerate(spectrum_pts) if p.get("flux_mjy_sr") is not None and p.get("wave_um") is not None]
+    out: list[dict[str, Any]] = []
+    for ref in SPHEREX_REFERENCE_LINES:
+        rw = float(ref["wave_um"])
+        if not valid:
+            out.append({**ref, "status": "Sin dato", "flux_mjy_sr": None, "matched_wave_um": None})
+            continue
+        best_pos = min(range(len(valid)), key=lambda j: abs(float(valid[j][1]["wave_um"]) - rw))
+        idx_v, pt = valid[best_pos]
+        dw = abs(float(pt["wave_um"]) - rw)
+        if dw > 0.22:
+            out.append({**ref, "status": "Sin dato", "flux_mjy_sr": None, "matched_wave_um": None})
+            continue
+        f_val = float(pt["flux_mjy_sr"])
+        left_f = float(valid[best_pos - 1][1]["flux_mjy_sr"]) if best_pos > 0 else f_val
+        right_f = float(valid[best_pos + 1][1]["flux_mjy_sr"]) if best_pos + 1 < len(valid) else f_val
+        is_local_max = (f_val > left_f and f_val > right_f and f_val > 0)
+        is_local_min = (f_val < left_f and f_val < right_f)
+        status = "Máx. local (ref.)" if is_local_max else ("Mín. local / abs. (ref.)" if is_local_min else "Continuo (ref.)")
+        out.append({
+            **ref,
+            "status": status,
+            "flux_mjy_sr": round(f_val, 4),
+            "matched_wave_um": round(float(pt["wave_um"]), 3),
+            "snr": pt.get("snr"),
+            "disclaimer": "Posición λ de referencia; no confirma detección química/espectral en resolución LVF.",
+        })
+    return out
 
 
 def discover_kronox_assets() -> dict[str, Any]:
@@ -213,6 +267,23 @@ def load_kronox_v2_bundle() -> dict[str, Any]:
     flags = _b64_to_array(raw["flags_2d_u16_b64"], np.uint16, (h, w))
     snr_2d = _b64_to_array(raw["snr_2d_f16_b64"], np.float16, (h, w)).astype(np.float32)
     ir_rgb = _b64_to_array(raw["ir_rgb_u8_b64"], np.uint8, (h, w, 3))
+    pca_rgb = _b64_to_array(raw["pca_rgb_u8_b64"], np.uint8, (h, w, 3)) if raw.get("pca_rgb_u8_b64") else None
+    kmeans_u8 = _b64_to_array(raw["kmeans_u8_b64"], np.uint8, (h, w)) if raw.get("kmeans_u8_b64") else None
+
+    # Decodificar pesos seguros float16 del decoder del autoencoder (sin pickle ni PyTorch)
+    decoder_weights: dict[str, np.ndarray] = {}
+    sd = raw.get("model_state_dict_f16") or {}
+    if isinstance(sd, dict) and all(k in sd for k in ("decoder.0.weight", "decoder.0.bias", "decoder.2.weight", "decoder.2.bias")):
+        try:
+            b0 = np.frombuffer(base64.b64decode(sd["decoder.0.bias"]), dtype=np.float16).astype(np.float32)
+            hid = int(b0.size)
+            W0 = np.frombuffer(base64.b64decode(sd["decoder.0.weight"]), dtype=np.float16).reshape(hid, dim).astype(np.float32)
+            b2 = np.frombuffer(base64.b64decode(sd["decoder.2.bias"]), dtype=np.float16).astype(np.float32)
+            out_d = int(b2.size)
+            W2 = np.frombuffer(base64.b64decode(sd["decoder.2.weight"]), dtype=np.float16).reshape(out_d, hid).astype(np.float32)
+            decoder_weights = {"W0": W0, "b0": b0, "W2": W2, "b2": b2, "hidden_dim": hid, "out_dim": out_d}
+        except Exception:
+            decoder_weights = {}
 
     # Evaluar disponibilidad real de los 102 canales LVF (incluidos los históricos 51-52)
     channel_audit = []
@@ -250,6 +321,9 @@ def load_kronox_v2_bundle() -> dict[str, Any]:
         "flags": flags,            # Máscara de calidad 16-bit
         "snr_2d": snr_2d,
         "ir_rgb": ir_rgb,
+        "pca_rgb": pca_rgb,
+        "kmeans_u8": kmeans_u8,
+        "decoder_weights": decoder_weights,
         "channel_102_audit": {
             "total_nominal_channels": 102,
             "sampled_bands_in_bundle": n_ch,
@@ -340,17 +414,65 @@ def get_spherex_cube_summary() -> dict[str, Any]:
     }
 
 
-def compose_spherex_rgb(*, r_idx: int = 15, g_idx: int = 8, b_idx: int = 1, stretch: str = "asinh") -> dict[str, Any]:
-    """Genera una composición RGB interactiva a partir de 3 bandas espectrales calibradas SPHEREx (sin alterar la rama científica)."""
+def _stretch_channel_custom(
+    data2d: np.ndarray,
+    *,
+    stretch: str = "asinh",
+    p_low: float = 1.5,
+    p_high: float = 99.2,
+    brightness: float = 0.0,
+    contrast: float = 1.0,
+) -> tuple[np.ndarray, list[int]]:
+    """Transformación visual no destructiva con percentiles, escala, brillo/contraste e histograma de 32 bins."""
+    arr = np.asarray(data2d, dtype=np.float64)
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return np.zeros(arr.shape, dtype=np.uint8), [0] * 32
+    pl = float(np.clip(p_low, 0.0, 49.0))
+    ph = float(np.clip(p_high, pl + 0.5, 100.0))
+    lo = float(np.percentile(finite, pl))
+    hi = float(np.percentile(finite, ph))
+    if hi <= lo:
+        hi = lo + 1e-9
+    norm = np.clip((np.nan_to_num(arr, nan=lo) - lo) / (hi - lo), 0.0, 1.0)
+    st = (stretch or "asinh").lower()
+    if st == "log":
+        scaled = np.log1p(norm * 100.0) / math.log1p(100.0)
+    elif st == "asinh":
+        scaled = np.arcsinh(norm * 10.0) / math.asinh(10.0)
+    elif st == "sqrt":
+        scaled = np.sqrt(norm)
+    else:
+        scaled = norm
+    br = float(np.clip(brightness, -0.5, 0.5))
+    ct = float(np.clip(contrast, 0.25, 3.0))
+    adj = np.clip((scaled - 0.5) * ct + 0.5 + br, 0.0, 1.0)
+    u8 = np.clip(adj * 255.0, 0, 255).astype(np.uint8)
+    hist, _ = np.histogram(u8, bins=32, range=(0, 256))
+    return u8, [int(x) for x in hist.tolist()]
+
+
+def compose_spherex_rgb(
+    *,
+    r_idx: int = 15,
+    g_idx: int = 8,
+    b_idx: int = 1,
+    stretch: str = "asinh",
+    p_low: float = 1.5,
+    p_high: float = 99.2,
+    brightness: float = 0.0,
+    contrast: float = 1.0,
+) -> dict[str, Any]:
+    """Genera una composición RGB interactiva (bandas R/G/B, stretch, percentiles, brillo/contraste e histogramas) sin alterar la rama científica."""
     b = load_kronox_v2_bundle()
     n = len(b["wavelengths_um"])
     ri = max(0, min(n - 1, int(r_idx)))
     gi = max(0, min(n - 1, int(g_idx)))
     bi = max(0, min(n - 1, int(b_idx)))
 
-    r_u8 = _apply_scientific_stretch(b["spectra"][:, :, ri], stretch=stretch)
-    g_u8 = _apply_scientific_stretch(b["spectra"][:, :, gi], stretch=stretch)
-    b_u8 = _apply_scientific_stretch(b["spectra"][:, :, bi], stretch=stretch)
+    r_u8, h_r = _stretch_channel_custom(b["spectra"][:, :, ri], stretch=stretch, p_low=p_low, p_high=p_high, brightness=brightness, contrast=contrast)
+    g_u8, h_g = _stretch_channel_custom(b["spectra"][:, :, gi], stretch=stretch, p_low=p_low, p_high=p_high, brightness=brightness, contrast=contrast)
+    b_u8, h_b = _stretch_channel_custom(b["spectra"][:, :, bi], stretch=stretch, p_low=p_low, p_high=p_high, brightness=brightness, contrast=contrast)
     rgb = np.stack([r_u8, g_u8, b_u8], axis=-1)
     return {
         "ok": True,
@@ -358,8 +480,13 @@ def compose_spherex_rgb(*, r_idx: int = 15, g_idx: int = 8, b_idx: int = 1, stre
         "g_band": {"index": gi, "name": b["band_names"][gi], "wave_um": b["wavelengths_um"][gi]},
         "b_band": {"index": bi, "name": b["band_names"][bi], "wave_um": b["wavelengths_um"][bi]},
         "stretch": stretch,
+        "p_low": p_low,
+        "p_high": p_high,
+        "brightness": brightness,
+        "contrast": contrast,
+        "histograms": {"r": h_r, "g": h_g, "b": h_b, "bins": 32},
         "image_data_url": _array_to_png_data_url(rgb, flip_y=False),
-        "note": "Transformación visual RGB exclusivamente para inspección; los datos científicos calibrados (MJy/sr) permanecen intactos.",
+        "note": "Transformación visual RGB no destructiva exclusivamente para inspección; los datos científicos calibrados (MJy/sr) permanecen intactos.",
     }
 
 
@@ -422,6 +549,8 @@ def extract_spherex_spectrum(
         "bunit": str(b["wcs"].get("bunit") or "MJy/sr"),
         "subtract_zodi": subtract_zodi,
         "spectrum": pts,
+        "reference_positions": evaluate_reference_positions(pts),
+        "reference_positions_note": "10 posiciones λ de referencia (NO constituyen detección confirmada sin ajuste de línea y SNR suficiente).",
     }
 
 
@@ -450,6 +579,61 @@ def _label_connected_components(mask: np.ndarray) -> tuple[np.ndarray, int]:
     return labels, cur
 
 
+_KNN_PALETTE: np.ndarray = np.array([
+    [138, 92, 246],
+    [46, 204, 154],
+    [245, 191, 88],
+    [239, 98, 98],
+    [76, 178, 240],
+    [242, 134, 198],
+    [156, 224, 96],
+    [246, 146, 72],
+    [118, 214, 214],
+    [214, 186, 252],
+], dtype=np.uint8)
+
+
+def _gelu(z: np.ndarray) -> np.ndarray:
+    return 0.5 * z * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (z + 0.044715 * (z ** 3))))
+
+
+def _decode_autoencoder_spectra(b: dict[str, Any]) -> np.ndarray | None:
+    """Ejecuta el decoder float16 real recuperado de Kronox V2 en NumPy puro (64D -> 96 GELU -> 18 bandas)."""
+    dw = b.get("decoder_weights") or {}
+    if not dw:
+        return None
+    emb = b["embeddings"]  # (H, W, 64)
+    h, w, dim = emb.shape
+    X = emb.reshape(-1, dim).astype(np.float32)
+    pred = _gelu(X @ dw["W0"].T + dw["b0"]) @ dw["W2"].T + dw["b2"]
+    return pred.reshape(h, w, int(dw["out_dim"]))
+
+
+def _run_numpy_kmeans(X: np.ndarray, k: int, *, n_iter: int = 12, seed: int = 42) -> np.ndarray:
+    """K-means determinista ligero en NumPy puro (sin scipy/sklearn, apto para RPi5)."""
+    n, d = X.shape
+    k = max(2, min(10, int(k)))
+    norms = np.linalg.norm(X, axis=1, keepdims=True)
+    Xn = X / np.maximum(norms, 1e-8)
+    rng = np.random.default_rng(seed)
+    idx = rng.choice(n, size=min(k, n), replace=False)
+    centers = Xn[idx].copy()
+    labels = np.zeros(n, dtype=np.int32)
+    for _ in range(n_iter):
+        sims = Xn @ centers.T  # (N, k)
+        new_labels = np.argmax(sims, axis=1).astype(np.int32)
+        if np.array_equal(new_labels, labels):
+            break
+        labels = new_labels
+        for c in range(k):
+            sel = Xn[labels == c]
+            if sel.size:
+                m = sel.mean(axis=0)
+                mn = float(np.linalg.norm(m))
+                centers[c] = m / max(mn, 1e-8)
+    return labels
+
+
 def _render_e1_mask_png(sim_map: np.ndarray, mask: np.ndarray, *, opacity: float = 0.72) -> str:
     h, w = sim_map.shape
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
@@ -473,8 +657,11 @@ def run_e1_similarity(
     threshold: float = 0.72,
     opacity: float = 0.72,
     dataset: str = "v2",
+    subspace: str = "all",
+    mode: str = "similarity",
+    k_clusters: int = 6,
 ) -> dict[str, Any]:
-    """Ejecuta o re-umbraliza similitud coseno L2 en 64D (E1) reutilizando el mapa en caché al cambiar umbral u opacidad."""
+    """Motor latente Kronox E1: soporta subespacios (64D / 32D SED / 24D Morf / 8D Flujo) y 4 modos (similarity, knn, surprise, pca_rgb)."""
     t0 = time.perf_counter()
     b = load_kronox_v2_bundle() if dataset != "temporal" else load_kronox_temporal_bundle()
     h, w = b["height"], b["width"]
@@ -483,10 +670,182 @@ def run_e1_similarity(
         seed_x, seed_y = int(round(px)), int(round(py))
     sx = int(np.clip(seed_x if seed_x is not None else w // 2, 0, w - 1))
     sy = int(np.clip(seed_y if seed_y is not None else h // 2, 0, h - 1))
-    thr = float(np.clip(threshold, 0.0, 0.999))
+    thr = float(np.clip(threshold, -1.0, 0.999))
     op = float(np.clip(opacity, 0.0, 1.0))
 
-    cache_key = f"{b['dataset_id']}:{sx}:{sy}"
+    sub_key = (subspace or "all").strip().lower()
+    if sub_key not in E1_SUBSPACES:
+        sub_key = "all"
+    s0, s1, sub_label = E1_SUBSPACES[sub_key]
+    emb_full = b["embeddings"]  # (H, W, 64)
+    emb = emb_full[:, :, s0:min(s1, emb_full.shape[2])]
+    sub_dim = int(emb.shape[2])
+
+    mode_key = (mode or "similarity").strip().lower()
+    flags = b.get("flags")
+    good_q = (flags == 0) if flags is not None else np.ones((h, w), dtype=bool)
+    seed_ra, seed_dec = _wcs_pix_to_sky(b["wcs"], sx, sy)
+    cdelt = float(b["wcs"].get("cdelt_deg") or 0.0017083333)
+    pix_area_arcsec2 = (cdelt * 3600.0) ** 2
+
+    # --- MODO 2: K-NN / K-means (2-10 clases) ---
+    if mode_key == "knn":
+        k_val = max(2, min(10, int(k_clusters)))
+        if sub_key == "all" and k_val == 6 and b.get("kmeans_u8") is not None:
+            cls_map = b["kmeans_u8"].astype(np.int32)
+            source_kind = "bundle_precomputed_kmeans"
+        else:
+            flat = emb.reshape(-1, sub_dim).astype(np.float32)
+            # Submuestreo rápido de centroides en 8000 px si el mapa es grande, luego asignación a todos
+            flat_clean = np.nan_to_num(flat, nan=0.0)
+            cls_flat = _run_numpy_kmeans(flat_clean, k_val, n_iter=10)
+            cls_map = cls_flat.reshape(h, w)
+            source_kind = f"numpy_kmeans_{sub_key}_k{k_val}"
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        alpha_val = int(op * 255)
+        classes_summary: list[dict[str, Any]] = []
+        total_good = max(1, int(np.count_nonzero(good_q)))
+        for c in range(k_val):
+            cmask = good_q & (cls_map == c)
+            cnt = int(np.count_nonzero(cmask))
+            col = _KNN_PALETTE[c % len(_KNN_PALETTE)]
+            rgba[cmask, :3] = col
+            rgba[cmask, 3] = alpha_val
+            classes_summary.append({
+                "class_id": c,
+                "pixels": cnt,
+                "fraction": round(cnt / total_good, 4),
+                "area_arcsec2": round(cnt * pix_area_arcsec2, 2),
+                "color_rgb": [int(col[0]), int(col[1]), int(col[2])],
+            })
+        return {
+            "ok": True,
+            "mode": "knn",
+            "model": f"E1-KMeans-{sub_dim}D",
+            "subspace": sub_key,
+            "subspace_label": sub_label,
+            "k_clusters": k_val,
+            "source_kind": source_kind,
+            "dataset_id": b["dataset_id"],
+            "embed_dim": sub_dim,
+            "seed": {"x": sx, "y": sy, "ra_deg": seed_ra, "dec_deg": seed_dec, "class_id": int(cls_map[sy, sx])},
+            "classes": classes_summary,
+            "overlay_png_data_url": _array_to_png_data_url(rgba, flip_y=False),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+            "scientific_note": f"Segmentación no supervisada K-NN/K-means ({k_val} clases) sobre subespacio {sub_label}. Exploratoria; no sustituye clasificación espectral confirmada.",
+        }
+
+    # --- MODO 3: Sorpresa / Anomalías (distancia al vector mediano + residuo real del decoder autoencoder) ---
+    if mode_key == "surprise":
+        norms = np.linalg.norm(emb, axis=-1)
+        valid_e = good_q & np.isfinite(norms) & (norms > 1e-8)
+        unit = np.zeros_like(emb, dtype=np.float32)
+        unit[valid_e] = emb[valid_e] / norms[valid_e, None]
+        med_vec = np.median(unit[valid_e], axis=0) if np.any(valid_e) else np.ones(sub_dim, dtype=np.float32)
+        med_vec = med_vec / max(float(np.linalg.norm(med_vec)), 1e-8)
+        cos_to_med = np.tensordot(unit, med_vec, axes=([-1], [0]))
+        latent_surprise = np.where(valid_e, 1.0 - cos_to_med, np.nan)
+
+        # Añadir residuo de reconstrucción del decoder real si estamos en v2
+        recon_note = "Distancia coseno al prototipo mediano del campo"
+        dec_pred = _decode_autoencoder_spectra(b) if dataset != "temporal" else None
+        if dec_pred is not None:
+            log_spec = np.log1p(np.maximum(0.0, np.nan_to_num(b["spectra"], nan=0.0)))
+            resid = np.sqrt(np.mean((dec_pred - log_spec) ** 2, axis=-1))
+            r_med = float(np.median(resid[valid_e])) if np.any(valid_e) else 0.0
+            r_mad = 1.4826 * float(np.median(np.abs(resid[valid_e] - r_med))) if np.any(valid_e) else 1.0
+            resid_z = (resid - r_med) / max(r_mad, 1e-6)
+            ls_med = float(np.nanmedian(latent_surprise[valid_e]))
+            ls_mad = 1.4826 * float(np.nanmedian(np.abs(latent_surprise[valid_e] - ls_med)))
+            ls_z = (latent_surprise - ls_med) / max(ls_mad, 1e-6)
+            score_map = np.where(valid_e, 0.55 * ls_z + 0.45 * resid_z, np.nan)
+            recon_note = "Combinación de anomalía latente (55%) + residuo del decoder autoencoder float16 (45%)"
+        else:
+            ls_med = float(np.nanmedian(latent_surprise[valid_e]))
+            ls_mad = 1.4826 * float(np.nanmedian(np.abs(latent_surprise[valid_e] - ls_med)))
+            score_map = np.where(valid_e, (latent_surprise - ls_med) / max(ls_mad, 1e-6), np.nan)
+
+        # Renderizar mapa de sorpresa (píxeles con z >= 1.5 destacados en ámbar/magenta)
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        alpha_val = int(op * 255)
+        hot = valid_e & (score_map >= 1.5)
+        if np.any(hot):
+            v = np.clip((score_map[hot] - 1.5) / 4.5, 0.0, 1.0)
+            rgba[hot, 0] = np.clip(220 + v * 35, 0, 255).astype(np.uint8)
+            rgba[hot, 1] = np.clip(185 - v * 135, 0, 255).astype(np.uint8)
+            rgba[hot, 2] = np.clip(70 + v * 160, 0, 255).astype(np.uint8)
+            rgba[hot, 3] = alpha_val
+        # Top 8 píxeles anómalos separados espacialmente
+        flat_idx = np.argsort(np.nan_to_num(score_map, nan=-999.0).ravel())[::-1]
+        top_anomalies: list[dict[str, Any]] = []
+        for idx in flat_idx[:400]:
+            ay, ax = divmod(int(idx), w)
+            if not valid_e[ay, ax]:
+                continue
+            if any(math.hypot(ax - a["x"], ay - a["y"]) < 8.0 for a in top_anomalies):
+                continue
+            ara, adec = _wcs_pix_to_sky(b["wcs"], ax, ay)
+            top_anomalies.append({
+                "x": ax, "y": ay, "ra_deg": ara, "dec_deg": adec,
+                "surprise_z": round(float(score_map[ay, ax]), 2),
+            })
+            if len(top_anomalies) >= 8:
+                break
+        return {
+            "ok": True,
+            "mode": "surprise",
+            "model": f"E1-Surprise-{sub_dim}D",
+            "subspace": sub_key,
+            "subspace_label": sub_label,
+            "method_note": recon_note,
+            "dataset_id": b["dataset_id"],
+            "seed": {"x": sx, "y": sy, "ra_deg": seed_ra, "dec_deg": seed_dec, "surprise_z": round(float(score_map[sy, sx]), 2) if np.isfinite(score_map[sy, sx]) else None},
+            "anomalous_pixels_ge_3z": int(np.count_nonzero(valid_e & (score_map >= 3.0))),
+            "top_anomalies": top_anomalies,
+            "overlay_png_data_url": _array_to_png_data_url(rgba, flip_y=False),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+            "scientific_note": "Mapa de sorpresa/anomalía exploratoria; candidatos requieren inspección fotométrica, DQ/FLAGS y espectral.",
+        }
+
+    # --- MODO 4: PCA RGB ---
+    if mode_key == "pca_rgb":
+        if sub_key == "all" and b.get("pca_rgb") is not None:
+            rgb_img = b["pca_rgb"]
+            ev_ratio = []
+            src_kind = "bundle_precomputed_pca_rgb"
+        else:
+            flat = np.nan_to_num(emb.reshape(-1, sub_dim).astype(np.float32), nan=0.0)
+            mean_v = flat.mean(axis=0, keepdims=True)
+            centered = flat - mean_v
+            # SVD rápido sobre muestra submuestreada de 6000 filas
+            step = max(1, flat.shape[0] // 6000)
+            _, S_vals, Vt = np.linalg.svd(centered[::step], full_matrices=False)
+            proj = centered @ Vt[:3].T  # (N, 3)
+            var_tot = float(np.sum(S_vals ** 2)) or 1.0
+            ev_ratio = [round(float((s ** 2) / var_tot), 4) for s in S_vals[:3]]
+            rgb_img = np.zeros((h, w, 3), dtype=np.uint8)
+            for ch_i in range(3):
+                ch2d = proj[:, ch_i].reshape(h, w)
+                rgb_img[:, :, ch_i] = _apply_scientific_stretch(ch2d, stretch="linear")
+            src_kind = f"numpy_svd_pca_{sub_key}"
+        rgba = np.concatenate([rgb_img, np.full((h, w, 1), int(op * 255), dtype=np.uint8)], axis=-1)
+        return {
+            "ok": True,
+            "mode": "pca_rgb",
+            "model": f"E1-PCA-RGB-{sub_dim}D",
+            "subspace": sub_key,
+            "subspace_label": sub_label,
+            "source_kind": src_kind,
+            "explained_variance_ratio_top3": ev_ratio,
+            "dataset_id": b["dataset_id"],
+            "seed": {"x": sx, "y": sy, "ra_deg": seed_ra, "dec_deg": seed_dec},
+            "overlay_png_data_url": _array_to_png_data_url(rgba, flip_y=False),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+            "scientific_note": f"Proyección lineal PCA RGB (3 componentes principales) del subespacio {sub_label}.",
+        }
+
+    # --- MODO 1 (DEFAULT): Similitud coseno L2 en el subespacio activo ---
+    cache_key = f"{b['dataset_id']}:{sub_key}:{sx}:{sy}"
     cached_entry = _E1_SIMILARITY_CACHE.get(cache_key)
     reused_cache = cached_entry is not None
 
@@ -495,7 +854,6 @@ def run_e1_similarity(
         zero_norm_pixels = cached_entry["zero_norm_pixels"]
         seed_norm = cached_entry["seed_norm"]
     else:
-        emb = b["embeddings"]  # (H, W, 64)
         norms = np.linalg.norm(emb, axis=-1)
         zero_norm_mask = (~np.isfinite(norms)) | (norms < 1e-8)
         zero_norm_pixels = int(np.count_nonzero(zero_norm_mask))
@@ -504,7 +862,7 @@ def run_e1_similarity(
         if not np.isfinite(seed_norm) or seed_norm < 1e-8:
             return {
                 "ok": False,
-                "error": f"El píxel semilla ({sx}, {sy}) tiene vector latente de norma cero; elige otro píxel válido.",
+                "error": f"El píxel semilla ({sx}, {sy}) tiene vector latente de norma cero en {sub_label}; elige otro píxel válido.",
                 "zero_norm_pixels": zero_norm_pixels,
             }
         seed_unit = seed_vec / seed_norm
@@ -519,14 +877,9 @@ def run_e1_similarity(
             "seed_norm": round(seed_norm, 6),
         }
 
-    # Aplicar máscara de calidad si existe + umbral seleccionado
-    flags = b.get("flags")
-    good_q = (flags == 0) if flags is not None else np.ones((h, w), dtype=bool)
     mask = good_q & np.isfinite(sim_map) & (sim_map >= thr)
     labels, n_comp = _label_connected_components(mask)
 
-    cdelt = float(b["wcs"].get("cdelt_deg") or 0.0017083333)
-    pix_area_arcsec2 = (cdelt * 3600.0) ** 2
     ref_flux_band = b["spectra"][:, :, min(8, b["spectra"].shape[2] - 1)]
 
     regions: list[dict[str, Any]] = []
@@ -552,15 +905,35 @@ def run_e1_similarity(
         })
     regions.sort(key=lambda r: r["pixels"], reverse=True)
 
-    seed_ra, seed_dec = _wcs_pix_to_sky(b["wcs"], sx, sy)
+    # Histograma de similitud coseno (20 bins de -1 a 1) + espectro medio y dispersión de los píxeles coincidentes
+    fin_sims = sim_map[good_q & np.isfinite(sim_map)]
+    hist_counts, hist_edges = np.histogram(fin_sims, bins=20, range=(-1.0, 1.0)) if fin_sims.size else (np.zeros(20, dtype=int), np.linspace(-1, 1, 21))
     matched_px = int(np.count_nonzero(mask))
-    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+    region_mean_spectrum: list[dict[str, Any]] = []
+    if matched_px > 0 and dataset != "temporal":
+        zodi_arr = b.get("zodi")
+        for k_i, wv in enumerate(b["wavelengths_um"]):
+            band_vals = b["spectra"][:, :, k_i][mask]
+            if zodi_arr is not None:
+                band_vals = band_vals - zodi_arr[:, :, k_i][mask]
+            fb = band_vals[np.isfinite(band_vals)]
+            if fb.size:
+                region_mean_spectrum.append({
+                    "band": b["band_names"][k_i],
+                    "wave_um": round(float(wv), 4),
+                    "flux_mjy_sr": round(float(np.mean(fb)), 5),
+                    "std_mjy_sr": round(float(np.std(fb)), 5),
+                })
 
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     return {
         "ok": True,
-        "model": "E1-SPHEREx-V2-64D" if dataset != "temporal" else "E1-Temporal-64D",
+        "mode": "similarity",
+        "model": f"E1-SPHEREx-V2-{sub_dim}D" if dataset != "temporal" else f"E1-Temporal-{sub_dim}D",
+        "subspace": sub_key,
+        "subspace_label": sub_label,
         "dataset_id": b["dataset_id"],
-        "embed_dim": b["embed_dim"],
+        "embed_dim": sub_dim,
         "seed": {"x": sx, "y": sy, "ra_deg": seed_ra, "dec_deg": seed_dec, "vector_norm": round(seed_norm, 5)},
         "threshold": thr,
         "opacity": op,
@@ -570,9 +943,151 @@ def run_e1_similarity(
         "matched_area_arcsec2": round(matched_px * pix_area_arcsec2, 2),
         "connected_regions_count": len(regions),
         "regions": regions[:16],
+        "similarity_histogram": {
+            "counts": [int(x) for x in hist_counts.tolist()],
+            "edges": [round(float(x), 2) for x in hist_edges.tolist()],
+        },
+        "region_mean_spectrum": region_mean_spectrum,
+        "reference_positions": evaluate_reference_positions(region_mean_spectrum) if region_mean_spectrum else [],
         "overlay_png_data_url": _render_e1_mask_png(sim_map, mask, opacity=op),
         "elapsed_ms": elapsed_ms,
-        "scientific_note": "Similitud coseno L2 en espacio latente 64D (modelo Kronox V2). Herramienta exploratoria de agrupación espectro-morfológica; no sustituye calibración fotométrica.",
+        "scientific_note": f"Similitud coseno L2 en subespacio {sub_label} (modelo Kronox V2). Herramienta exploratoria; no sustituye calibración fotométrica ni detección confirmada de líneas.",
+    }
+
+
+def benchmark_kronox_autoencoder(*, sample_size: int = 500) -> dict[str, Any]:
+    """Auditoría cuantitativa objetiva (Sección 17): compara Autoencoder Kronox 64D real vs PCA lineal vs Coseno espectral crudo."""
+    t0 = time.perf_counter()
+    b = load_kronox_v2_bundle()
+    h, w, n_ch = b["spectra"].shape
+    valid = (b["flags"] == 0) & np.all(np.isfinite(b["spectra"]), axis=-1) & np.all(np.isfinite(b["embeddings"]), axis=-1)
+    ys, xs = np.nonzero(valid)
+    n_valid = int(xs.size)
+    if n_valid < 50:
+        return {"ok": False, "error": "Muy pocos píxeles válidos en el bundle para ejecutar la auditoría."}
+
+    rng = np.random.default_rng(17)
+    pick = rng.choice(n_valid, size=min(int(sample_size), n_valid), replace=False)
+    S_raw = b["spectra"][ys[pick], xs[pick]].astype(np.float32)  # (N, 18)
+    S_log = np.log1p(np.maximum(0.0, S_raw))
+    E_ae = b["embeddings"][ys[pick], xs[pick]].astype(np.float32)  # (N, 64)
+    E_sed = E_ae[:, :32]
+
+    # 1. Autoencoder real (decoder float16 GELU)
+    t_ae = time.perf_counter()
+    dw = b.get("decoder_weights") or {}
+    ae_metrics: dict[str, Any] = {"decoder_loaded": bool(dw)}
+    if dw:
+        pred_ae = _gelu(E_ae @ dw["W0"].T + dw["b0"]) @ dw["W2"].T + dw["b2"]
+        ae_rmse = float(np.sqrt(np.mean((pred_ae - S_log) ** 2)))
+        ae_corr = float(np.corrcoef(pred_ae.ravel(), S_log.ravel())[0, 1])
+        ae_metrics.update({
+            "hidden_dim": int(dw["hidden_dim"]),
+            "out_dim": int(dw["out_dim"]),
+            "reconstruction_rmse_log1p": round(ae_rmse, 4),
+            "reconstruction_pearson_r": round(ae_corr, 4),
+        })
+    ae_ms = round((time.perf_counter() - t_ae) * 1000, 2)
+
+    # 2. Baseline PCA lineal (3D, 8D y 16D sobre log1p(espectro))
+    t_pca = time.perf_counter()
+    S_mean = S_log.mean(axis=0, keepdims=True)
+    Sc = S_log - S_mean
+    U, Sv, Vt = np.linalg.svd(Sc, full_matrices=False)
+    pca_results: dict[str, dict[str, float]] = {}
+    for k_dim in (3, 8, 16):
+        k_eff = min(k_dim, Vt.shape[0])
+        recon = (Sc @ Vt[:k_eff].T) @ Vt[:k_eff] + S_mean
+        rmse = float(np.sqrt(np.mean((recon - S_log) ** 2)))
+        var_exp = float(np.sum(Sv[:k_eff] ** 2) / max(1e-9, float(np.sum(Sv ** 2))))
+        pca_results[f"pca_{k_eff}d"] = {"rmse_log1p": round(rmse, 4), "explained_variance": round(var_exp, 4)}
+    pca_ms = round((time.perf_counter() - t_pca) * 1000, 2)
+
+    # 3. Preservación de vecindarios espectrales (correlación de matrices de similitud coseno vs espectro calibrado crudo)
+    def _cos_upper(M: np.ndarray) -> np.ndarray:
+        nrm = np.linalg.norm(M, axis=1, keepdims=True)
+        Mn = M / np.maximum(nrm, 1e-8)
+        C = Mn @ Mn.T
+        iu = np.triu_indices(C.shape[0], k=1)
+        return C[iu]
+
+    cos_raw = _cos_upper(S_log)
+    cos_ae64 = _cos_upper(E_ae)
+    cos_ae_sed = _cos_upper(E_sed)
+    pca8_proj = Sc @ Vt[:8].T
+    cos_pca8 = _cos_upper(pca8_proj)
+
+    r_ae64_vs_raw = round(float(np.corrcoef(cos_ae64, cos_raw)[0, 1]), 4)
+    r_sed32_vs_raw = round(float(np.corrcoef(cos_ae_sed, cos_raw)[0, 1]), 4)
+    r_pca8_vs_raw = round(float(np.corrcoef(cos_pca8, cos_raw)[0, 1]), 4)
+
+    return {
+        "ok": True,
+        "dataset_id": b["dataset_id"],
+        "sample_pixels": int(S_raw.shape[0]),
+        "autoencoder_kronox_v2": {
+            **ae_metrics,
+            "neighborhood_corr_64d_vs_raw_spectrum": r_ae64_vs_raw,
+            "neighborhood_corr_32d_sed_vs_raw_spectrum": r_sed32_vs_raw,
+            "cpu_ms": ae_ms,
+        },
+        "pca_linear_baseline": {
+            **pca_results,
+            "neighborhood_corr_pca8_vs_raw_spectrum": r_pca8_vs_raw,
+            "cpu_ms": pca_ms,
+        },
+        "raw_cosine_baseline": {
+            "dim": n_ch,
+            "neighborhood_corr_vs_raw_spectrum": 1.0,
+            "note": "Referencia directa sin compresión latente ni contexto morfológico espacial.",
+        },
+        "objective_verdict": (
+            f"El autoencoder recuperado (64D + decoder float16 GELU, r_reconstrucción={ae_metrics.get('reconstruction_pearson_r')}) "
+            f"aporta valor específico al combinar perfil espectral (32D SED, r={r_sed32_vs_raw} vs espectro crudo) con contexto espacial (24D Morf) y flujo (8D) "
+            f"en <{ae_ms} ms sobre CPU sin PyTorch. Para compresión puramente espectral de 18 bandas, PCA-8D (varianza explicada {pca_results.get('pca_8d', {}).get('explained_variance')}) "
+            f"o coseno directo sobre espectros calibrados es más simple, interpretable y sin sesgo de entrenamiento."
+        ),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+    }
+
+
+def analyze_kronox_region_auto(
+    *,
+    x: int | None = None,
+    y: int | None = None,
+    ra_deg: float | None = None,
+    dec_deg: float | None = None,
+    threshold: float = 0.80,
+    subspace: str = "all",
+) -> dict[str, Any]:
+    """Análisis científico automático de una región del cubo SPHEREx (E1 + espectro + 10 refs λ + fotometría + anomalía)."""
+    e1 = run_e1_similarity(seed_x=x, seed_y=y, ra_deg=ra_deg, dec_deg=dec_deg, threshold=threshold, subspace=subspace, mode="similarity")
+    if not e1.get("ok"):
+        return e1
+    sx, sy = e1["seed"]["x"], e1["seed"]["y"]
+    spec = extract_spherex_spectrum(x=sx, y=sy, radius_px=2.5)
+    phot = aperture_photometry_in_bundle(x=sx, y=sy, r_ap_px=3.5, band_index=8)
+    surp = run_e1_similarity(seed_x=sx, seed_y=sy, subspace=subspace, mode="surprise")
+    m = (phot.get("measurements") or {}) if phot.get("ok") else {}
+    top_refs = [r for r in (spec.get("reference_positions") or []) if "Máx." in str(r.get("status") or "")]
+    ref_txt = ", ".join(f"{r['label']} ({r['wave_um']} µm)" for r in top_refs[:4]) or "ningún máximo local destacado"
+    summary = (
+        f"Región analizada en ({e1['seed']['ra_deg']}°, {e1['seed']['dec_deg']}°) [px {sx}, {sy}]: "
+        f"{e1['matched_pixels']} píxeles con similitud coseno ≥ {e1['threshold']} en {e1['subspace_label']} "
+        f"({e1['connected_regions_count']} regiones conexas, área {e1['matched_area_arcsec2']} arcsec²). "
+        f"Fotometría en banda {phot.get('band', {}).get('name', 'ref')}: brillo neto {m.get('surface_brightness_net_mjy_sr')} MJy/sr, "
+        f"flujo {m.get('band_flux_mjy')} mJy (SNR {m.get('snr')}), mag AB {m.get('ab_magnitude')}. "
+        f"Sorpresa local: z={surp.get('seed', {}).get('surprise_z')}. "
+        f"Posiciones λ de referencia con máximo local (no detección confirmada): {ref_txt}."
+    )
+    return {
+        "ok": True,
+        "summary": summary,
+        "e1": e1,
+        "spectrum": spec,
+        "photometry": phot,
+        "surprise_z": surp.get("seed", {}).get("surprise_z"),
+        "top_anomalies": surp.get("top_anomalies", [])[:4],
     }
 
 
@@ -732,8 +1247,19 @@ def run_e2_temporal(
         "note": f"Solo se dispone de {n_ep} épocas en este detector; se requieren al menos 10 épocas bien muestreadas para evaluar periodicidad (Lomb-Scargle) sin alias.",
     }
 
+    mode_norm = (mode or "B").strip().upper()
+    mode_descriptions = {
+        "A": "Modo A: todas las observaciones disponibles del campo (multidetector / multiépoca).",
+        "B": f"Modo B: detector fijo ({det_key or detector}) a lo largo de múltiples épocas.",
+        "C": "Modo C: canal espectral fijo (1..102) a lo largo de múltiples épocas (requiere cubo multiépoca por canal).",
+    }
+    if mode_norm not in mode_descriptions:
+        mode_norm = "B"
+
     return {
         "ok": True,
+        "temporal_mode": mode_norm,
+        "temporal_mode_description": mode_descriptions[mode_norm],
         "detector": det_key or "none",
         "epochs": epochs_out,
         "difference_stats": stats_diff,

@@ -1,0 +1,17 @@
+[Unit]
+Description=SERAPH DROID Scientific Assistant & Observatory (RPi5)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/seraph
+ExecStart=%h/seraph/scripts/start_seraph_rpi5.sh
+Restart=on-failure
+RestartSec=3
+MemoryMax=4G
+CPUQuota=300%
+Environment=SERAPH_GRAPHICS_PROFILE=embedded
+
+[Install]
+WantedBy=default.target

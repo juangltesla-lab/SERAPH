@@ -33,7 +33,9 @@ from .cognitive.astronomy import (
     resolve_astronomical_object,
 )
 from .cognitive.kronox_science import (
+    analyze_kronox_region_auto,
     aperture_photometry_in_bundle,
+    benchmark_kronox_autoencoder,
     build_scientific_report,
     compare_two_apertures,
     compose_spherex_rgb,
@@ -1588,7 +1590,17 @@ class ToolRegistry:
             elif verdict == "non_pulsar_object":
                 c0 = res["under_crosshair"][0]
                 p_ans = "No es un púlsar catalogado. " if check_pulsar else ""
-                body = f"{p_ans}Bajo la mira (sep. {c0['sep_arcsec']}″) figura {c0['main_id']}, catalogado como {c0['otype_label']} en {c0['catalog']}. Sin coincidencias en el catálogo ATNF de púlsares (B/psr/psr) en {atnf_r:.0f}″."
+                aliases_txt = f" (designaciones: {', '.join(c0['aliases'][:4])})" if c0.get("aliases") else ""
+                extras = []
+                if c0.get("sp_type"):
+                    extras.append(f"tipo espectral {c0['sp_type']}")
+                if c0.get("vmag") is not None:
+                    extras.append(f"V={c0['vmag']}")
+                if c0.get("approx_distance_ly") is not None:
+                    extras.append(f"distancia paraláctica ≈{c0['approx_distance_ly']} años luz")
+                extra_txt = ("; " + ", ".join(extras)) if extras else ""
+                fg_txt = (" " + res["foreground_star_caveat"]) if res.get("foreground_star_caveat") else ""
+                body = f"{p_ans}Bajo la mira (sep. {c0['sep_arcsec']}″) figura {c0['main_id']}{aliases_txt}, catalogado como {c0['otype_label']}{extra_txt} en {c0['catalog']}. Sin coincidencias en el catálogo ATNF de púlsares (B/psr/psr) en {atnf_r:.0f}″.{fg_txt}"
             elif verdict == "no_direct_match_field_candidates":
                 c_list = "; ".join(f"{c['main_id']} ({c['otype_label']}, a {c['sep_arcsec']}″)" for c in res["field_candidates"][:3])
                 body = f"No hay ningún objeto catalogado exactamente bajo la mira (tolerancia {res['crosshair_tolerance_arcsec']:.0f}″) ni púlsares en ATNF B/psr/psr (radio {atnf_r:.0f}″). Candidatos más cercanos en el campo: {c_list}."
@@ -1827,7 +1839,9 @@ class ToolRegistry:
             vp = _get_session_viewport(ctx) or {}
             ks = vp.get("kronox_state") or {}
             astro_ctx = getattr(session, "active_astro_context", None) or {}
-            # Prioridad E: NO usar [110, 110] en silencio si el usuario pidió "esta fuente" sin selección real
+            mode = str(args.get("mode") or "similarity").strip().lower()
+            subspace = str(args.get("subspace") or "all").strip().lower()
+            k_clusters = int(args.get("k_clusters") or 6)
             seed = None
             if args.get("seed_x") is not None and args.get("seed_y") is not None:
                 seed = [int(args["seed_x"]), int(args["seed_y"])]
@@ -1837,6 +1851,8 @@ class ToolRegistry:
                 seed = [int(round(ks["apA"]["x"])), int(round(ks["apA"]["y"]))]
             elif astro_ctx.get("kronox_seed"):
                 seed = list(astro_ctx["kronox_seed"])
+            elif mode in {"knn", "surprise", "pca_rgb"} or args.get("allow_center_seed"):
+                seed = [110, 110]
             if seed is None:
                 return {
                     "ok": False,
@@ -1845,17 +1861,67 @@ class ToolRegistry:
             sx, sy = int(seed[0]), int(seed[1])
             thr = float(args.get("threshold") if args.get("threshold") is not None else astro_ctx.get("kronox_threshold", ks.get("threshold", 0.72)))
             op = float(args.get("opacity") if args.get("opacity") is not None else astro_ctx.get("kronox_opacity", ks.get("opacity", 0.72)))
-            res = await asyncio.to_thread(run_e1_similarity, seed_x=sx, seed_y=sy, threshold=thr, opacity=op)
+            res = await asyncio.to_thread(
+                run_e1_similarity,
+                seed_x=sx, seed_y=sy, threshold=thr, opacity=op,
+                subspace=subspace, mode=mode, k_clusters=k_clusters,
+            )
             if not res.get("ok"):
-                return {"ok": False, "summary": res.get("error", "Error ejecutando similitud E1."), "data": res}
+                return {"ok": False, "summary": res.get("error", "Error ejecutando motor latente E1."), "data": res}
             if session is not None:
                 session.active_astro_context = {**astro_ctx, "kronox_active": True, "kronox_seed": [sx, sy], "kronox_threshold": thr, "kronox_opacity": op, "last_e1": res}
-            cache_note = "reutilizando el mapa de similitud en caché sin re-inferencia" if res.get("reused_cached_map") else "calculando similitud coseno L2 en 64D"
+            if mode == "knn":
+                summ = f"Segmentación K-NN ({res['k_clusters']} clases) en {res['subspace_label']} completada ({res['elapsed_ms']} ms)."
+            elif mode == "surprise":
+                summ = f"Mapa de sorpresa/anomalía en {res['subspace_label']} calculado ({res['anomalous_pixels_ge_3z']} píxeles ≥ 3σ, {res['elapsed_ms']} ms). {res.get('method_note', '')}"
+            elif mode == "pca_rgb":
+                summ = f"Proyección PCA RGB sobre {res['subspace_label']} completada ({res['elapsed_ms']} ms)."
+            else:
+                cache_note = "reutilizando el mapa de similitud en caché sin re-inferencia" if res.get("reused_cached_map") else f"calculando similitud coseno L2 en {res['subspace_label']}"
+                summ = f"Similitud E1 actualizada en semilla ({sx}, {sy}) [AR {res['seed']['ra_deg']}°, Dec {res['seed']['dec_deg']}°], umbral {thr:.2f}, opacidad {op:.2f} ({cache_note}, {res['elapsed_ms']} ms): {res['matched_pixels']} píxeles coincidentes en {res['connected_regions_count']} regiones conexas ({res['matched_area_arcsec2']} arcsec²)."
             return {
                 "ok": True,
-                "summary": f"Similitud E1 actualizada en semilla ({sx}, {sy}), umbral {thr:.2f}, opacidad {op:.2f} ({cache_note}, {res['elapsed_ms']} ms): {res['connected_regions_count']} regiones conexas ({res['matched_area_arcsec2']} arcsec²).",
+                "summary": summ,
                 "data": res,
                 "ui_events": [{"action": "astro_view", "view": "kronox_e1", "data": res, "open_lab": True}, {"action": "mode", "mode": "lab"}],
+            }
+
+        async def astro_kronox_auto_analyze(args, ctx):
+            session = ctx.get("session")
+            vp = _get_session_viewport(ctx) or {}
+            ks = vp.get("kronox_state") or {}
+            astro_ctx = getattr(session, "active_astro_context", None) or {}
+            sx = args.get("x")
+            sy = args.get("y")
+            if sx is None or sy is None:
+                if isinstance(ks.get("seed"), (list, tuple)) and len(ks["seed"]) == 2:
+                    sx, sy = int(ks["seed"][0]), int(ks["seed"][1])
+                elif astro_ctx.get("kronox_seed"):
+                    sx, sy = int(astro_ctx["kronox_seed"][0]), int(astro_ctx["kronox_seed"][1])
+                else:
+                    sx, sy = 110, 110
+            thr = float(args.get("threshold") or 0.80)
+            sub = str(args.get("subspace") or "all").strip().lower()
+            res = await asyncio.to_thread(analyze_kronox_region_auto, x=int(sx), y=int(sy), threshold=thr, subspace=sub)
+            if not res.get("ok"):
+                return {"ok": False, "summary": res.get("error", "No se pudo analizar la región."), "data": res}
+            if session is not None:
+                session.active_astro_context = {**astro_ctx, "kronox_active": True, "kronox_seed": [int(sx), int(sy)], "last_e1": res["e1"], "last_spectrum": res["spectrum"], "last_photometry": res["photometry"]}
+            return {
+                "ok": True,
+                "summary": res["summary"],
+                "data": res,
+                "ui_events": [{"action": "astro_view", "view": "kronox_e1", "data": res["e1"], "open_lab": True}, {"action": "mode", "mode": "lab"}],
+            }
+
+        async def astro_kronox_benchmark(args, ctx):
+            res = await asyncio.to_thread(benchmark_kronox_autoencoder, sample_size=int(args.get("sample_size") or 500))
+            if not res.get("ok"):
+                return {"ok": False, "summary": res.get("error", "No se pudo ejecutar la auditoría del autoencoder."), "data": res}
+            return {
+                "ok": True,
+                "summary": res["objective_verdict"],
+                "data": res,
             }
 
         async def astro_kronox_e2(args, ctx):
@@ -2469,10 +2535,14 @@ class ToolRegistry:
                      {"type": "object", "properties": {"format": {"type": "string"}}}, astro_export_report, family="astronomy", timeout_s=14.0),
             ToolSpec("astro.kronox_open", "Abre la mesa científica Kronox (cubo SPHEREx 102 ch, compositor RGB, E1, E2, fotometría WCS y exportación).", "reversible",
                      {"type": "object", "properties": {}}, astro_kronox_open, family="astronomy", timeout_s=20.0),
-            ToolSpec("astro.kronox_e1", "Ejecuta o re-umbraliza similitud latente E1 en 64D sobre la semilla seleccionada (reutilizando caché al cambiar umbral u opacidad).", "reversible",
-                     {"type": "object", "properties": {"seed_x": {"type": "integer"}, "seed_y": {"type": "integer"}, "threshold": {"type": "number"}, "opacity": {"type": "number"}}}, astro_kronox_e1, family="astronomy", timeout_s=16.0),
-            ToolSpec("astro.kronox_e2", "Ejecuta análisis temporal E2 multi-época (diferencias, mapa de significancia y curva de luz).", "reversible",
-                     {"type": "object", "properties": {"detector": {"type": "string"}}}, astro_kronox_e2, family="astronomy", timeout_s=20.0),
+            ToolSpec("astro.kronox_e1", "Ejecuta o re-umbraliza el motor latente Kronox E1 en 64D o subespacios (all/sed/morf/flux) y modos (similarity, knn, surprise, pca_rgb).", "reversible",
+                     {"type": "object", "properties": {"seed_x": {"type": "integer"}, "seed_y": {"type": "integer"}, "threshold": {"type": "number"}, "opacity": {"type": "number"}, "subspace": {"type": "string"}, "mode": {"type": "string"}, "k_clusters": {"type": "integer"}, "allow_center_seed": {"type": "boolean"}}}, astro_kronox_e1, family="astronomy", timeout_s=18.0),
+            ToolSpec("astro.kronox_auto_analyze", "Analiza automáticamente una región del cubo SPHEREx (similitud coseno E1, espectro medio, 10 posiciones λ de referencia, fotometría WCS y sorpresa).", "reversible",
+                     {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "threshold": {"type": "number"}, "subspace": {"type": "string"}}}, astro_kronox_auto_analyze, family="astronomy", timeout_s=20.0),
+            ToolSpec("astro.kronox_benchmark", "Ejecuta la auditoría cuantitativa objetiva comparando el autoencoder Kronox float16 recuperado contra PCA lineal y similitud coseno directa.", "reversible",
+                     {"type": "object", "properties": {"sample_size": {"type": "integer"}}}, astro_kronox_benchmark, family="astronomy", timeout_s=18.0),
+            ToolSpec("astro.kronox_e2", "Ejecuta análisis temporal E2 multi-época (modos A/B/C, diferencias, mapa de significancia y curva de luz).", "reversible",
+                     {"type": "object", "properties": {"detector": {"type": "string"}, "mode": {"type": "string"}}}, astro_kronox_e2, family="astronomy", timeout_s=20.0),
             ToolSpec("astro.kronox_sources", "Detecta y desambigua fuentes puntuales/extendidas con WCS en el cubo SPHEREx.", "reversible",
                      {"type": "object", "properties": {"band_index": {"type": "integer"}, "x": {"type": "number"}, "y": {"type": "number"}}}, astro_kronox_sources, family="astronomy", timeout_s=16.0),
             ToolSpec("astro.kronox_compare", "Compara fotométricamente dos aperturas WCS y extrae sus espectros SPHEREx calibrados.", "reversible",
@@ -2719,8 +2789,19 @@ class ToolRegistry:
             # Identificación real en SIMBAD + ATNF B/psr/psr ("¿lo que está en la mira es un púlsar?", "¿y aquí?")
             elif re.search(r"\b(?:es\s+un\s+pulsar|en\s+lo\s+que\s+estoy\s+situado.*pulsar|lo\s+que\s+esta\s+en\s+la\s+mira.*pulsar|hay\s+un\s+pulsar\s+(?:aqui|aca|en\s+la\s+mira))\b", q):
                 plan.append(("astro.identify_at_position", {"check_pulsar": True}))
-            elif re.search(r"^(?:y\s+(?:aqui|aca)|que\s+(?:hay|estoy\s+viendo|objeto\s+hay)\s+(?:aqui|aca|en\s+la\s+mira|donde\s+estoy)|identifica\w*\s+(?:este\s+objeto|esta\s+fuente|lo\s+que\s+esta\s+en\s+la\s+mira))$", q):
+            elif re.search(r"^(?:y\s+(?:aqui|aca)|que\s+(?:hay|estoy\s+viendo|objeto\s+hay|estrella\s+(?:es|estoy\s+viendo))\s*(?:aqui|aca|en\s+la\s+mira|donde\s+estoy)?|identifica\w*\s+(?:este\s+objeto|esta\s+fuente|esta\s+estrella|lo\s+que\s+esta\s+en\s+la\s+mira))$", q):
                 plan.append(("astro.identify_at_position", {"check_pulsar": False}))
+            elif re.search(r"\b(?:busca\w*|encuentra\w*|muestra\w*)\b.*\bpixeles\b.*\bsimilitud\s+coseno\b.*?(?:superior|mayor|>=?)\s*(?:a\s+)?(0[.,]\d+)\b", q):
+                m_cos = re.search(r"(0[.,]\d+)", q)
+                plan.append(("astro.kronox_e1", {"threshold": float(m_cos.group(1).replace(",", ".")), "mode": "similarity", "allow_center_seed": True}))
+            elif re.search(r"\b(?:analiza\w*\s+automaticamente\s+esta\s+region|analisis\s+automatico\s+de\s+esta\s+region)\b", q):
+                plan.append(("astro.kronox_auto_analyze", {}))
+            elif re.search(r"\b(?:audita\w*|compara\w*|evalua\w*)\b.*\bautoencoder\b.*\bpca\b", q):
+                plan.append(("astro.kronox_benchmark", {}))
+            elif re.search(r"\b(?:cambia\w*|pasa\w*|pon\w*|muestra\w*)\b.*\b(?:relevamiento|survey|capa\s+base|banda)\b.*\b(2mass|allwise|wise|dss2|optico|spherex)\b", q):
+                m_sv = re.search(r"\b(2mass|allwise|wise|dss2|optico|spherex)\b", q)
+                sv_map = {"2mass": "P/2MASS/color", "allwise": "P/allWISE/color", "wise": "P/allWISE/color", "dss2": "P/DSS2/color", "optico": "P/DSS2/color", "spherex": "P/SPHEREx/color"}
+                plan.append(("astro.aladin_control", {"command": "survey", "survey": sv_map[m_sv.group(1)]}))
             elif re.search(r"\b(?:marca\w*|fija\w*)\s+(?:el\s+|al\s+|ese\s+)?candidato(?:\s+(\d+))?\b", q):
                 mc = re.search(r"candidato\s+(\d+)", q)
                 plan.append(("astro.mark_candidate", {"index": int(mc.group(1)) if mc else 1}))

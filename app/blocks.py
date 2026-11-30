@@ -511,9 +511,12 @@ def extract_complete_vocal_prefix(buf: str, *, min_chars: int = 180) -> tuple[st
             return prefix, tail
 
     # 2. Si superamos el umbral mínimo, cortar ÚNICAMENTE tras fin de oración completo
-    #    seguido de espacio/salto de línea (nunca en mitad de palabra ni en decimales 3.14).
+    #    seguido de espacio/salto de línea (nunca en mitad de palabra, abreviatura ni decimales 3.14).
     if len(buf) >= min_chars:
-        sent_matches = list(re.finditer(r"(?<!\d)[.!?](?:[\"'»)\]]*)\s+", buf))
+        sent_matches = [
+            m for m in re.finditer(r"(?<!\d)[.!?](?:[\"'»)\]]*)\s+", buf)
+            if not re.search(r"\b(?:Dr|Dra|Sr|Sra|Prof|Prog|Fig|Ref|ej|p\. ej|etc|vs|aprox|min|seg|obs|cat|vol|no)\.$", buf[:m.start() + 1], re.I)
+        ]
         if sent_matches:
             last_sent = sent_matches[-1]
             prefix = buf[:last_sent.end()].strip()
@@ -542,8 +545,11 @@ def split_vocal_units(speech_text: str, *, max_chars: int = 380) -> list[str]:
     clean = _normalize_vocal_orthography(speech_text)
     if not clean:
         return []
-    # Dividir por fronteras de oración reales (. ! ?) sin partir decimales ni abreviaturas comunes
-    raw_sentences = re.split(r"(?<=[.!?])\s+(?=[A-ZÀ-ÖØ-Þ¿¡0-9«\"'(])", clean)
+    # Dividir por fronteras de oración reales (. ! ?) sin partir decimales, coordenadas ni abreviaturas comunes
+    raw_sentences = re.split(
+        r"(?<!\bDr)(?<!\bProg)(?<!\bFig)(?<!\bRef)(?<!\bej)(?<!\bvs)(?<!\betc)(?<!\d)(?<=[.!?])\s+(?=[A-ZÀ-ÖØ-Þ¿¡0-9«\"'(])",
+        clean,
+    )
     units: list[str] = []
     current = ""
 

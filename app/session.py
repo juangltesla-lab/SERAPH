@@ -37,8 +37,10 @@ from .cognitive import (
     parse_voice_command,
     reformulate_speech_segment,
 )
+from .cognitive.capabilities import build_capability_prompt_block
 from .cognitive.math_repr import represent
 from .cognitive.pedagogy import classify_pedagogy
+from .cognitive.task_orchestrator import execute_task_plan, plan_composite_task
 from .cognitive.validation import audit_llm_response
 from .cognitive.verbal import validate_speech_text
 from .config import Fault
@@ -628,6 +630,101 @@ class Session:
         await self.send("done")
         return True
 
+    async def execute_composite_plan(self, task_plan, question: str, speak: bool):
+        """Ejecuta un plan de subtareas con dependencias (PENDING→RUNNING→COMPLETED/FAILED) y sintetiza resultados reales."""
+        my_gen = self.generation
+        await self.emit_state("procesando", science_active=True, layer="orquestacion_tareas")
+        self.active_task_plan = task_plan
+
+        async def _on_status(status_dict: dict):
+            if self.generation == my_gen:
+                await self.send("task_status", task_status=status_dict)
+
+        async def _on_ui(events: list[dict]):
+            if self.generation == my_gen:
+                await self._dispatch_ui_events(events)
+
+        records = await execute_task_plan(
+            task_plan,
+            tool_registry,
+            self._tool_ctx(),
+            is_cancelled=lambda: self.generation != my_gen,
+            on_status=_on_status,
+            on_ui_events=_on_ui,
+        )
+        if self.generation != my_gen or task_plan.cancelled:
+            return
+
+        evidence_lines = [
+            f"- [{r['status']}] {r['title']} ({r['tool']}, exec={r['execution_id']}): {r['summary'] or r['error']}"
+            for r in records
+        ]
+        cap_ctx = build_capability_prompt_block(session=self, tool_registry=tool_registry)
+        synth_prompt = (
+            f"Solicitud compuesta del usuario: {question}\n\n"
+            f"[Plan ejecutado ({task_plan.overall_status}, {task_plan.to_dict()['completed']}/{len(task_plan.subtasks)} completadas)]:\n"
+            + "\n".join(evidence_lines)
+            + "\n\nElabora una respuesta científica completa y rigurosa que cubra TODAS las etapas pedidas por el usuario, "
+            "basándote EXCLUSIVAMENTE en los resultados reales anteriores. Indica explícitamente qué se ejecutó correctamente, "
+            "qué datos faltan o qué servicio falló (sin inventar espectros ni coordenadas)."
+        )
+
+        # Intentar síntesis con el motor cognitivo activo (conservando todos los resultados si falla el LLM)
+        synthesized = ""
+        try:
+            use_gemini, _ = cognitive_router.should_use_gemini(profile=self.profile, privacy_local_only=self.privacy_local_only)
+            context, learning = await self.orchestrator.memory.load_context(query=question, for_external_cloud=use_gemini)
+            ped_plan = classify_pedagogy(question, learning)
+            recent = self.orchestrator.memory.recent_history()
+            toks: list[str] = []
+            async for ch in self.orchestrator.reasoning.stream_events(
+                synth_prompt,
+                context,
+                recent,
+                ped_plan,
+                tool_declarations=None,
+                privacy_local_only=self.privacy_local_only,
+                turn=self.turn,
+                capability_context=cap_ctx,
+            ):
+                if self.generation != my_gen:
+                    return
+                if ch.kind == "token" and ch.text:
+                    toks.append(ch.text)
+            synthesized = _close_dangling_math("".join(toks).strip())
+        except Exception:
+            synthesized = ""
+
+        if not synthesized:
+            synthesized = "\n".join(
+                f"• {r['title']} ({r['status']}): {r['summary'] or r['error']}" for r in records
+            )
+
+        clean_display, _ = strip_internal_cues(synthesized)
+        clean_speech, _ = validate_speech_text(clean_display)
+        await self.send("subtitle", text=clean_speech)
+        await self.send(
+            "tool_result",
+            results=[r for r in records],
+            summary=clean_display,
+            task_status=task_plan.to_dict(),
+        )
+        try:
+            self.orchestrator.memory.record_turn(question, clean_display)
+            self._persist_conversation_turn(question, clean_display, topic="observatorio")
+        except Exception:
+            pass
+        await self.emit_engine_statuses()
+
+        if speak and clean_speech and self.generation == my_gen:
+            queue = asyncio.Queue()
+            queue.put_nowait({"id": f"{self.turn}-comp", "spoken": clean_speech, "brief": clean_speech, "warning": ""})
+            queue.put_nowait(None)
+            await self.speak_steps(queue, self.turn, True)
+        if self.generation == my_gen:
+            await self.emit_state("listo")
+            await self.send("done", task_status=task_plan.to_dict())
+
     async def execute_autonomous_plan(self, plan: list[tuple[str, dict]], question: str, speak: bool):
         await self.emit_state("procesando", layer="autonomia_herramientas")
         summaries: list[str] = []
@@ -689,6 +786,12 @@ class Session:
             voice_cmd = parse_voice_command(text)
             if voice_cmd is not None:
                 await self.execute_voice_command(voice_cmd, speak=speak)
+                return
+
+            # Orquestador de solicitudes compuestas multi-etapa (Sección 3): nunca abandonar tras la 1ª herramienta
+            composite_plan = plan_composite_task(text, turn_id=self.turn, session=self)
+            if composite_plan is not None:
+                await self.execute_composite_plan(composite_plan, text, speak=speak)
                 return
 
             local_plan = tool_registry.match_local_autonomous_plan(text)
@@ -919,6 +1022,7 @@ class Session:
                     if self.temporal is not None
                     else ""
                 )
+                capability_ctx = build_capability_prompt_block(session=self, tool_registry=tool_registry)
                 with timing(self.turn, "modelo_texto"):
                     tool_decls = tool_registry.declarations_for_query(text)
                     async for chunk in self.orchestrator.reasoning.stream_events(
@@ -930,6 +1034,7 @@ class Session:
                         privacy_local_only=self.privacy_local_only,
                         turn=self.turn,
                         temporal_context=temporal_ctx,
+                        capability_context=capability_ctx,
                     ):
                         if chunk.kind == "notice":
                             await self.emit_system_notice(chunk.text, level=chunk.level, code="cognitive_notice")
@@ -1097,40 +1202,76 @@ class Session:
 
                 full_raw_text = _close_dangling_math("".join(full_raw_tokens).strip())
 
-                # VIAJE DE IDA Y VUELTA COMPLETO DE HERRAMIENTAS (Prioridad B):
-                # Si Gemini invocó herramientas y no sintetizó una respuesta final con sus datos,
-                # devolver los resultados REALES al razonamiento dentro del mismo turno.
-                if executed_tool_records and not full_raw_text:
-                    tool_evidence_lines = [
-                        f"- {tr['tool']} (ok={tr['ok']}): {tr['summary']}"
-                        for tr in executed_tool_records
-                    ]
-                    followup_prompt = (
-                        f"Pregunta original del usuario: {text}\n\n"
-                        f"[Resultados REALES de herramientas ejecutadas en este turno]:\n"
-                        + "\n".join(tool_evidence_lines)
-                        + "\n\nResponde al usuario con rigor científico basándote EXCLUSIVAMENTE en estos resultados reales. "
-                        "No inventes datos ni afirmes haber consultado fuentes adicionales."
-                    )
-                    synth_tokens: list[str] = []
-                    try:
-                        async for ch2 in self.orchestrator.reasoning.stream_events(
-                            followup_prompt,
-                            context,
-                            recent,
-                            plan,
-                            tool_declarations=None,
-                            privacy_local_only=self.privacy_local_only,
-                            turn=self.turn,
-                            temporal_context=temporal_ctx,
-                        ):
-                            if ch2.kind == "token" and ch2.text:
-                                synth_tokens.append(ch2.text)
-                    except Exception:
-                        synth_tokens = []
-                    synthesized = _close_dangling_math("".join(synth_tokens).strip())
-                    full_raw_text = synthesized or " ".join(executed_summaries)
-                    if speak and full_raw_text:
+                # BUCLE MULTI-RONDA DE HERRAMIENTAS (Sección 3 — evita abandono tras 1ª llamada o preámbulo parcial):
+                # Incluso si Gemini emitió un preámbulo («Primero vamos a centrar Aladin Lite…») junto a una tool_call,
+                # devolvemos los resultados REALES al razonamiento y permitimos encadenar herramientas hasta completar la solicitud.
+                if executed_tool_records:
+                    round_records = list(executed_tool_records)
+                    for round_idx in range(1, 4):
+                        tool_evidence_lines = [
+                            f"- {tr['tool']} (ok={tr['ok']}): {tr['summary']}"
+                            for tr in round_records
+                        ]
+                        allow_more_tools = tool_decls if round_idx < 3 else None
+                        followup_prompt = (
+                            f"Solicitud original del usuario: {text}\n\n"
+                            + (f"Tu avance previo fue: {full_raw_text}\n\n" if full_raw_text else "")
+                            + "[Resultados REALES de herramientas ya ejecutadas en este turno]:\n"
+                            + "\n".join(tool_evidence_lines)
+                            + "\n\nContinúa hasta completar TODAS las partes de la solicitud del usuario. "
+                            + ("Si falta alguna etapa (p. ej. consultar MAST/IRSA, identificar objeto o analizar espectro), invoca ahora la herramienta correspondiente. " if allow_more_tools else "")
+                            + "Si ya tienes todos los datos necesarios, redacta la explicación científica final completa basándote EXCLUSIVAMENTE en estos resultados reales. "
+                            "Nunca afirmes haber ejecutado acciones que no figuran arriba ni inventes datos."
+                        )
+                        synth_tokens: list[str] = []
+                        new_calls_in_round: list[dict] = []
+                        try:
+                            async for ch2 in self.orchestrator.reasoning.stream_events(
+                                followup_prompt,
+                                context,
+                                recent,
+                                plan,
+                                tool_declarations=allow_more_tools,
+                                privacy_local_only=self.privacy_local_only,
+                                turn=self.turn,
+                                temporal_context=temporal_ctx,
+                                capability_context=capability_ctx,
+                            ):
+                                if ch2.kind == "tool_call":
+                                    fc_index += 1
+                                    res2 = await tool_registry.execute(
+                                        ch2.tool_name,
+                                        ch2.tool_args,
+                                        self._tool_ctx(),
+                                        execution_id=f"{self.turn}-fc-{fc_index}",
+                                    )
+                                    if res2.get("ok"):
+                                        executed_tools_in_turn.append(res2.get("tool") or ch2.tool_name)
+                                    rec2 = {
+                                        "tool": res2.get("tool") or ch2.tool_name,
+                                        "ok": bool(res2.get("ok")),
+                                        "summary": res2.get("summary") or res2.get("error", ""),
+                                        "data": res2.get("data", {}),
+                                    }
+                                    round_records.append(rec2)
+                                    executed_tool_records.append(rec2)
+                                    new_calls_in_round.append(rec2)
+                                    await self._dispatch_ui_events(res2.get("ui_events", []))
+                                    if res2.get("summary"):
+                                        executed_summaries.append(res2["summary"])
+                                elif ch2.kind == "token" and ch2.text:
+                                    synth_tokens.append(ch2.text)
+                        except Exception:
+                            synth_tokens = []
+                        synthesized = _close_dangling_math("".join(synth_tokens).strip())
+                        if synthesized:
+                            full_raw_text = synthesized
+                        if not new_calls_in_round:
+                            break
+
+                    if not full_raw_text:
+                        full_raw_text = " ".join(executed_summaries)
+                    if speak and full_raw_text and not streamed_voz_live and speech_chunk_idx == 0:
                         sp_clean, _ = strip_internal_cues(full_raw_text)
                         queue.put_nowait({
                             "id": f"{self.turn}-1",

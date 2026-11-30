@@ -858,7 +858,11 @@ def _latex_to_spanish_impl(latex: str, unknown_out: list[str] | None = None) -> 
             word = m_word.group(0)
             i += len(word)
             if len(word) == 1:
-                out.append(_speak_symbol(word, solo=True))
+                # Preservar conjunciones/preposiciones en español introducidas por preprocesadores (ej. "mu y nu", "tiende a")
+                if word in ("y", "o", "a", "e") and out and len(out[-1]) > 1 and out[-1].isalpha():
+                    out.append(word)
+                else:
+                    out.append(_speak_symbol(word, solo=True))
             elif word.lower() in FUNC_NAMES:
                 out.append(FUNC_NAMES[word.lower()] + " de")
             else:
@@ -1146,6 +1150,9 @@ def validate_speech_text(
 
     # 8. Normalización lingüística contextual para ciencia, matemáticas, símbolos griegos y programación
     repaired = _normalize_scientific_and_contextual_prose(repaired, lang=lang)
+    if lang == "es" and context_mode != "code":
+        from .scientific_normalizer import normalize_scientific_spanish
+        repaired = normalize_scientific_spanish(repaired, context=context_mode)
 
     # 9. Reformulación selectiva si persiste algún artefacto prohibido
     if has_forbidden_speech_artifacts(repaired):

@@ -1,13 +1,33 @@
 const fs = require("node:fs");
-const katex = require("katex");
+const os = require("node:os");
+const path = require("node:path");
+
+function loadKatex() {
+  try {
+    return require("katex");
+  } catch {}
+  const candidates = [
+    path.join(process.env.LOCALAPPDATA || "", "Seraph-PC", "runtime-v1", "js", "node_modules", "katex"),
+    path.join(os.homedir(), ".local", "share", "seraph", "js", "node_modules", "katex"),
+    path.join(__dirname, "..", "node_modules", "katex"),
+  ];
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) {
+      return require(c);
+    }
+  }
+  throw new Error("katex_not_found");
+}
+
+const katex = loadKatex();
 
 function mathml(latex, displayMode = false) {
   const rendered = katex.renderToString(latex, {
     displayMode,
     output: "mathml",
     trust: false,
-    strict: "error",
-    maxExpand: 600,
+    strict: "ignore",
+    maxExpand: 800,
   });
   return rendered.match(/<math\b[\s\S]*<\/math>/)[0];
 }

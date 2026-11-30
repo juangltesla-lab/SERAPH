@@ -34,11 +34,15 @@ import numpy as np
 
 from .. import config
 from ..telemetry import record
+from .capabilities import report_service_status
 
-# Endpoints oficiales verificados
+# Endpoints oficiales verificados (priorizando espejos estables CfA Harvard + IRSA + STScI)
 SESAME_ENDPOINTS = (
+    "https://vizier.cfa.harvard.edu/viz-bin/nph-sesame/-oxp/SNV",
+    "https://cdsweb.u-strasbg.fr/cgi-bin/nph-sesame/-oxp/SNV",
     "https://cds.unistra.fr/cgi-bin/nph-sesame/-oxp/SNV",
 )
+NED_LOOKUP_URL = "https://ned.ipac.caltech.edu/srs/ObjectLookup"
 SIMBAD_TAP_SYNC = "https://simbad.cfa.harvard.edu/simbad/sim-tap/sync"
 SIMBAD_TAP_ENDPOINTS = (
     "https://simbad.cfa.harvard.edu/simbad/sim-tap/sync",
@@ -267,6 +271,48 @@ SPANISH_ASTRO_ALIASES: dict[str, str] = {
     "tarantula": "30 Dor",
     "nebulosa de la tarantula": "30 Dor",
     "nebulosa de la tarántula": "30 Dor",
+    "nu andromedae": "nu And",
+    "nu de andromeda": "nu And",
+    "nu de andrómeda": "nu And",
+    "galaxia del molinete": "M101",
+    "molinete": "M101",
+    "nebulosa cabeza de caballo": "Horsehead Nebula",
+    "cabeza de caballo": "Horsehead Nebula",
+    "nebulosa del velo": "Veil Nebula",
+    "omega centauri": "NGC 5139",
+    "cumulo de hercules": "M13",
+    "cúmulo de hércules": "M13",
+    "nebulosa de la laguna": "M8",
+    "nebulosa trifida": "M20",
+    "nebulosa trífida": "M20",
+    "nebulosa roseta": "NGC 2237",
+    "nebulosa norteamerica": "NGC 7000",
+    "nebulosa norteamérica": "NGC 7000",
+    "galaxia del triangulo": "M33",
+    "galaxia del triángulo": "M33",
+    "galaxia de bode": "M81",
+    "estrella polar": "Polaris",
+    "alfa centauri": "Alpha Cen",
+    "altair": "Altair",
+    "deneb": "Deneb",
+    "rigel": "Rigel",
+    "aldebaran": "Aldebaran",
+    "aldebarán": "Aldebaran",
+    "antares": "Antares",
+    "arturo": "Arcturus",
+    "canopus": "Canopus",
+    "fomalhaut": "Fomalhaut",
+    "espiga": "Spica",
+    "capella": "Capella",
+    "procion": "Procyon",
+    "proción": "Procyon",
+}
+
+# Pares ópticos simultáneos de detectores SPHEREx (divisor dicroico: 2 campos de visión simultáneos)
+SPHEREX_DETECTOR_PAIRS: dict[str, list[int]] = {
+    "D1+D4": [1, 4],
+    "D2+D5": [2, 5],
+    "D3+D6": [3, 6],
 }
 
 # Detectores LVF oficiales de SPHEREx (6 detectores, 0.75 - 5.00 µm, 102 canales espectrales totales)
@@ -668,7 +714,7 @@ async def resolve_astronomical_object(
     async def _fetch_sesame() -> dict[str, Any]:
         t0 = time.perf_counter()
         last_err = ""
-        budget_deadline = t0 + 7.5
+        budget_deadline = t0 + 12.0
         for endpoint in SESAME_ENDPOINTS:
             rem = budget_deadline - time.perf_counter()
             if rem <= 0.4:
@@ -677,7 +723,7 @@ async def resolve_astronomical_object(
             url = f"{endpoint}?{urllib.parse.quote(canonical_q)}"
             try:
                 _CACHE_STATS["network_calls"] += 1
-                resp = await http.get(url, timeout=min(6.0, rem), follow_redirects=True)
+                resp = await http.get(url, timeout=min(5.0, rem), follow_redirects=True)
                 if resp.status_code != 200:
                     last_err = f"HTTP {resp.status_code}"
                     continue
@@ -727,30 +773,191 @@ async def resolve_astronomical_object(
                         ),
                     }
                     _cache_put(cache_key, out)
+                    report_service_status("sesame_cds", True, best["canonical_name"])
                     record("astro", "astro_query", (time.perf_counter() - t0) * 1000, "ok", f"sesame:{best['canonical_name']}")
                     return out
                 last_err = f"Objeto «{q_raw}» no encontrado en SIMBAD/NED/VizieR."
-                # Resultado vacío válido (no error de red)
-                not_found_out = {
-                    "ok": False,
-                    "status": "not_found",
-                    "empty": True,
-                    "query": q_raw,
-                    "error": last_err,
-                    "cached": False,
-                }
-                _cache_put(cache_key, not_found_out, ttl_s=_EMPTY_CACHE_TTL_S)
-                record("astro", "astro_query", (time.perf_counter() - t0) * 1000, "empty", f"sesame_not_found:{canonical_q}")
-                return not_found_out
+                # Antes de declarar no encontrado, intentar respaldo NED (extragaláctico) y SIMBAD TAP
+                break
             except Exception as exc:
                 last_err = f"{type(exc).__name__}: {str(exc)[:120]}"
 
+        # Respaldo 0: STScI MAST Name Lookup (rápido y estable incluso si CDS/CfA limita tasa)
+        try:
+            mast_req = {"service": "Mast.Name.Lookup", "params": {"input": canonical_q, "format": "json"}}
+            mr = await http.post(
+                MAST_INVOKE_URL,
+                data={"request": json.dumps(mast_req)},
+                timeout=5.5,
+                follow_redirects=True,
+            )
+            if mr.status_code == 200:
+                mj = mr.json()
+                rcoords = mj.get("resolvedCoordinate") or []
+                if rcoords and rcoords[0].get("ra") is not None and rcoords[0].get("decl") is not None:
+                    c0 = rcoords[0]
+                    ra_v = float(c0["ra"])
+                    dec_v = float(c0["decl"])
+                    cname = str(c0.get("canonicalName") or canonical_q)
+                    otype = str(c0.get("objectType") or "")
+                    out = {
+                        "ok": True,
+                        "query": q_raw,
+                        "resolved_query": canonical_q,
+                        "canonical_name": cname,
+                        "ra_deg": round(ra_v, 6),
+                        "dec_deg": round(dec_v, 6),
+                        "otype": otype,
+                        "object_type": otype,
+                        "aliases": [],
+                        "resolver": f"STScI MAST Name.Lookup ({c0.get('resolver', 'SIMBAD/NED')})",
+                        "alternatives": [],
+                        "is_subregion": False,
+                        "cached": False,
+                        "provenance": _make_provenance(
+                            object_name=cname,
+                            mission="STScI MAST",
+                            dataset="Mast.Name.Lookup",
+                            ra_deg=ra_v,
+                            dec_deg=dec_v,
+                            source_url=MAST_INVOKE_URL,
+                            reference="STScI MAST Name Resolver",
+                            data_category="observational_catalog",
+                        ),
+                    }
+                    _cache_put(cache_key, out)
+                    report_service_status("mast_stsci", True, f"resolve:{cname}")
+                    record("astro", "astro_query", (time.perf_counter() - t0) * 1000, "ok", f"mast_resolve:{cname}")
+                    return out
+        except Exception as exc:
+            last_err = f"{last_err}; MAST-Name: {type(exc).__name__}"
+
+        # Respaldo 1: NASA/IPAC NED ObjectLookup (útil si Sesame cae o para galaxias/grupos)
+        try:
+            ned_resp = await http.get(
+                NED_LOOKUP_URL,
+                params={"name": canonical_q, "of": "json"},
+                timeout=4.5,
+                follow_redirects=True,
+            )
+            if ned_resp.status_code == 200:
+                ned_j = ned_resp.json()
+                pref = (ned_j.get("Preferred") or {})
+                pos = (pref.get("Position") or {})
+                if pos.get("RA") is not None and pos.get("Dec") is not None:
+                    ra_v = float(pos["RA"])
+                    dec_v = float(pos["Dec"])
+                    cname = str(pref.get("Name") or canonical_q)
+                    otype = str((pref.get("ObjectType") or {}).get("Value") or "")
+                    out = {
+                        "ok": True,
+                        "query": q_raw,
+                        "resolved_query": canonical_q,
+                        "canonical_name": cname,
+                        "ra_deg": round(ra_v, 6),
+                        "dec_deg": round(dec_v, 6),
+                        "otype": otype,
+                        "object_type": otype,
+                        "aliases": [],
+                        "resolver": "NASA/IPAC NED ObjectLookup",
+                        "alternatives": [],
+                        "is_subregion": False,
+                        "cached": False,
+                        "provenance": _make_provenance(
+                            object_name=cname,
+                            mission="NASA/IPAC NED",
+                            dataset="NED ObjectLookup",
+                            ra_deg=ra_v,
+                            dec_deg=dec_v,
+                            source_url=str(ned_resp.url),
+                            reference="NASA/IPAC Extragalactic Database",
+                            data_category="observational_catalog",
+                        ),
+                    }
+                    _cache_put(cache_key, out)
+                    report_service_status("ned_ipac", True, cname)
+                    record("astro", "astro_query", (time.perf_counter() - t0) * 1000, "ok", f"ned:{cname}")
+                    return out
+        except Exception as exc:
+            last_err = f"{last_err}; NED: {type(exc).__name__}"
+
+        # Respaldo 2: SIMBAD TAP directo por identificador
+        safe_id = canonical_q.replace("'", "''")
+        sim_adql = (
+            f"SELECT TOP 3 b.main_id, b.otype, b.ra, b.dec "
+            f"FROM basic AS b JOIN ident AS i ON b.oid = i.oidref "
+            f"WHERE i.id = '{safe_id}'"
+        )
+        for ep in SIMBAD_TAP_ENDPOINTS:
+            try:
+                sr = await http.post(
+                    ep,
+                    data={"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "json", "QUERY": sim_adql},
+                    timeout=5.0,
+                    follow_redirects=True,
+                )
+                if sr.status_code == 200:
+                    sj = sr.json()
+                    rows_s = sj.get("data") or []
+                    if rows_s:
+                        cols_s = [c["name"] for c in (sj.get("metadata") or [])]
+                        d0 = dict(zip(cols_s, rows_s[0]))
+                        if d0.get("ra") is not None and d0.get("dec") is not None:
+                            cname = str(d0.get("main_id") or canonical_q).strip()
+                            ra_v, dec_v = float(d0["ra"]), float(d0["dec"])
+                            otype = str(d0.get("otype") or "")
+                            out = {
+                                "ok": True,
+                                "query": q_raw,
+                                "resolved_query": canonical_q,
+                                "canonical_name": cname,
+                                "ra_deg": round(ra_v, 6),
+                                "dec_deg": round(dec_v, 6),
+                                "otype": otype,
+                                "object_type": otype,
+                                "aliases": [],
+                                "resolver": "SIMBAD TAP",
+                                "alternatives": [],
+                                "is_subregion": False,
+                                "cached": False,
+                                "provenance": _make_provenance(
+                                    object_name=cname,
+                                    mission="CDS SIMBAD",
+                                    dataset="SIMBAD TAP ident/basic",
+                                    ra_deg=ra_v,
+                                    dec_deg=dec_v,
+                                    source_url=ep,
+                                    reference="CDS SIMBAD TAP",
+                                    data_category="observational_catalog",
+                                ),
+                            }
+                            _cache_put(cache_key, out)
+                            report_service_status("simbad_tap", True, cname)
+                            record("astro", "astro_query", (time.perf_counter() - t0) * 1000, "ok", f"simbad_tap:{cname}")
+                            return out
+            except Exception:
+                pass
+
+        if "no encontrado" in last_err.lower():
+            not_found_out = {
+                "ok": False,
+                "status": "not_found",
+                "empty": True,
+                "query": q_raw,
+                "error": f"Objeto «{q_raw}» no encontrado en SIMBAD/NED/VizieR.",
+                "cached": False,
+            }
+            _cache_put(cache_key, not_found_out, ttl_s=_EMPTY_CACHE_TTL_S)
+            record("astro", "astro_query", (time.perf_counter() - t0) * 1000, "empty", f"not_found:{canonical_q}")
+            return not_found_out
+
+        report_service_status("sesame_cds", False, last_err[:80])
         record("astro", "astro_query", (time.perf_counter() - t0) * 1000, "error", f"sesame:{last_err}")
         return {
             "ok": False,
             "status": "service_error",
             "query": q_raw,
-            "error": f"No se pudo resolver «{q_raw}» en CDS Sesame: {last_err}",
+            "error": f"No se pudo resolver «{q_raw}» en CDS Sesame / NED / SIMBAD: {last_err}",
         }
 
     return await _coalesced_call(cache_key, _fetch_sesame)
@@ -852,7 +1059,7 @@ async def query_irsa_observations(
     max_records: int = 20,
     object_name: str = "",
     allow_cache: bool = True,
-    total_budget_s: float = 14.0,
+    total_budget_s: float = 22.0,
 ) -> dict[str, Any]:
     """Consulta observaciones reales en NASA/IPAC IRSA vía SIA2 (cache-first, coalescing y presupuesto de tiempo acotado)."""
     rad = max(0.01, min(1.5, float(radius_deg)))
@@ -893,7 +1100,7 @@ async def query_irsa_observations(
             }
             try:
                 _CACHE_STATS["network_calls"] += 1
-                resp = await http.get(IRSA_SIA_URL, params=params, timeout=min(8.0, rem), follow_redirects=True)
+                resp = await http.get(IRSA_SIA_URL, params=params, timeout=min(14.0, rem), follow_redirects=True)
                 if resp.status_code != 200:
                     last_err = f"{col}: HTTP {resp.status_code}"
                     had_service_error = True
@@ -940,6 +1147,19 @@ async def query_irsa_observations(
                 if not observations:
                     last_err = f"{col}: sin registros para detector {detector}"
                     continue
+                is_spx = "spherex" in col.lower()
+                detector_coverage: dict[str, dict[str, Any]] = {}
+                if is_spx:
+                    for det_meta in SPHEREX_DETECTORS:
+                        d_num = int(det_meta["detector"])
+                        d_obs = [o for o in observations if o.get("detector") == d_num]
+                        detector_coverage[f"D{d_num}"] = {
+                            "detector": d_num,
+                            "wave_um": f"{det_meta['wave_min_um']:.2f}–{det_meta['wave_max_um']:.2f} µm",
+                            "resolving_power_R": det_meta["resolving_power"],
+                            "count": len(d_obs),
+                            "status": "DISPONIBLE" if d_obs else "SIN COBERTURA",
+                        }
                 out = {
                     "ok": True,
                     "status": "found",
@@ -947,12 +1167,23 @@ async def query_irsa_observations(
                     "requested_collection": collection,
                     "count": len(observations),
                     "observations": observations[:lim],
-                    "spherex_detectors": SPHEREX_DETECTORS if "spherex" in col.lower() else [],
+                    "spherex_detectors": SPHEREX_DETECTORS if is_spx else [],
+                    "spherex_detector_pairs": SPHEREX_DETECTOR_PAIRS if is_spx else {},
+                    "detector_coverage": detector_coverage,
+                    "temporal_modes_supported": (
+                        {
+                            "mode_a": "Modo A: todas las observaciones disponibles del campo (multidetector / multiépoca)",
+                            "mode_b": "Modo B: detector fijo (D1..D6) a lo largo de múltiples épocas",
+                            "mode_c": "Modo C: canal espectral fijo (1..102) a lo largo de múltiples épocas",
+                        }
+                        if is_spx
+                        else {}
+                    ),
                     "cached": False,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                     "provenance": _make_provenance(
                         object_name=object_name,
-                        mission="SPHEREx" if "spherex" in col.lower() else col.upper(),
+                        mission="SPHEREx" if is_spx else col.upper(),
                         instrument=observations[0].get("instrument", col),
                         dataset=col,
                         ra_deg=ra_deg,
@@ -964,6 +1195,7 @@ async def query_irsa_observations(
                     ),
                 }
                 _cache_put(cache_key, out)
+                report_service_status("irsa_spherex", True, f"{col} n={len(observations)}")
                 record("astro", "astro_query", (time.perf_counter() - t0) * 1000, "ok", f"irsa:{col} n={len(observations)}")
                 return out
             except Exception as exc:
@@ -1938,6 +2170,21 @@ async def query_mast_observations(
                 for x in (image_items if pt_low != "spectrum" else spectrum_items)[:16]
             ]
 
+            # Clasificar productos científicos explícitamente (imagen I2D/DRZ vs espectros X1D/S2D/S3D)
+            product_summary = {
+                "images_i2d_drz": sum(1 for x in public_items if x["subgroup"] in {"I2D", "DRZ", "CAL"} or x["dataproduct_type"] == "image"),
+                "spectra_x1d": sum(1 for x in public_items if x["subgroup"] == "X1D"),
+                "spectra_s2d": sum(1 for x in public_items if x["subgroup"] == "S2D"),
+                "spectra_s3d": sum(1 for x in public_items if x["subgroup"] == "S3D"),
+                "spectra_other": sum(1 for x in public_items if x["dataproduct_type"] == "spectrum" and x["subgroup"] not in {"X1D", "S2D", "S3D"}),
+            }
+            spectrum_availability_note = (
+                f"Se encontraron {len(spectrum_items)} producto(s) espectroscópicos públicos "
+                f"(X1D={product_summary['spectra_x1d']}, S2D={product_summary['spectra_s2d']}, S3D={product_summary['spectra_s3d']})."
+                if spectrum_items
+                else f"No hay espectros calibrados (X1D/S2D/S3D) públicos de {m_up} en este radio; solo existen imágenes o productos sin espectro (no se simula ni inventa un espectro inexistente)."
+            )
+
             out = {
                 "ok": True,
                 "empty": False,
@@ -1954,6 +2201,8 @@ async def query_mast_observations(
                 "restricted_count": len(restricted_items),
                 "image_count": len(image_items),
                 "spectrum_count": len(spectrum_items),
+                "product_summary": product_summary,
+                "spectrum_availability_note": spectrum_availability_note,
                 "selected": selected,
                 "observations": scored_items[:lim],
                 "images": image_items[:lim],
@@ -1978,6 +2227,7 @@ async def query_mast_observations(
                 ),
             }
             _cache_put(cache_key, out)
+            report_service_status("mast_stsci", True, f"{m_up} n={len(scored_items)}")
             record("astro", "mast_query", elapsed_ms, "ok", f"{m_up}:{object_name}:n={len(scored_items)}")
             return out
         except Exception as exc:
@@ -2441,7 +2691,7 @@ async def identify_objects_at_coordinates(
                 t_ep = time.perf_counter()
                 try:
                     _CACHE_STATS["network_calls"] += 1
-                    resp = await http.get(ep, params=params, timeout=6.5, follow_redirects=True)
+                    resp = await http.get(ep, params=params, timeout=10.0, follow_redirects=True)
                     if resp.status_code != 200:
                         last_err = f"{ep}: HTTP {resp.status_code}"
                         continue
@@ -2480,11 +2730,210 @@ async def identify_objects_at_coordinates(
                     last_err = f"{ep}: {type(exc).__name__}: {str(exc)[:90]}"
             return {"ok": False, "catalog": "VizieR B/psr/psr (ATNF)", "error": last_err, "items": []}
 
-        sim_res, atnf_res = await asyncio.gather(_q_simbad(), _q_atnf())
+        async def _q_vizier_stars() -> dict[str, Any]:
+            """Consulta VizieR Yale Bright Star Catalog (V/50/catalog) + Hipparcos (I/239/hip_main) vía CfA.
+            Garantiza identificación exacta de estrellas brillantes en primer plano (ej. Nu Andromedae / HD 4727 / HIP 3881)
+            con tipo espectral, magnitud V y paralaje incluso si SIMBAD TAP falla o está congestionado."""
+            rad_arcmin = max(1.0, min(15.0, rad_arcsec / 60.0))
+            found_items: list[dict[str, Any]] = []
+            last_err = ""
+            used_ep = ""
+            t_ep = time.perf_counter()
+            # 1) Yale Bright Star Catalog (nombres Bayer/Flamsteed + HD + SpType + Vmag)
+            bsc_params = {
+                "-source": "V/50/catalog",
+                "-c": f"{ra:.6f} {dec:+.6f}",
+                "-c.rm": f"{rad_arcmin:.2f}",
+                "-out": "HR,Name,HD,Vmag,SpType,_RAJ2000,_DEJ2000,_r",
+                "-sort": "_r",
+                "-out.max": "5",
+            }
+            # 2) Hipparcos Main Catalog (HIP, HD, Vmag, Plx, SpType)
+            hip_params = {
+                "-source": "I/239/hip_main",
+                "-c": f"{ra:.6f} {dec:+.6f}",
+                "-c.rm": f"{rad_arcmin:.2f}",
+                "-out": "HIP,HD,Vmag,Plx,e_Plx,SpType,_RAJ2000,_DEJ2000,_r",
+                "-sort": "_r",
+                "-out.max": "5",
+            }
+            # 3) NGC2000.0 Deep-Sky Catalog (galaxias, nebulosas, cúmulos — garantiza identificación de M101/M31/M42/NGC si SIMBAD TAP cae)
+            ngc_params = {
+                "-source": "VII/118/ngc2000",
+                "-c": f"{ra:.6f} {dec:+.6f}",
+                "-c.rm": f"{rad_arcmin:.2f}",
+                "-out": "Name,Type,mag,_RAJ2000,_DEJ2000,_r",
+                "-sort": "_r",
+                "-out.max": "5",
+            }
+            bsc_rows: list[dict[str, Any]] = []
+            hip_rows: list[dict[str, Any]] = []
+            ngc_rows: list[dict[str, Any]] = []
+            for ep in VIZIER_ASU_ENDPOINTS:
+                try:
+                    _CACHE_STATS["network_calls"] += 3
+                    r_bsc, r_hip, r_ngc = await asyncio.gather(
+                        http.get(ep, params=bsc_params, timeout=10.0, follow_redirects=True),
+                        http.get(ep, params=hip_params, timeout=10.0, follow_redirects=True),
+                        http.get(ep, params=ngc_params, timeout=10.0, follow_redirects=True),
+                    )
+                    if r_bsc.status_code == 200:
+                        bsc_rows = _parse_vizier_asu_tsv(r_bsc.text)
+                        used_ep = ep
+                    if r_hip.status_code == 200:
+                        hip_rows = _parse_vizier_asu_tsv(r_hip.text)
+                        used_ep = ep
+                    if r_ngc.status_code == 200:
+                        ngc_rows = _parse_vizier_asu_tsv(r_ngc.text)
+                        used_ep = ep
+                    if r_bsc.status_code == 200 or r_hip.status_code == 200 or r_ngc.status_code == 200:
+                        break
+                    last_err = f"{ep}: HTTP {r_bsc.status_code}/{r_hip.status_code}/{r_ngc.status_code}"
+                except Exception as exc:
+                    last_err = f"{ep}: {type(exc).__name__}: {str(exc)[:80]}"
+
+            # Indexar Hipparcos por HD para fusionar paralaje + HIP en estrellas del Bright Star Catalog
+            hip_by_hd: dict[str, dict[str, Any]] = {}
+            for hr in hip_rows:
+                hd_v = hr.get("HD")
+                if hd_v is not None:
+                    hip_by_hd[str(int(hd_v)) if isinstance(hd_v, (int, float)) else str(hd_v).strip()] = hr
+
+            used_hds: set[str] = set()
+            for br in bsc_rows:
+                sep_am = br.get("_r")
+                sep_as = round(float(sep_am) * 60.0, 2) if isinstance(sep_am, (int, float)) else None
+                b_name = re.sub(r"\s+", " ", str(br.get("Name") or "")).strip()
+                hd_raw = br.get("HD")
+                hd_str = str(int(hd_raw)) if isinstance(hd_raw, (int, float)) else str(hd_raw or "").strip()
+                hr_raw = br.get("HR")
+                hr_str = str(int(hr_raw)) if isinstance(hr_raw, (int, float)) else str(hr_raw or "").strip()
+                hip_match = hip_by_hd.get(hd_str) if hd_str else None
+                if hd_str:
+                    used_hds.add(hd_str)
+                hip_id = ""
+                plx_mas = None
+                dist_ly = None
+                if hip_match:
+                    hip_num = hip_match.get("HIP")
+                    if hip_num is not None:
+                        hip_id = f"HIP {int(hip_num) if isinstance(hip_num, (int, float)) else hip_num}"
+                    plx_v = hip_match.get("Plx")
+                    if isinstance(plx_v, (int, float)) and plx_v > 0.2:
+                        plx_mas = round(float(plx_v), 2)
+                        dist_ly = round((1000.0 / float(plx_v)) * 3.26156, 1)
+                aliases = [x for x in (b_name, f"HD {hd_str}" if hd_str else "", hip_id, f"HR {hr_str}" if hr_str else "") if x]
+                display_id = b_name or (f"HD {hd_str}" if hd_str else hip_id or f"HR {hr_str}")
+                found_items.append({
+                    "catalog": "VizieR V/50 + I/239 (Bright Star / Hipparcos)",
+                    "main_id": display_id,
+                    "aliases": aliases,
+                    "otype": "*",
+                    "otype_label": "Estrella galáctica (Bright Star / Hipparcos)",
+                    "is_pulsar": False,
+                    "is_foreground_galactic_star": True,
+                    "ra_deg": round(float(br["_RAJ2000"]), 6) if isinstance(br.get("_RAJ2000"), (int, float)) else None,
+                    "dec_deg": round(float(br["_DEJ2000"]), 6) if isinstance(br.get("_DEJ2000"), (int, float)) else None,
+                    "vmag": br.get("Vmag"),
+                    "sp_type": str(br.get("SpType") or "").strip(),
+                    "parallax_mas": plx_mas,
+                    "approx_distance_ly": dist_ly,
+                    "sep_arcsec": sep_as,
+                    "position_relation": "under_crosshair" if (sep_as is not None and sep_as <= crosshair_tol_arcsec) else "field_candidate",
+                })
+
+            for hr in hip_rows:
+                hd_raw = hr.get("HD")
+                hd_str = str(int(hd_raw)) if isinstance(hd_raw, (int, float)) else str(hd_raw or "").strip()
+                if hd_str and hd_str in used_hds:
+                    continue
+                sep_am = hr.get("_r")
+                sep_as = round(float(sep_am) * 60.0, 2) if isinstance(sep_am, (int, float)) else None
+                hip_num = hr.get("HIP")
+                hip_id = f"HIP {int(hip_num) if isinstance(hip_num, (int, float)) else hip_num}" if hip_num is not None else ""
+                if not hip_id:
+                    continue
+                plx_v = hr.get("Plx")
+                plx_mas = round(float(plx_v), 2) if isinstance(plx_v, (int, float)) and plx_v > 0 else None
+                dist_ly = round((1000.0 / float(plx_v)) * 3.26156, 1) if isinstance(plx_v, (int, float)) and plx_v > 0.2 else None
+                found_items.append({
+                    "catalog": "VizieR I/239/hip_main (Hipparcos)",
+                    "main_id": hip_id,
+                    "aliases": [x for x in (hip_id, f"HD {hd_str}" if hd_str else "") if x],
+                    "otype": "*",
+                    "otype_label": "Estrella galáctica (Hipparcos)",
+                    "is_pulsar": False,
+                    "is_foreground_galactic_star": True,
+                    "ra_deg": round(float(hr["_RAJ2000"]), 6) if isinstance(hr.get("_RAJ2000"), (int, float)) else None,
+                    "dec_deg": round(float(hr["_DEJ2000"]), 6) if isinstance(hr.get("_DEJ2000"), (int, float)) else None,
+                    "vmag": hr.get("Vmag"),
+                    "sp_type": str(hr.get("SpType") or "").strip(),
+                    "parallax_mas": plx_mas,
+                    "approx_distance_ly": dist_ly,
+                    "sep_arcsec": sep_as,
+                    "position_relation": "under_crosshair" if (sep_as is not None and sep_as <= crosshair_tol_arcsec) else "field_candidate",
+                })
+
+            _ngc_to_messier = {
+                "5457": "M 101", "224": "M 31", "598": "M 33", "1976": "M 42", "1952": "M 1",
+                "6611": "M 16", "5194": "M 51", "3031": "M 81", "3034": "M 82", "4594": "M 104",
+                "6720": "M 57", "6205": "M 13", "6523": "M 8", "6514": "M 20", "4486": "M 87",
+            }
+            _ngc_type_map = {
+                "Gx": ("G", "Galaxia (NGC 2000.0)"),
+                "Nb": ("HII", "Nebulosa (NGC 2000.0)"),
+                "Pl": ("PN", "Nebulosa planetaria (NGC 2000.0)"),
+                "OC": ("OpC", "Cúmulo abierto (NGC 2000.0)"),
+                "Gb": ("GlC", "Cúmulo globular (NGC 2000.0)"),
+                "C+N": ("HII", "Cúmulo y nebulosa (NGC 2000.0)"),
+                "Kt": ("HII", "Nudo nebular / región H II (NGC 2000.0)"),
+            }
+            for nr in ngc_rows:
+                raw_n = nr.get("Name")
+                if raw_n is None:
+                    continue
+                n_str = str(int(raw_n)) if isinstance(raw_n, (int, float)) else str(raw_n).strip()
+                if not n_str:
+                    continue
+                sep_am = nr.get("_r")
+                sep_as = round(float(sep_am) * 60.0, 2) if isinstance(sep_am, (int, float)) else None
+                code = f"IC {n_str[1:].strip()}" if n_str.upper().startswith("I") else f"NGC {n_str}"
+                messier = _ngc_to_messier.get(n_str, "")
+                display_id = f"{messier} ({code})" if messier else code
+                ot_code, ot_lbl = _ngc_type_map.get(str(nr.get("Type") or "").strip(), ("DSO", "Objeto de cielo profundo (NGC 2000.0)"))
+                found_items.append({
+                    "catalog": "VizieR VII/118/ngc2000 (NGC/IC 2000.0)",
+                    "main_id": display_id,
+                    "aliases": [x for x in (messier, code) if x],
+                    "otype": ot_code,
+                    "otype_label": ot_lbl,
+                    "is_pulsar": False,
+                    "is_foreground_galactic_star": False,
+                    "ra_deg": round(float(nr["_RAJ2000"]), 6) if isinstance(nr.get("_RAJ2000"), (int, float)) else None,
+                    "dec_deg": round(float(nr["_DEJ2000"]), 6) if isinstance(nr.get("_DEJ2000"), (int, float)) else None,
+                    "vmag": nr.get("mag"),
+                    "sp_type": "",
+                    "sep_arcsec": sep_as,
+                    "position_relation": "under_crosshair" if (sep_as is not None and sep_as <= crosshair_tol_arcsec) else "field_candidate",
+                })
+
+            return {
+                "ok": bool(used_ep),
+                "catalog": "VizieR V/50 + I/239 (Bright Star / Hipparcos)",
+                "endpoint": used_ep,
+                "elapsed_ms": round((time.perf_counter() - t_ep) * 1000, 1),
+                "items": found_items,
+                "error": "" if used_ep else last_err,
+            }
+
+        sim_res, atnf_res, star_res = await asyncio.gather(_q_simbad(), _q_atnf(), _q_vizier_stars())
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
 
-        both_failed = (not sim_res["ok"]) and (not atnf_res["ok"])
-        if both_failed:
+        report_service_status("simbad_tap", sim_res["ok"], sim_res.get("error", "")[:80] if not sim_res["ok"] else f"n={len(sim_res.get('items') or [])}")
+        report_service_status("vizier_cfa", atnf_res["ok"] or star_res["ok"], "ok" if (atnf_res["ok"] or star_res["ok"]) else "error")
+
+        all_failed = (not sim_res["ok"]) and (not atnf_res["ok"]) and (not star_res["ok"])
+        if all_failed:
             record("astro", "identify_coords", elapsed_ms, "error", "all_catalogs_failed")
             return {
                 "ok": False,
@@ -2498,17 +2947,44 @@ async def identify_objects_at_coordinates(
                 "catalogs_queried": [
                     {"name": sim_res["catalog"], "ok": False, "error": sim_res.get("error", "")},
                     {"name": atnf_res["catalog"], "ok": False, "error": atnf_res.get("error", "")},
+                    {"name": star_res["catalog"], "ok": False, "error": star_res.get("error", "")},
                 ],
-                "error": "No se pudo contactar ni a SIMBAD TAP ni al catálogo ATNF de púlsares (VizieR B/psr/psr); no se puede confirmar ni descartar el tipo de objeto sin respuesta de catálogo.",
+                "error": "No se pudo contactar a SIMBAD TAP ni a VizieR (ATNF / Bright Star / Hipparcos); no se puede confirmar ni descartar el tipo de objeto sin respuesta de catálogo.",
                 "elapsed_ms": elapsed_ms,
             }
 
         sim_items = sim_res.get("items") or []
         atnf_items = atnf_res.get("items") or []
+        star_items = star_res.get("items") or []
         all_pulsars = list(atnf_items) + [s for s in sim_items if s.get("is_pulsar")]
-        all_candidates = list(sim_items) + [
-            p for p in atnf_items if not any(p["main_id"].lower() in s["main_id"].lower() for s in sim_items)
-        ]
+
+        # Fusionar candidatos sin duplicar la misma estrella si ya apareció en SIMBAD (enriqueciendo con alias/Vmag/distancia)
+        all_candidates: list[dict[str, Any]] = list(sim_items)
+        for st in star_items:
+            matched_existing = None
+            for existing in all_candidates:
+                if existing.get("sep_arcsec") is not None and st.get("sep_arcsec") is not None:
+                    if abs(existing["sep_arcsec"] - st["sep_arcsec"]) <= 8.0 and ("*" in str(existing.get("otype") or "") or "star" in str(existing.get("otype_label") or "").lower()):
+                        matched_existing = existing
+                        break
+            if matched_existing is not None:
+                matched_existing.setdefault("aliases", [])
+                for al in st.get("aliases") or []:
+                    if al not in matched_existing["aliases"]:
+                        matched_existing["aliases"].append(al)
+                if st.get("vmag") is not None and matched_existing.get("vmag") is None:
+                    matched_existing["vmag"] = st["vmag"]
+                if st.get("parallax_mas") is not None and matched_existing.get("parallax_mas") is None:
+                    matched_existing["parallax_mas"] = st["parallax_mas"]
+                if st.get("approx_distance_ly") is not None and matched_existing.get("approx_distance_ly") is None:
+                    matched_existing["approx_distance_ly"] = st["approx_distance_ly"]
+                matched_existing["is_foreground_galactic_star"] = True
+            else:
+                all_candidates.append(st)
+
+        for p in atnf_items:
+            if not any(p["main_id"].lower() in c["main_id"].lower() for c in all_candidates):
+                all_candidates.append(p)
         all_candidates.sort(key=lambda x: x["sep_arcsec"] if x.get("sep_arcsec") is not None else 9999.0)
 
         under_crosshair = [c for c in all_candidates if c.get("position_relation") == "under_crosshair"]
@@ -2528,6 +3004,15 @@ async def identify_objects_at_coordinates(
         else:
             verdict = "no_catalog_match"
 
+        top_c = all_candidates[0] if all_candidates else None
+        fg_caveat = ""
+        if top_c and (top_c.get("is_foreground_galactic_star") or "*" in str(top_c.get("otype") or "")):
+            dist_txt = f" (distancia paraláctica aproximada ~{top_c['approx_distance_ly']} años luz)" if top_c.get("approx_distance_ly") else ""
+            fg_caveat = (
+                f"Estrella galáctica en primer plano de la Vía Láctea{dist_txt}: "
+                "incluso si el campo está cerca de una galaxia externa (como M31/Andrómeda), esta estrella solo coincide por proyección en la línea de visión y NO forma parte de los brazos espirales de la galaxia de fondo."
+            )
+
         out = {
             "ok": True,
             "status": "found" if all_candidates else "empty",
@@ -2542,21 +3027,23 @@ async def identify_objects_at_coordinates(
             "under_crosshair": under_crosshair[:6],
             "field_candidates": field_candidates[:8],
             "pulsars_found": all_pulsars[:5],
-            "top_candidate": all_candidates[0] if all_candidates else None,
+            "top_candidate": top_c,
+            "foreground_star_caveat": fg_caveat,
             "catalogs_queried": [
                 {"name": sim_res["catalog"], "ok": sim_res["ok"], "endpoint": sim_res.get("endpoint", ""), "count": len(sim_items), "elapsed_ms": sim_res.get("elapsed_ms"), "error": sim_res.get("error", "")},
                 {"name": atnf_res["catalog"], "ok": atnf_res["ok"], "endpoint": atnf_res.get("endpoint", ""), "count": len(atnf_items), "elapsed_ms": atnf_res.get("elapsed_ms"), "error": atnf_res.get("error", "")},
+                {"name": star_res["catalog"], "ok": star_res["ok"], "endpoint": star_res.get("endpoint", ""), "count": len(star_items), "elapsed_ms": star_res.get("elapsed_ms"), "error": star_res.get("error", "")},
             ],
             "dss2_caveat": "El brillo óptico en DSS2 por sí solo no identifica ni confirma un púlsar; se requiere confirmación en catálogos de radio/rayos X/periodicidad (como ATNF B/psr/psr y SIMBAD).",
             "elapsed_ms": elapsed_ms,
             "cached": False,
             "provenance": _make_provenance(
-                object_name=all_candidates[0]["main_id"] if all_candidates else f"ICRS ({ra:.5f}, {dec:.5f})",
-                mission="CDS SIMBAD + VizieR ATNF",
-                dataset="SIMBAD basic + B/psr/psr",
+                object_name=top_c["main_id"] if top_c else f"ICRS ({ra:.5f}, {dec:.5f})",
+                mission="CDS SIMBAD + VizieR (ATNF / Bright Star / Hipparcos)",
+                dataset="SIMBAD basic + B/psr/psr + V/50 + I/239",
                 ra_deg=ra,
                 dec_deg=dec,
-                source_url=sim_res.get("endpoint") or atnf_res.get("endpoint") or SIMBAD_TAP_SYNC,
+                source_url=sim_res.get("endpoint") or star_res.get("endpoint") or atnf_res.get("endpoint") or SIMBAD_TAP_SYNC,
                 data_category="observational_catalog",
             ),
         }

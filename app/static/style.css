@@ -594,6 +594,11 @@ body[data-bg-theme="minimal"]{background:#071016!important}
 .fluid-loss-max{color:#ffbe9f;font-weight:600}
 .fluid-2d-canvas{width:100%;max-width:440px;height:auto;border-radius:10px;border:1px solid #25414c;background:#061017;display:block;cursor:crosshair;margin:.3rem 0}
 
+.math-block,.lab-eq-math,.lab-big-math{overflow-x:auto;overflow-y:hidden;max-width:100%;padding-bottom:.2rem}
+.astro-survey-btn.active{border-color:var(--gold)!important;background:rgba(231,191,124,.22)!important;color:var(--gold)!important}
+.astro-atlas-card.fullscreen{position:fixed;inset:var(--topbar-h) .75rem var(--dock-h) .75rem;z-index:80;overflow:auto;background:#07131a;border:1px solid var(--gold)}
+.astro-atlas-card.fullscreen .aladin-stage{height:calc(100vh - 260px);min-height:360px}
+
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important}}
 .hil-bench .hil-controls,.hil-cameras{display:flex;flex-wrap:wrap;gap:.6rem}
 .hil-bench .hil-controls{align-items:center}

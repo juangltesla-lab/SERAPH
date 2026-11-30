@@ -52,7 +52,9 @@ from .cognitive.astronomy import (
     resolve_astronomical_object,
 )
 from .cognitive.kronox_science import (
+    analyze_kronox_region_auto,
     aperture_photometry_in_bundle,
+    benchmark_kronox_autoencoder,
     build_scientific_report,
     compare_two_apertures,
     compose_spherex_rgb,
@@ -190,6 +192,13 @@ async def status(request: Request):
             "simulations": True,
         },
     }
+
+
+@app.get("/api/capabilities")
+async def capabilities_endpoint():
+    """Devuelve el registro dinámico de capacidades operativas reales de SERAPH."""
+    from .cognitive.capabilities import get_capability_snapshot
+    return get_capability_snapshot(session=None, tool_registry=tool_registry)
 
 
 @app.get("/api/voice/probe")
@@ -1279,6 +1288,7 @@ async def astro_identify_endpoint(
     ra: float,
     dec: float,
     fov_deg: float = 0.15,
+    fov: float | None = None,
     radius_arcsec: float | None = None,
     check_pulsar: bool = False,
 ):
@@ -1286,7 +1296,7 @@ async def astro_identify_endpoint(
         request.app.state.providers.http,
         ra_deg=ra,
         dec_deg=dec,
-        fov_deg=fov_deg,
+        fov_deg=fov if fov is not None else fov_deg,
         radius_arcsec=radius_arcsec,
         check_pulsar=check_pulsar,
     )
@@ -1324,13 +1334,17 @@ async def astro_irsa_discover_endpoint(request: Request, keyword: str = "spherex
 
 
 class FitsInspectBody(BaseModel):
-    url: str = Field(min_length=8, max_length=1200)
+    url: str = Field(default="", max_length=1200)
+    fits_url: str = Field(default="", max_length=1200)
     stretch: Literal["linear", "log", "asinh", "sqrt"] = "asinh"
 
 
 @app.post("/api/astro/fits")
 async def astro_fits_endpoint(body: FitsInspectBody, request: Request):
-    return await fetch_and_inspect_fits(request.app.state.providers.http, body.url, stretch=body.stretch)
+    target_url = (body.url or body.fits_url or "").strip()
+    if len(target_url) < 8:
+        raise HTTPException(422, "Indica `url` (o `fits_url`) del archivo FITS a analizar.")
+    return await fetch_and_inspect_fits(request.app.state.providers.http, target_url, stretch=body.stretch)
 
 
 @app.get("/api/astro/gaia")
@@ -1393,11 +1407,25 @@ class KronoxRgbBody(BaseModel):
     g_idx: int = Field(default=8, ge=0, le=101)
     b_idx: int = Field(default=1, ge=0, le=101)
     stretch: Literal["linear", "log", "asinh", "sqrt"] = "asinh"
+    p_low: float = Field(default=1.5, ge=0.0, le=49.0)
+    p_high: float = Field(default=99.2, ge=50.0, le=100.0)
+    brightness: float = Field(default=0.0, ge=-0.5, le=0.5)
+    contrast: float = Field(default=1.0, ge=0.25, le=3.0)
 
 
 @app.post("/api/astro/kronox/rgb")
 async def kronox_rgb_endpoint(body: KronoxRgbBody):
-    return await asyncio.to_thread(compose_spherex_rgb, r_idx=body.r_idx, g_idx=body.g_idx, b_idx=body.b_idx, stretch=body.stretch)
+    return await asyncio.to_thread(
+        compose_spherex_rgb,
+        r_idx=body.r_idx,
+        g_idx=body.g_idx,
+        b_idx=body.b_idx,
+        stretch=body.stretch,
+        p_low=body.p_low,
+        p_high=body.p_high,
+        brightness=body.brightness,
+        contrast=body.contrast,
+    )
 
 
 class KronoxSpectrumBody(BaseModel):
@@ -1423,9 +1451,12 @@ class KronoxE1Body(BaseModel):
     seed_y: int | None = None
     ra_deg: float | None = None
     dec_deg: float | None = None
-    threshold: float = Field(default=0.72, ge=0.0, le=0.999)
+    threshold: float = Field(default=0.72, ge=-1.0, le=0.999)
     opacity: float = Field(default=0.72, ge=0.0, le=1.0)
     dataset: Literal["v2", "temporal"] = "v2"
+    subspace: Literal["all", "sed", "morf", "flux"] = "all"
+    mode: Literal["similarity", "knn", "surprise", "pca_rgb"] = "similarity"
+    k_clusters: int = Field(default=6, ge=2, le=10)
 
 
 @app.post("/api/astro/kronox/e1")
@@ -1434,12 +1465,36 @@ async def kronox_e1_endpoint(body: KronoxE1Body):
         run_e1_similarity,
         seed_x=body.seed_x, seed_y=body.seed_y, ra_deg=body.ra_deg, dec_deg=body.dec_deg,
         threshold=body.threshold, opacity=body.opacity, dataset=body.dataset,
+        subspace=body.subspace, mode=body.mode, k_clusters=body.k_clusters,
     )
 
 
 @app.get("/api/astro/kronox/e2")
-async def kronox_e2_endpoint(detector: str = "det1", x: int | None = None, y: int | None = None):
-    return await asyncio.to_thread(run_e2_temporal, detector=detector, x=x, y=y)
+async def kronox_e2_endpoint(detector: str = "det1", x: int | None = None, y: int | None = None, mode: str = "B"):
+    return await asyncio.to_thread(run_e2_temporal, detector=detector, x=x, y=y, mode=mode)
+
+
+@app.get("/api/astro/kronox/benchmark")
+async def kronox_benchmark_endpoint(sample_size: int = 500):
+    return await asyncio.to_thread(benchmark_kronox_autoencoder, sample_size=max(100, min(1500, sample_size)))
+
+
+class KronoxAutoRegionBody(BaseModel):
+    x: int | None = None
+    y: int | None = None
+    ra_deg: float | None = None
+    dec_deg: float | None = None
+    threshold: float = Field(default=0.80, ge=-1.0, le=0.999)
+    subspace: Literal["all", "sed", "morf", "flux"] = "all"
+
+
+@app.post("/api/astro/kronox/analyze_region")
+async def kronox_analyze_region_endpoint(body: KronoxAutoRegionBody):
+    return await asyncio.to_thread(
+        analyze_kronox_region_auto,
+        x=body.x, y=body.y, ra_deg=body.ra_deg, dec_deg=body.dec_deg,
+        threshold=body.threshold, subspace=body.subspace,
+    )
 
 
 class KronoxSourcesBody(BaseModel):
