@@ -115,13 +115,20 @@ if GRAPHICS_PROFILE not in {"auto", "embedded", "rpi5", "eco", "balanced", "desk
 
 RINGS_COUNT = max(7, min(9, int(os.getenv("SERAPH_RINGS_COUNT", "9"))))
 
-# Arquitectura cognitiva híbrida y redundante (Gemini API principal + núcleo local secundario)
+# Arquitectura cognitiva intercambiable (Gemini + OpenAI Responses API + núcleo local)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-AI_PRIMARY_PROVIDER = os.getenv("AI_PRIMARY_PROVIDER", "gemini" if GEMINI_API_KEY else "local").strip().lower()
-if AI_PRIMARY_PROVIDER not in {"gemini", "local", "compatible"}:
-    AI_PRIMARY_PROVIDER = "gemini" if GEMINI_API_KEY else "local"
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+OPENAI_MODEL_FAST = os.getenv("OPENAI_MODEL_FAST", "gpt-4.1-mini").strip() or "gpt-4.1-mini"
+OPENAI_MODEL_ADVANCED = os.getenv("OPENAI_MODEL_ADVANCED", "gpt-4.1").strip() or "gpt-4.1"
+OPENAI_TTS_MODEL = os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts").strip() or "gpt-4o-mini-tts"
+OPENAI_TTS_VOICE = os.getenv("OPENAI_TTS_VOICE", "onyx").strip() or "onyx"
+
+_default_primary = "gemini" if GEMINI_API_KEY else ("openai" if OPENAI_API_KEY else "local")
+AI_PRIMARY_PROVIDER = os.getenv("AI_PRIMARY_PROVIDER", _default_primary).strip().lower()
+if AI_PRIMARY_PROVIDER not in {"gemini", "openai", "local", "compatible"}:
+    AI_PRIMARY_PROVIDER = _default_primary
 AI_FALLBACK_PROVIDER = os.getenv("AI_FALLBACK_PROVIDER", "local").strip().lower()
-if AI_FALLBACK_PROVIDER not in {"local", "gemini", "none"}:
+if AI_FALLBACK_PROVIDER not in {"local", "gemini", "openai", "none"}:
     AI_FALLBACK_PROVIDER = "local"
 AI_AUTO_FALLBACK = _env_bool("AI_AUTO_FALLBACK", True)
 AI_AUTO_RECOVERY = _env_bool("AI_AUTO_RECOVERY", True)
@@ -129,12 +136,13 @@ AI_RETRY_LIMIT = max(0, min(3, int(os.getenv("AI_RETRY_LIMIT", "1"))))
 AI_ERROR_NOTIFICATIONS = os.getenv("AI_ERROR_NOTIFICATIONS", "visual").strip().lower()
 AI_STREAMING_ENABLED = _env_bool("AI_STREAMING_ENABLED", True)
 
-AI_MODE = os.getenv("AI_MODE", "auto" if AI_PRIMARY_PROVIDER == "gemini" else "local").strip().lower()
-if AI_MODE not in {"auto", "local", "gemini", "advanced"}:
+AI_MODE = os.getenv("AI_MODE", "auto" if AI_PRIMARY_PROVIDER in {"gemini", "openai"} else "local").strip().lower()
+if AI_MODE not in {"auto", "local", "gemini", "openai", "advanced"}:
     AI_MODE = "auto"
 
-GEMINI_MODEL_FAST = os.getenv("GEMINI_MODEL_FAST", os.getenv("GEMINI_MODEL", "gemini-2.5-flash")).strip() or "gemini-2.5-flash"
-GEMINI_MODEL_ADVANCED = os.getenv("GEMINI_MODEL_ADVANCED", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+# Priorizar el modelo experimentalmente más rápido y estable en esta clave (FASE 1/2: gemini-3.1-flash-lite-preview)
+GEMINI_MODEL_FAST = os.getenv("GEMINI_MODEL_FAST", os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite-preview")).strip() or "gemini-3.1-flash-lite-preview"
+GEMINI_MODEL_ADVANCED = os.getenv("GEMINI_MODEL_ADVANCED", "gemini-3-flash-preview").strip() or "gemini-3-flash-preview"
 AI_TIMEOUT_S = max(8.0, min(180.0, float(os.getenv("AI_TIMEOUT_S", "45"))))
 AI_COOLDOWN_S = max(10.0, min(300.0, float(os.getenv("AI_COOLDOWN_S", "45"))))
 

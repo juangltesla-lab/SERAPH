@@ -4,6 +4,7 @@ from __future__ import annotations
 import inspect
 from typing import AsyncIterator
 
+from .adaptive_pedagogy import education_manager
 from .llm_adapter import StreamChunk, cognitive_router
 from .pedagogy import PedagogyPlan
 from .personality import build_persona_prompt, detect_debate_or_claim
@@ -37,6 +38,12 @@ class ReasoningEngine:
             temporal_context=temporal_context,
             capability_context=capability_context,
         )
+        obs = education_manager.observe_interaction(question, topic=plan.discipline)
+        edu_directives = education_manager.build_prompt_directives(
+            question, observation_signal=obs.get("signal", "neutral")
+        )
+        if edu_directives:
+            prompt += "\n" + edu_directives
         if plan.discipline and plan.discipline not in {"general", "Ciencia e ingeniería"} and plan.needs_cards:
             prompt += f"\nDisciplina principal: {plan.discipline}."
         return prompt

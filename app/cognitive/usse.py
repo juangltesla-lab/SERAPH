@@ -205,6 +205,9 @@ _RESIDUAL_ARTIFACT_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     ("traceback", re.compile(r"Traceback\s*\(most recent call last\)|HTTP\s+50\d|Internal Server Error", re.I)),
     ("snake_case_leak", re.compile(r"\b[a-z]{2,}_[a-z0-9_]{2,}\b")),
     ("html_tag_leak", re.compile(r"</?(?:div|span|script|style|table|tr|td|details|summary|math|mrow|mi|mo|mn|mfrac)\b", re.I)),
+    ("sre_typography_leak", re.compile(r"\b(?:negrita\s+de\s+pizarra|empezar\s+fracci[oó]n|finalizar\s+fracci[oó]n|l[ií]nea\s+base|modificando\s+superior)\b", re.I)),
+    ("spelled_word_leak", re.compile(r"(?:^|\s)(?:[A-Za-z]\s+){4,}[A-Za-z](?:\s|$)")),
+    ("markdown_table_pipe", re.compile(r"\s\|\s")),
 )
 
 _SSML_TAG_RE = re.compile(r"</?(?:speak|phoneme|sub|break|prosody|say-as)\b", re.I)
@@ -316,8 +319,17 @@ def _normalize_universal_spanish_linguistics(text: str, *, lang: str = "es") -> 
     # Decimales con punto en números restantes ("3.14" -> "3 coma 14", evitando versiones o fechas como 2026.11.30)
     s = re.sub(r"(?<![.\d])(\d+)\.(\d+)(?![.\d])", r"\1 coma \2", s)
 
-    # 8. Limpiar llaves, barras y espacios dobles
+    # 8. Limpiar pipes de tablas Markdown, asteriscos huérfanos, tipografía SRE y palabras deletreadas
+    s = re.sub(r"\s*\|\s*", ". ", s)
+    s = re.sub(r"\bnegrita\s+de\s+pizarra\b", "", s, flags=re.I)
+    s = re.sub(
+        r"(?:^|(?<=\s))([A-Za-z](?:\s+[a-z]){3,})(?=\s|[.,;:!?]|$)",
+        lambda m: "".join(re.findall(r"[A-Za-z]", m.group(1))),
+        s,
+    )
+    s = re.sub(r"(?<!\w)\*+|\*+(?!\w)", " ", s)
     s = re.sub(r"\s+([,.;:!?])", r"\1", s)
+    s = re.sub(r"\.{2,}", ".", s)
     s = re.sub(r"\s{2,}", " ", s).strip()
     return s
 

@@ -213,6 +213,30 @@ def _clean_sre_spanish(sre_text: str, raw_latex: str = "") -> str:
     # Limpiar caracteres combinantes Unicode sueltos que SRE deja en el texto (ej. flecha combinante U+20D7)
     s = s.replace("\u20d7", "vector").replace("\u0302", "").replace("\u0303", "").replace("\u0304", "")
 
+    # 2b. Eliminar TODA tipografía de accesibilidad de SRE ("negrita de pizarra", "cursiva", "fraktur", etc.)
+    s = re.sub(r"\bnegrita\s+de\s+pizarra\s+(?:may[uú]scula\s+)?R\b", "los números reales", s, flags=re.I)
+    s = re.sub(r"\bnegrita\s+de\s+pizarra\s+(?:may[uú]scula\s+)?C\b", "los números complejos", s, flags=re.I)
+    s = re.sub(r"\bnegrita\s+de\s+pizarra\s+(?:may[uú]scula\s+)?Z\b", "los números enteros", s, flags=re.I)
+    s = re.sub(r"\bnegrita\s+de\s+pizarra\s+(?:may[uú]scula\s+)?N\b", "los números naturales", s, flags=re.I)
+    s = re.sub(r"\bnegrita\s+de\s+pizarra\s+(?:may[uú]scula\s+)?Q\b", "los números racionales", s, flags=re.I)
+    s = re.sub(r"\bnegrita\s+de\s+pizarra\s+(?:may[uú]scula\s+)?M\b", "el espacio de Minkowski", s, flags=re.I)
+    s = re.sub(r"\bnegrita\s+de\s+pizarra\s+(?:may[uú]scula\s+)?([A-Za-z])\b", r"el espacio \1", s, flags=re.I)
+    s = re.sub(r"\b(?:negrita\s+de\s+pizarra|negrita|cursiva|fraktur|sans\s+serif|monoespaciado|caligr[aá]fica)\b", "", s, flags=re.I)
+
+    # 2c. Reagrupar palabras deletreadas por SRE cuando apareció texto normal sin \text{} en modo matemático
+    #     Ej.: "S mayúscula u s t i t u y e n d o" -> "Sustituyendo"
+    def _collapse_spelled_word(m: re.Match) -> str:
+        raw = m.group(0)
+        raw = re.sub(r"\b([A-Z])\s+may[uú]scula\b", r"\1", raw)
+        letters = re.findall(r"[A-Za-zÁÉÍÓÚáéíóúÑñ]", raw)
+        return "".join(letters)
+
+    s = re.sub(
+        r"(?:[A-Z]\s+may[uú]scula|[A-Za-z])(?:\s+[a-z]){3,}\b",
+        _collapse_spelled_word,
+        s,
+    )
+
     # 3. Limpiar marcadores estructurales verbosos de ClearSpeak/MathSpeak sin alterar el orden matemático
     s = re.sub(r"\b(?:empezar\s+)+fracci[oó]n\b", "la fracción de", s, flags=re.I)
     s = re.sub(r"\b(?:finalizar\s+)+fracci[oó]n\b", "", s, flags=re.I)

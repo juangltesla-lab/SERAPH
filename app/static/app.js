@@ -1698,6 +1698,58 @@ el("tts-provider-select")?.addEventListener("change", async () => {
   } catch {}
 });
 
+// ---------- SERAPH Education Preview: Pedagogía Adaptativa y Modo Seguro de Clase ----------
+async function refreshEducationState() {
+  try {
+    const r = await fetch("/api/education/state");
+    if (!r.ok) return;
+    const st = await r.json();
+    if (el("edu-mode-select")) el("edu-mode-select").value = st.interaction_mode || "conversacional";
+    if (el("edu-learner-select")) {
+      const sel = el("edu-learner-select");
+      const currentVals = new Set(Array.from(sel.options).map((o) => o.value));
+      for (const lp of st.learners || []) {
+        if (!currentVals.has(lp.learner_id)) {
+          const opt = document.createElement("option");
+          opt.value = lp.learner_id;
+          opt.textContent = `${lp.name} (${lp.level})`;
+          sel.append(opt);
+        }
+      }
+      sel.value = st.active_learner_id || "juan_principal";
+    }
+    if (el("edu-level-select") && st.active_learner) el("edu-level-select").value = st.active_learner.level || "principiante";
+    if (el("edu-safe-mode") && st.safe_mode) el("edu-safe-mode").checked = Boolean(st.safe_mode.enabled);
+    if (el("edu-voice-policy") && st.safe_mode) el("edu-voice-policy").value = st.safe_mode.voice_policy || "auto_piper";
+    if (el("edu-status-summary")) {
+      const lp = st.active_learner || {};
+      const safeLabel = st.safe_mode?.enabled ? ` · Modo Seguro (${st.safe_mode.voice_policy})` : "";
+      el("edu-status-summary").textContent = `Modo: ${st.interaction_mode} · Interlocutor: ${lp.name || "Juan"} (${lp.level || "avanzado"})${safeLabel}`;
+    }
+  } catch {}
+}
+
+async function saveEducationState(patch) {
+  try {
+    const r = await fetch("/api/education/state", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    if (r.ok) {
+      await refreshEducationState();
+      showSystemToast("Configuración pedagógica actualizada.", "info");
+    }
+  } catch {}
+}
+
+el("edu-mode-select")?.addEventListener("change", () => saveEducationState({ interaction_mode: el("edu-mode-select").value }));
+el("edu-learner-select")?.addEventListener("change", () => saveEducationState({ active_learner_id: el("edu-learner-select").value }));
+el("edu-level-select")?.addEventListener("change", () => saveEducationState({ learner_level: el("edu-level-select").value }));
+el("edu-safe-mode")?.addEventListener("change", () => saveEducationState({ safe_mode_enabled: el("edu-safe-mode").checked }));
+el("edu-voice-policy")?.addEventListener("change", () => saveEducationState({ voice_policy: el("edu-voice-policy").value }));
+void refreshEducationState();
+
 // ---------- Diagnóstico Técnico Unificado + Controles 3D ----------
 async function refreshFullDiagnostics() {
   const out = el("full-diag-output");

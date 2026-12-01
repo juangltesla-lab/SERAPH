@@ -23,6 +23,11 @@ import httpx
 from .. import config
 from ..config import Fault
 from ..telemetry import record, set_runtime_state
+from .providers_openai import (
+    discover_openai_models,
+    select_best_openai_model,
+    stream_openai_responses,
+)
 
 # Costos estimados orientativos (USD por 1M tokens: entrada, salida)
 MODEL_PRICING_PER_M: dict[str, tuple[float, float]] = {
@@ -83,14 +88,20 @@ class HybridCognitiveRouter:
     """Enrutador cognitivo redundante con estado compartido de SERAPH."""
 
     def __init__(self):
-        self.mode: str = config.AI_MODE  # auto | local | gemini | advanced
+        self.mode: str = config.AI_MODE  # auto | local | gemini | openai | advanced
         self.fast_model: str = config.GEMINI_MODEL_FAST
         self.advanced_model: str = config.GEMINI_MODEL_ADVANCED
+        self.openai_fast_model: str = config.OPENAI_MODEL_FAST
+        self.openai_advanced_model: str = config.OPENAI_MODEL_ADVANCED
         self.privacy_send_profile: bool = config.AI_PRIVACY_SEND_PROFILE
 
         self._gemini_client = None
         self._discovered_models: list[str] = []
+        self._discovered_openai_models: list[str] = []
         self._models_fetched_at: float = 0.0
+        self._openai_models_fetched_at: float = 0.0
+        self._openai_open_until: float = 0.0
+        self._openai_last_error: str = ""
 
         # Circuit breaker de Gemini
         self._gemini_open_until: float = 0.0
@@ -124,11 +135,14 @@ class HybridCognitiveRouter:
         return self._gemini_client
 
     def set_mode(self, mode: str) -> dict:
-        if mode not in {"auto", "local", "gemini", "advanced"}:
-            raise Fault(f"Modo cognitivo inválido: {mode}. Opciones: auto, local, gemini, advanced.")
+        if mode not in {"auto", "local", "gemini", "openai", "advanced"}:
+            raise Fault(f"Modo cognitivo inválido: {mode}. Opciones: auto, local, gemini, openai, advanced.")
         self.mode = mode
         if mode in {"auto", "gemini", "advanced"} and config.GEMINI_API_KEY:
             self.reset_circuit()
+        if mode == "openai":
+            self._openai_open_until = 0.0
+            self._openai_last_error = ""
         self._sync_status()
         return self.status_snapshot()
 
@@ -186,7 +200,19 @@ class HybridCognitiveRouter:
         return was_degraded
 
     def _sync_status(self):
-        if self.mode == "local" or not config.GEMINI_API_KEY:
+        if self.mode == "local":
+            self.active_provider = "local"
+            self.active_model = config.CHAT.model
+            self.status_label = "local_active"
+        elif self.mode == "openai" and config.OPENAI_API_KEY and time.monotonic() >= self._openai_open_until:
+            self.active_provider = "openai"
+            self.active_model = self.openai_fast_model
+            self.status_label = "openai_active"
+        elif not config.GEMINI_API_KEY and config.OPENAI_API_KEY and time.monotonic() >= self._openai_open_until:
+            self.active_provider = "openai"
+            self.active_model = self.openai_advanced_model if self.mode == "advanced" else self.openai_fast_model
+            self.status_label = "openai_active"
+        elif not config.GEMINI_API_KEY:
             self.active_provider = "local"
             self.active_model = config.CHAT.model
             self.status_label = "local_active"
@@ -200,18 +226,43 @@ class HybridCognitiveRouter:
             self.status_label = "gemini_active"
         set_runtime_state(cognitive_provider=self.active_provider, cognitive_model=self.active_model)
 
-    # Preferencia de modelos de respaldo dentro de Gemini (solo se usan si fueron descubiertos)
+    # Preferencia de modelos Gemini basada en evidencia experimental FASE 1/2 (menor TTFT y mayor adherencia dual primero)
     GEMINI_FALLBACK_CHAIN = (
+        "gemini-3.1-flash-lite-preview",
+        "gemini-3.1-flash-lite",
         "gemini-2.5-flash",
         "gemini-3-flash-preview",
         "gemini-flash-latest",
-        "gemini-3.5-flash",
-        "gemini-3.1-flash-lite",
         "gemini-flash-lite-latest",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite-preview",
+        "gemini-3.1-pro-preview",
         "gemini-2.5-pro",
     )
+
+    async def discover_openai_models_cached(self, http: httpx.AsyncClient, *, force: bool = False) -> list[str]:
+        if not config.OPENAI_API_KEY:
+            return []
+        if not force and self._discovered_openai_models and (time.monotonic() - self._openai_models_fetched_at) < 600:
+            return list(self._discovered_openai_models)
+        models = await discover_openai_models(http, api_key=config.OPENAI_API_KEY)
+        if models:
+            self._discovered_openai_models = models
+            self._openai_models_fetched_at = time.monotonic()
+            self.openai_fast_model = select_best_openai_model(models, tier="fast", configured=self.openai_fast_model)
+            self.openai_advanced_model = select_best_openai_model(models, tier="advanced", configured=self.openai_advanced_model)
+        return list(self._discovered_openai_models)
+
+    def should_use_openai(self, *, privacy_local_only: bool = False) -> tuple[bool, str]:
+        if privacy_local_only or self.mode == "local" or self.mode == "gemini":
+            return False, ""
+        if not config.OPENAI_API_KEY:
+            if self.mode == "openai":
+                return False, "OPENAI_API_KEY no configurada en .env."
+            return False, ""
+        if time.monotonic() < self._openai_open_until:
+            return False, "OpenAI en pausa temporal tras error reciente."
+        if self.mode == "openai" or config.AI_PRIMARY_PROVIDER == "openai" or (not config.GEMINI_API_KEY):
+            return True, ""
+        return False, ""
 
     def _note_model_failure(self, model: str, kind: str, detail: str):
         now = time.monotonic()
@@ -240,7 +291,7 @@ class HybridCognitiveRouter:
         for m in (primary, self.fast_model, *self.GEMINI_FALLBACK_CHAIN):
             if not m or m in ordered:
                 continue
-            if m not in (primary, self.fast_model) and discovered and m not in discovered:
+            if m != primary and discovered and m not in discovered:
                 continue
             if m in self._model_unavailable:
                 continue
@@ -545,7 +596,61 @@ class HybridCognitiveRouter:
         turn: str = "",
         profile=None,
     ) -> AsyncIterator[StreamChunk]:
-        """Genera respuesta con Gemini como principal y failover automático transparente al núcleo local."""
+        """Genera respuesta con motor cognitivo intercambiable (OpenAI Responses API / Gemini / núcleo local)."""
+        delivered_buffer = ""
+
+        # Ruta OpenAI Responses API (cuando es proveedor principal o seleccionado manualmente)
+        use_openai, openai_skip = self.should_use_openai(privacy_local_only=privacy_local_only)
+        if use_openai:
+            if not self._discovered_openai_models:
+                await self.discover_openai_models_cached(providers.http)
+            oa_tier = "advanced" if (self.mode == "advanced" or (COMPLEX_QUERY_RE.search(question) and len(question) >= 24)) else "fast"
+            oa_model = self.openai_advanced_model if oa_tier == "advanced" else self.openai_fast_model
+            try:
+                self.active_provider = "openai"
+                self.active_model = oa_model
+                self.status_label = "openai_active"
+                set_runtime_state(cognitive_provider="openai", cognitive_model=oa_model)
+                async for ev in stream_openai_responses(
+                    providers.http,
+                    question=question,
+                    context=context,
+                    history=history,
+                    system_prompt=system_prompt,
+                    model_name=oa_model,
+                    images=images,
+                    tool_declarations=tool_declarations,
+                    turn=turn,
+                    continuation_prefix=delivered_buffer,
+                ):
+                    if ev["kind"] == "token":
+                        delivered_buffer += ev["text"]
+                        yield StreamChunk(kind="token", text=ev["text"])
+                    elif ev["kind"] == "tool_call":
+                        yield StreamChunk(kind="tool_call", tool_name=ev["tool_name"], tool_args=ev["tool_args"])
+                    elif ev["kind"] == "meta":
+                        meta_d = ev["meta"]
+                        if profile is not None and (meta_d.get("tokens_in") or meta_d.get("tokens_out")):
+                            await asyncio.to_thread(
+                                profile.record_usage,
+                                "openai",
+                                oa_model,
+                                meta_d["tokens_in"],
+                                meta_d["tokens_out"],
+                                meta_d["cost_usd"],
+                            )
+                        yield StreamChunk(kind="meta", meta=meta_d)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._openai_open_until = time.monotonic() + config.AI_COOLDOWN_S
+                self._openai_last_error = str(exc)[:200]
+                record(turn, "openai_fallo", 0.0, "error", f"{oa_model}: {str(exc)[:160]}")
+                yield StreamChunk(kind="notice", level="warn", text="OpenAI temporalmente indisponible. Conmutando a proveedor alternativo.")
+        elif openai_skip and self.mode == "openai":
+            yield StreamChunk(kind="notice", level="warn", text=openai_skip)
+
         use_gemini, skip_reason = self.should_use_gemini(profile=profile, privacy_local_only=privacy_local_only)
 
         # Comprobar recuperación automática antes de caer a local si el circuito expiró
@@ -554,7 +659,6 @@ class HybridCognitiveRouter:
                 use_gemini = True
                 yield StreamChunk(kind="notice", level="info", text="Conexión recuperada. Gemini disponible.")
 
-        delivered_buffer = ""
         if use_gemini:
             primary = self.choose_gemini_model(question, has_images=bool(images))
             candidates = self.candidate_models(primary)
@@ -748,6 +852,14 @@ class HybridCognitiveRouter:
                 },
                 "models_unavailable": sorted(self._model_unavailable),
                 "failover_log": list(self.failover_log[-10:]),
+            },
+            "openai": {
+                "configured": bool(config.OPENAI_API_KEY),
+                "fast_model": self.openai_fast_model,
+                "advanced_model": self.openai_advanced_model,
+                "available": bool(config.OPENAI_API_KEY) and time.monotonic() >= self._openai_open_until,
+                "last_error": self._openai_last_error,
+                "discovered_models": list(self._discovered_openai_models[:20]),
             },
             "local": {
                 "kind": config.CHAT.kind,

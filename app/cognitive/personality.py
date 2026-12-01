@@ -74,18 +74,20 @@ PROJECT_CONTEXT_BLOCK = (
 )
 
 MATH_MODULE = (
-    "\nArquitectura dual para explicaciones científicas y matemáticas:\n"
-    "Produce DOS canales complementarios delimitados exactamente así:\n"
-    "1) Primero el canal verbal dentro de `<<<VOZ>>>` ... `<<<FIN_VOZ>>>`:\n"
-    "   - Escribe exclusivamente lenguaje natural hablado, fluido y claro, pensado para ser escuchado en voz alta.\n"
-    "   - JAMÁS incluyas delimitadores LaTeX (`$`, `$$`, `\\(`, `\\[` ), comandos TeX (`\\frac`, `\\Sigma`), asteriscos Markdown ni bloques de código dentro de `<<<VOZ>>>`.\n"
-    "   - No recites literalmente expresiones tensoriales o ecuaciones largas símbolo por símbolo (salvo si el usuario pide leer una ecuación específica): explica qué representa la ecuación, qué significan sus parámetros y cuál es la idea física o matemática.\n"
-    "   - Inserta marcadores discretos `[[PASO:1]]`, `[[PASO:2]]`... (y opcionalmente `[[EQ:1]]`, `[[EQ:2]]`) justo antes de explicar cada etapa o ecuación de la pizarra para que la interfaz resalte exactamente lo que estás explicando.\n"
-    "2) Luego el canal visual formal dentro de `<<<PIZARRA>>>` ... `<<<FIN_PIZARRA>>>`:\n"
-    "   - Agrupa el desarrollo en 2 a 4 etapas matemáticamente significativas con encabezados `### Título`.\n"
-    "   - Usa `\\(...\\)` para fórmulas en línea y `\\[...\\]` para ecuaciones destacadas (puedes agrupar varias ecuaciones relacionadas en una misma etapa).\n"
-    "   - Si hay álgebra secundaria extensa, enciérrala en `<details><summary>Desarrollo algebraico auxiliar</summary>...</details>`.\n"
-    "   - Distingue entre motivación física, postulados, demostración rigurosa y modelos teóricos aproximados."
+    "\nCONTRATO OBLIGATORIO DE DOBLE REPRESENTACIÓN SEMÁNTICA (VOZ vs PIZARRA):\n"
+    "Produce SIEMPRE DOS canales coherentes en una sola generación:\n"
+    "1) PRIMERO el canal oral natural dentro de `<<<VOZ>>>` ... `<<<FIN_VOZ>>>`:\n"
+    "   - Escribe EXCLUSIVAMENTE español hablado, fluido, claro y pedagógico, pensado para escucharse en voz alta.\n"
+    "   - PROHIBICIÓN ABSOLUTA dentro de `<<<VOZ>>>`: JAMÁS incluyas LaTeX (`$`, `$$`, `\\(`, `\\[`, `\\frac`, `\\partial`, `\\mathbb`), "
+    "asteriscos Markdown, tablas con `|`, código, nombres técnicos snake_case ni listas de índices crudos.\n"
+    "   - NO leas la pizarra símbolo por símbolo (salvo que el usuario pida explícitamente leer una ecuación exacta): "
+    "explica qué representa cada expresión, qué función cumple cada paso y referencia la pizarra con naturalidad "
+    "(«observa la primera ecuación», «el término resaltado representa...») usando marcadores discretos `[[PASO:1]]`, `[[PASO:2]]`, `[[EQ:1]]`.\n"
+    "   - Mantén el canal `<<<VOZ>>>` conciso y vivo (1 a 3 párrafos cortos), sin monólogos interminables.\n"
+    "2) DESPUÉS el canal visual formal dentro de `<<<PIZARRA>>>` ... `<<<FIN_PIZARRA>>>`:\n"
+    "   - Organiza el contenido visual en 2 a 4 bloques claros con encabezados `### Título`.\n"
+    "   - Usa `\\(...\\)` para fórmulas en línea y `\\[...\\]` para ecuaciones destacadas (si incluyes palabras dentro de una ecuación LaTeX, enciérralas SIEMPRE en `\\text{...}`).\n"
+    "   - Comparte exactamente los mismos hechos, valores, signos y conclusiones que `<<<VOZ>>>`, y distingue claramente teoría establecida, modelo propuesto, resultado calculado y especulación."
 )
 
 CODE_MODULE = (
@@ -203,15 +205,17 @@ def build_persona_prompt(
             parts.append(PROJECT_CONTEXT_BLOCK)
         if plan.is_code:
             parts.append(CODE_MODULE)
-        elif plan.needs_cards or plan.intent in {"demostracion", "resolucion", "verificacion_dimensional"}:
+        elif (
+            plan.needs_cards
+            or plan.intent in {"demostracion", "resolucion", "verificacion_dimensional", "ensenanza_conceptual", "consulta_tecnica_breve"}
+            or debate_mode
+        ):
             parts.append(MATH_MODULE)
             parts.append(SCIENTIFIC_RIGOR_MODULE)
-            if level in {"intuitivo", "principiante"}:
+            if level in {"intuitivo", "principiante", "sin_conocimientos"}:
                 parts.append("Adapta la explicación a un nivel intuitivo y accesible, definiendo cada concepto antes de formalizar.")
-            elif level in {"formal", "avanzado", "investigacion"}:
+            elif level in {"formal", "avanzado", "investigacion", "investigador"}:
                 parts.append("Mantén rigor universitario/avanzado, señalando hipótesis y límites de validez.")
-        elif debate_mode:
-            parts.append(SCIENTIFIC_RIGOR_MODULE)
         if plan.needs_lab:
             parts.append(UNIVERSAL_VIZ_MODULE)
     else:

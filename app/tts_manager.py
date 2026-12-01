@@ -172,7 +172,7 @@ class TTSManager:
         return self.manual_provider_override
 
     def set_provider_override(self, provider: str | None) -> str:
-        allowed = {None, "auto", "fish", "google", "piper", "local", "windows"}
+        allowed = {None, "auto", "fish", "openai", "google", "piper", "local", "windows"}
         if provider not in allowed:
             raise Fault(f"Proveedor TTS no reconocido: {provider}")
         self.manual_provider_override = None if provider in (None, "auto") else provider
@@ -203,7 +203,9 @@ class TTSManager:
         if self.manual_provider_override:
             ov = self.manual_provider_override
             if ov == "fish":
-                return ["fish", "google", "piper", "local_os"] if config.TTS_FALLBACK else ["fish"]
+                return ["fish", "openai", "google", "piper", "local_os"] if config.TTS_FALLBACK else ["fish"]
+            if ov == "openai":
+                return ["openai", "fish", "piper", "local_os"] if config.TTS_FALLBACK else ["openai"]
             if ov == "google":
                 return ["google", "piper", "local_os"] if config.TTS_FALLBACK else ["google"]
             if ov == "piper":
@@ -214,9 +216,11 @@ class TTSManager:
             return ["piper", "windows"]
         if config.TTS.kind == "compatible":
             return ["compatible", "piper", "local_os"]
-        # Orden solicitado: 1. Fish Audio -> 2. Google Cloud TTS -> 3. Piper offline -> 4. OS local
+        # Orden: Fish -> OpenAI TTS (si hay clave) -> Google Cloud TTS (si hay clave) -> Piper offline -> OS local
         order = ["fish"]
         if config.TTS_FALLBACK:
+            if config.OPENAI_API_KEY:
+                order.append("openai")
             if config.GOOGLE_TTS_KEY:
                 order.append("google")
             order.extend(["piper", "local_os"])
@@ -332,6 +336,30 @@ class TTSManager:
                         raise
                     self._mark_degraded("fish", first_provider_error)
                     fallback_used = True
+                    continue
+
+            if provider == "openai":
+                if not config.OPENAI_API_KEY or self._is_degraded("openai"):
+                    continue
+                try:
+                    from .cognitive.providers_openai import synthesize_openai_tts
+                    wav = await synthesize_openai_tts(providers.http, plain_text, lang=lang)
+                    self._mark_healthy("openai")
+                    self.active_provider = "openai"
+                    pkt = {
+                        "encoding": "file",
+                        "provider": "openai",
+                        "voice": config.OPENAI_TTS_VOICE,
+                        "language": lang,
+                        "data": base64.b64encode(wav).decode("ascii"),
+                    }
+                    if fallback_used:
+                        pkt["fallback_reason"] = first_provider_error
+                    yield pkt
+                    return
+                except Fault as exc:
+                    errors.append(str(exc))
+                    self._mark_degraded("openai", str(exc))
                     continue
 
             if provider == "google":

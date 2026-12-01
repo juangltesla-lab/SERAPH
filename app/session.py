@@ -37,6 +37,7 @@ from .cognitive import (
     parse_voice_command,
     reformulate_speech_segment,
 )
+from .cognitive.adaptive_pedagogy import education_manager
 from .cognitive.capabilities import build_capability_prompt_block
 from .cognitive.channel_guard import (
     ChannelEnvelope,
@@ -46,6 +47,7 @@ from .cognitive.channel_guard import (
     sanitize_for_speech_channel,
     strip_tool_and_raw_artifacts,
 )
+from .cognitive.communication import build_dual_turn_response, extract_natural_narration_from_visual
 from .cognitive.math_repr import represent
 from .cognitive.pedagogy import classify_pedagogy
 from .cognitive.sipe import process_tool_result
@@ -1271,19 +1273,26 @@ class Session:
                         asyncio.to_thread(infer_dynamic_viz_from_question, text)
                     )
 
-                # Determinar modo de narración (Modo Natural vs Modo Matemático Exacto) y si procede streaming especulativo
+                # Modo seguro de clase (SERAPH Education Preview · Sec. 23.1): control del profesor sobre voz/respaldo
+                if education_manager.safe_mode.enabled:
+                    if education_manager.safe_mode.voice_policy == "text_only":
+                        speak = False
+                    elif education_manager.safe_mode.voice_policy == "piper_only" and tts_manager.manual_override != "piper":
+                        tts_manager.set_provider_override("piper")
+
+                # Determinar modo de narración (Modo Natural vs Modo Matemático Exacto) y streaming progresivo de <<<VOZ>>>
                 narration_mode = detect_narration_mode(text, detailed=self.detail)
                 turn_exact_math = narration_mode == NarrationMode.EXACT_MATH
                 scientific_guard_topic = bool(re.search(
-                    r"\b(campo\s+phi|campo\s+fi|gravedad|renormaliz|singularidad|materia\s+oscura|ecuaci[oó]n|lagrangian|tensor|cu[aá]ntic|relatividad|schr[öo]dinger|alembert|hamilton|einstein|integral|derivada|matriz|simulaci[oó]n)\b",
+                    r"\b(campo\s+phi|campo\s+fi|gravedad|renormaliz|singularidad|materia\s+oscura|simulaci[oó]n)\b",
                     text,
                     re.I,
                 ))
                 tool_decls = tool_registry.declarations_for_query(text, session=self)
-                # No hacer streaming vocal especulativo en consultas con herramientas o física/matemáticas complejas:
-                # garantiza que la respuesta completa pase por la Guardia Científica (Sec. 16) + KaTeX/SRE + USSE antes de hablar.
+                # Streaming progresivo seguro de <<<VOZ>>> (Sec. 15: reduce TTFA de ~20s a ~2.5-3.5s):
+                # emite la primera unidad oral limpia en cuanto llega dentro de <<<VOZ>>> mientras <<<PIZARRA>>> se genera.
                 live_stream_speech = speak and (not plan.needs_cards) and (not plan.is_code) and (not tool_decls) and (not scientific_guard_topic) and (not turn_exact_math)
-                progressive_voz_stream = False
+                progressive_voz_stream = speak and (not plan.is_code) and (not tool_decls) and (not turn_exact_math) and (not scientific_guard_topic)
                 voz_stream_started = False
                 voz_stream_closed = False
                 voz_stream_buf = ""
@@ -1391,16 +1400,18 @@ class Session:
                                                 "context_mode": ctx_mode,
                                             })
                                     elif not _has_unclosed_math_or_code(voz_stream_buf):
-                                        ready_piece, voz_stream_buf = extract_complete_vocal_prefix(voz_stream_buf, min_chars=185)
+                                        ready_piece, voz_stream_buf = extract_complete_vocal_prefix(voz_stream_buf, min_chars=95)
                                         if ready_piece:
                                             cleaned_piece, _ = strip_internal_cues(ready_piece)
                                             cleaned_piece = re.sub(r"\[(?:PASO|STEP|EQ|CODE)\s+[^\]]+\]", "", cleaned_piece, flags=re.I).strip()
                                             if cleaned_piece:
+                                                if not streamed_voz_live:
+                                                    record(self.turn, "primera_narracion_valida", (time.perf_counter() - self.started) * 1000, "ok", "progressive_voz")
                                                 streamed_voz_live = True
                                                 speech_chunk_idx += 1
                                                 queue.put_nowait({
-                                                    "id": f"{self.turn}-{speech_chunk_idx}",
-                                                    "step_id": f"{self.turn}-{speech_chunk_idx}",
+                                                    "id": f"{self.turn}-voz-{speech_chunk_idx}",
+                                                    "step_id": f"{self.turn}-{min(speech_chunk_idx, 1)}",
                                                     "spoken": cleaned_piece,
                                                     "brief": cleaned_piece,
                                                     "expression_cue": dict(latest_expr_cue) if latest_expr_cue else None,
@@ -1765,18 +1776,35 @@ class Session:
                     )
                     rendered_steps.append(step)
 
-                # 4) Construir correspondencia semántica Voz ↔ Tarjeta ↔ Ecuación ↔ Código
-                narration_source = explicit_voz if explicit_voz else full_clean_markdown
+                # 4) Construir correspondencia semántica Voz ↔ Tarjeta ↔ Ecuación ↔ Código (Doble Representación Sec. 7)
+                #    REGLA CRÍTICA: si el modelo omitió <<<VOZ>>> y estamos en Modo Natural, JAMÁS leer el documento
+                #    visual LaTeX/Markdown entero por SRE; extraer únicamente la prosa explicativa coherente.
+                if explicit_voz:
+                    narration_source = explicit_voz
+                elif turn_exact_math:
+                    narration_source = full_clean_markdown
+                else:
+                    narration_source = extract_natural_narration_from_visual(full_clean_markdown, lang=lang)
                 synced_segments = parse_synced_speech_segments(narration_source, rendered_steps)
                 # Asociar a cada tarjeta su propia narración natural (para "Repetir paso")
-                if synced_segments and explicit_voz:
+                if synced_segments:
                     per_step_texts: dict[str, list[str]] = {}
                     for seg in synced_segments:
-                        clean_seg, _ = reformulate_speech_segment(
-                            seg["spoken"], context_mode=ctx_mode, lang=lang, detailed=self.detail
+                        u_seg = usse.process(
+                            seg["spoken"],
+                            channel=MessageChannel.SPEECH_CONTENT,
+                            provider=tts_manager.active_provider or "fish",
+                            lang=lang,
+                            context_mode=ctx_mode,
+                            detailed=turn_exact_math,
+                            turn_id=self.turn,
+                            segment_id=seg.get("id", ""),
+                            record_trace=False,
                         )
-                        if clean_seg:
-                            per_step_texts.setdefault(seg["step_id"], []).append(clean_seg)
+                        if u_seg.passed and u_seg.speech_text:
+                            seg["spoken"] = u_seg.speech_text
+                            seg["brief"] = u_seg.speech_text
+                            per_step_texts.setdefault(seg["step_id"], []).append(u_seg.speech_text)
                     for st in rendered_steps:
                         segs = per_step_texts.get(st["id"])
                         if segs:
@@ -1849,9 +1877,28 @@ class Session:
                 pedagogy=meta["pedagogy"],
                 math_active=math_active,
             )
-            # Recalcular speech_text contextual/multilingüe limpio (priorizando canal verbal <<<VOZ>>> si existió)
-            speech_src_for_card = explicit_voz if explicit_voz else full_clean_markdown
-            clean_speech_full, _ = validate_speech_text(speech_src_for_card, context_mode=ctx_mode, lang=lang, detailed=self.detail)
+            # Recalcular speech_text limpio desde la narración real (nunca desde LaTeX visual crudo en Modo Natural)
+            speech_src_for_card = narration_source if narration_source else extract_natural_narration_from_visual(full_clean_markdown, lang=lang)
+            u_card = usse.process(
+                speech_src_for_card,
+                channel=MessageChannel.SPEECH_CONTENT,
+                provider=tts_manager.active_provider or "fish",
+                lang=lang,
+                context_mode=ctx_mode,
+                detailed=turn_exact_math,
+                turn_id=self.turn,
+                segment_id=f"{self.turn}-card",
+                record_trace=False,
+            )
+            clean_speech_full = u_card.speech_text
+            dual_turn = build_dual_turn_response(
+                turn_id=self.turn,
+                rendered_steps=rendered_steps,
+                synced_segments=synced_segments,
+                speech_text=clean_speech_full,
+                language="es-CO" if lang == "es" else lang,
+                interaction_mode=education_manager.interaction_mode.value,
+            ).to_dict()
 
             card = {
                 "id": self.turn,
@@ -1866,6 +1913,8 @@ class Session:
                 "display_text": full_clean_markdown,
                 "speech_text": clean_speech_full,
                 "speech_segments": split_speech_segments(clean_speech_full),
+                "dual_turn": dual_turn,
+                "interaction_mode": education_manager.interaction_mode.value,
                 "equations": structured.equations,
                 "definitions": structured.definitions,
                 "validation": structured.validation,

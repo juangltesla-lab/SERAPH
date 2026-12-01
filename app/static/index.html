@@ -183,30 +183,72 @@
 <section id="sheet-settings" class="sheet" hidden aria-label="Ajustes y Diagnóstico">
   <div class="sheet-head"><h2>Ajustes y Diagnóstico Técnico</h2><button type="button" class="secondary" data-close-sheet>Cerrar</button></div>
   <div class="settings-body">
-    <!-- Motor cognitivo híbrido -->
+    <!-- SERAPH Education Preview: Pedagogía Adaptativa y Respaldo de Clase -->
+    <div class="settings-section settings-wide">
+      <h3>SERAPH Education Preview · Modo Pedagógico y Respaldo de Clase</h3>
+      <div class="fields settings-grid">
+        <label for="edu-mode-select">Modo de interacción
+          <select id="edu-mode-select">
+            <option value="conversacional">Conversacional (natural)</option>
+            <option value="tutor">Tutor adaptativo (intuición + comprobación)</option>
+            <option value="docente_asistente">Docente asistente (clase con profesor)</option>
+            <option value="investigador">Investigador (rigor científico)</option>
+            <option value="demostracion">Demostración paso a paso</option>
+            <option value="consulta_rapida">Consulta rápida</option>
+          </select>
+        </label>
+        <label for="edu-learner-select">Interlocutor activo (perfiles separados)
+          <select id="edu-learner-select">
+            <option value="juan_principal">Juan (usuario principal · «Jefe»)</option>
+            <option value="estudiante_clase">Estudiante / Clase (nivel independiente)</option>
+          </select>
+        </label>
+        <label for="edu-level-select">Nivel del interlocutor
+          <select id="edu-level-select">
+            <option value="sin_conocimientos">Sin conocimientos previos</option>
+            <option value="principiante">Principiante</option>
+            <option value="universitario">Universitario</option>
+            <option value="avanzado">Avanzado</option>
+            <option value="investigador">Investigador</option>
+          </select>
+        </label>
+        <label for="edu-voice-policy">Respaldo de voz en clase
+          <select id="edu-voice-policy">
+            <option value="auto_piper">Automático (Fish → Piper offline)</option>
+            <option value="piper_only">Solo Piper offline (determinista sin red)</option>
+            <option value="text_only">Solo texto + tarjetas + gráficas (sin voz)</option>
+          </select>
+        </label>
+      </div>
+      <label class="check"><input id="edu-safe-mode" type="checkbox"> Activar Modo Seguro de Clase (prioriza estabilidad y respaldo inmediato)</label>
+      <small id="edu-status-summary" role="status">SERAPH Education Preview · listo.</small>
+    </div>
+
+    <!-- Motor cognitivo intercambiable -->
     <div class="settings-section">
-      <h3>Motor cognitivo híbrido (Gemini + Local)</h3>
+      <h3>Motor cognitivo intercambiable (Gemini · OpenAI · Local)</h3>
       <div class="fields">
         <label for="ai-mode-select">Modo operativo
           <select id="ai-mode-select">
-            <option value="auto">Automático (Gemini principal + respaldo local)</option>
-            <option value="local">Solo núcleo local (privacidad / sin internet)</option>
+            <option value="auto">Automático (principal + respaldo local)</option>
             <option value="gemini">Priorizar Gemini (con respaldo automático)</option>
-            <option value="advanced">Científico avanzado (Gemini Pro)</option>
+            <option value="openai">OpenAI Responses API (requiere OPENAI_API_KEY)</option>
+            <option value="local">Solo núcleo local (privacidad / sin internet)</option>
+            <option value="advanced">Científico avanzado (modelo de razonamiento)</option>
           </select>
         </label>
         <div class="settings-grid">
           <label for="ai-fast-model">Modelo rápido
             <select id="ai-fast-model">
-              <option value="gemini-2.5-flash">gemini-2.5-flash</option>
-              <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
+              <option value="gemini-3.1-flash-lite-preview">gemini-3.1-flash-lite-preview (recomendado)</option>
               <option value="gemini-3-flash-preview">gemini-3-flash-preview</option>
+              <option value="gemini-2.5-flash">gemini-2.5-flash</option>
             </select>
           </label>
           <label for="ai-adv-model">Modelo científico avanzado
             <select id="ai-adv-model">
-              <option value="gemini-2.5-flash">gemini-2.5-flash (estable)</option>
               <option value="gemini-3-flash-preview">gemini-3-flash-preview</option>
+              <option value="gemini-3.1-flash-lite-preview">gemini-3.1-flash-lite-preview</option>
               <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview (Pro)</option>
             </select>
           </label>
@@ -228,9 +270,10 @@
         <label class="check"><input id="detail-reading" type="checkbox"> Lectura matemática detallada</label>
         <label for="tts-provider-select">Proveedor de voz preferido
           <select id="tts-provider-select">
-            <option value="auto">Automático (Fish → Google → Piper offline)</option>
+            <option value="auto">Automático (Fish → OpenAI → Google → Piper offline)</option>
             <option value="fish">Fish Audio (voz SERAPH)</option>
-            <option value="piper">Piper TTS (masculina offline)</option>
+            <option value="piper">Piper TTS (masculina offline · recomendada en clase)</option>
+            <option value="openai">OpenAI Audio TTS (requiere OPENAI_API_KEY)</option>
             <option value="google">Google Cloud TTS</option>
             <option value="local">Voz local del sistema</option>
           </select>

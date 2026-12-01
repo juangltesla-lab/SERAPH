@@ -1831,19 +1831,117 @@ class SpeechQABody(BaseModel):
     run_stt: bool = True
 
 
+class EducationStateUpdate(BaseModel):
+    interaction_mode: str | None = None
+    active_learner_id: str | None = None
+    learner_level: str | None = None
+    learner_discipline: str | None = None
+    safe_mode_enabled: bool | None = None
+    voice_policy: str | None = None
+
+
+class LearnerUpsertBody(BaseModel):
+    learner_id: str = Field(min_length=1, max_length=40)
+    name: str = Field(min_length=1, max_length=80)
+    level: str = "principiante"
+    discipline: str = "general"
+    goals: list[str] | None = None
+    activate: bool = True
+
+
+class LearnerFeedbackBody(BaseModel):
+    learner_id: str | None = None
+    concept: str = Field(min_length=1, max_length=100)
+    understood: bool
+    note: str = ""
+
+
+@app.get("/api/education/state")
+def get_education_state():
+    from .cognitive.adaptive_pedagogy import education_manager
+
+    return education_manager.snapshot()
+
+
+@app.put("/api/education/state")
+def put_education_state(body: EducationStateUpdate):
+    from .cognitive.adaptive_pedagogy import education_manager
+
+    snap = education_manager.update_state(
+        interaction_mode=body.interaction_mode,
+        active_learner_id=body.active_learner_id,
+        learner_level=body.learner_level,
+        learner_discipline=body.learner_discipline,
+        safe_mode_enabled=body.safe_mode_enabled,
+        voice_policy=body.voice_policy,
+    )
+    # Aplicar política inmediata del modo seguro de clase sobre TTSManager si corresponde
+    if snap["safe_mode"]["enabled"] and snap["safe_mode"]["voice_policy"] == "piper_only":
+        tts_manager.set_provider_override("piper")
+    elif not snap["safe_mode"]["enabled"] and tts_manager.manual_override == "piper":
+        tts_manager.set_provider_override("auto")
+    return snap
+
+
+@app.post("/api/education/learner")
+def upsert_education_learner(body: LearnerUpsertBody):
+    from .cognitive.adaptive_pedagogy import education_manager
+
+    return education_manager.upsert_learner(
+        learner_id=body.learner_id,
+        name=body.name,
+        level=body.level,
+        discipline=body.discipline,
+        goals=body.goals,
+        activate=body.activate,
+    )
+
+
+@app.post("/api/education/feedback")
+def record_education_feedback(body: LearnerFeedbackBody):
+    from .cognitive.adaptive_pedagogy import education_manager
+
+    return education_manager.record_explicit_feedback(
+        learner_id=body.learner_id,
+        concept=body.concept,
+        understood=body.understood,
+        note=body.note,
+    )
+
+
+@app.get("/api/cognitive/providers")
+async def cognitive_providers_status(request: Request, refresh: bool = False):
+    snap = cognitive_router.status_snapshot(profile=request.app.state.profile)
+    if refresh:
+        await cognitive_router.discover_gemini_models(request.app.state.providers.http, force=True)
+        await cognitive_router.discover_openai_models_cached(request.app.state.providers.http, force=True)
+        snap = cognitive_router.status_snapshot(profile=request.app.state.profile)
+    return snap
+
+
+@app.get("/api/realtime/prototype-status")
+async def realtime_prototype_status(request: Request):
+    from .cognitive.realtime_prototype import evaluate_realtime_availability
+
+    return await evaluate_realtime_availability(request.app.state.providers.http)
+
+
 @app.get("/api/speech/diagnostics")
 def speech_diagnostics(limit: int = 25):
     from .cognitive.phonetic_dict import all_phonetic_entries
     from .cognitive.usse import get_recent_speech_traces
+    from .telemetry import metrics_snapshot
 
+    tel = metrics_snapshot()
     return {
         "ok": True,
-        "engine": "USSE (KaTeX + Speech Rule Engine + Phonetic Adapters)",
+        "engine": "USSE V4 (Dual Semantic + Universal Communication + KaTeX/SRE + Phonetic Adapters)",
         "active_provider": tts_manager.active_provider,
         "provider_order": tts_manager.provider_order(),
         "fish_model": config.FISH_MODEL,
         "fish_reference_id": config.FISH_REFERENCE_ID,
         "phonetic_entries_count": len(all_phonetic_entries()),
+        "latency_stages": tel.get("stages", {}),
         "traces": get_recent_speech_traces(limit=limit),
     }
 
