@@ -501,6 +501,11 @@ const lab = createLabController(el("lab-host"), {
       socket.send(JSON.stringify({ type: "fluid_state_sync", state: snapshot }));
     }
   },
+  onCalculusStateSync: (snapshot) => {
+    if (ready && socket?.readyState === WebSocket.OPEN && snapshot) {
+      socket.send(JSON.stringify({ type: "calculus_state_sync", state: snapshot }));
+    }
+  },
 });
 
 const output = player({
@@ -764,6 +769,13 @@ async function handleUiCommand(cmd) {
     lab.highlightFluidComponents(cmd.components);
     return;
   }
+  if (action === "calculus_update" && cmd.payload) {
+    toggleSheet(null, false);
+    lab.setCalculusView(cmd.payload);
+    if (cmd.open_lab !== false) setMode("lab");
+    setExpression({ intent: "curiosidad", intensity: 0.72, gazeTarget: "lab" });
+    return;
+  }
   if (action === "astro_view" && cmd.data) {
     toggleSheet(null, false);
     lab.setAstroView(cmd.view || "resolve", cmd.data);
@@ -906,6 +918,8 @@ function connect() {
       if (snap) socket.send(JSON.stringify({ type: "astro_state_sync", state: snap }));
       const fsnap = lab.getFluidStateSnapshot?.();
       if (fsnap) socket.send(JSON.stringify({ type: "fluid_state_sync", state: fsnap }));
+      const csnap = lab.getCalculusStateSnapshot?.();
+      if (csnap) socket.send(JSON.stringify({ type: "calculus_state_sync", state: csnap }));
       if (wantsMic && reconnectMic) void openMic();
       return;
     }
@@ -1094,7 +1108,7 @@ el("composer").onsubmit = async (e) => {
   if (speak) {
     try { await unlockAudio(); } catch {}
   }
-  if (control("text", { text, speak, visible_equation: book.getVisibleEquationContext(), astro_state: lab.getAstroViewportSnapshot?.() || null, fluid_state: lab.getFluidStateSnapshot?.() || null })) {
+  if (control("text", { text, speak, visible_equation: book.getVisibleEquationContext(), astro_state: lab.getAstroViewportSnapshot?.() || null, fluid_state: lab.getFluidStateSnapshot?.() || null, calculus_state: lab.getCalculusStateSnapshot?.() || null })) {
     addUserMessage(text);
     el("question").value = "";
     document.body.classList.remove("composer-floating");

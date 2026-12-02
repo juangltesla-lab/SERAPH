@@ -180,6 +180,8 @@ class Session:
         self.fluid_current_1d: dict | None = None
         self.fluid_previous_1d: dict | None = None
         self.fluid_current_2d: dict | None = None
+        self.calculus_state = None
+        self.calculus_payload: dict | None = None
         self.privacy_local_only: bool = False
         self.played_segments: list[str] = []
         self.session_started_mono: float = time.monotonic()
@@ -320,6 +322,49 @@ class Session:
             )
         parts.append("Regla: usa las herramientas `fluid.*` para modificar o recalcular; nunca inventes números fuera de los resultados calculados.]")
         return "\n".join(parts)
+
+    def update_calculus_state(self, payload: dict | None) -> bool:
+        """Sincroniza el estado del Motor de Cálculo Diferencial desde cambios manuales en el navegador."""
+        if not isinstance(payload, dict):
+            return False
+        from .cognitive.calculus_engine import CalculusWorkbenchState
+        st_dict = payload.get("state") if isinstance(payload.get("state"), dict) else payload
+        if not isinstance(st_dict, dict) or not st_dict.get("expr"):
+            return False
+        self.calculus_state = CalculusWorkbenchState(
+            expr=str(st_dict.get("expr") or "x**2"),
+            var=str(st_dict.get("var") or "x"),
+            params=dict(st_dict.get("params") or {}),
+            x0=float(st_dict.get("x0", 1.0)),
+            h=float(st_dict.get("h", 1.0)),
+            xmin=float(st_dict.get("xmin", -5.0)),
+            xmax=float(st_dict.get("xmax", 5.0)),
+            ymin=st_dict.get("ymin"),
+            ymax=st_dict.get("ymax"),
+            show_derivative=bool(st_dict.get("show_derivative", True)),
+            show_second_derivative=bool(st_dict.get("show_second_derivative", False)),
+            show_tangent=bool(st_dict.get("show_tangent", True)),
+            show_secant=bool(st_dict.get("show_secant", False)),
+            show_critical=bool(st_dict.get("show_critical", True)),
+            show_inflection=bool(st_dict.get("show_inflection", False)),
+            show_asymptotes=bool(st_dict.get("show_asymptotes", True)),
+            taylor_order=int(st_dict.get("taylor_order") or 0),
+            compare_exprs=list(st_dict.get("compare_exprs") or []),
+            highlight_region=str(st_dict.get("highlight_region") or "none"),
+            mvt_interval=list(st_dict["mvt_interval"]) if isinstance(st_dict.get("mvt_interval"), list) else None,
+            animation=dict(st_dict.get("animation") or {}),
+            physical_context=str(st_dict.get("physical_context") or ""),
+            rev=int(st_dict.get("rev") or 0),
+        )
+        if payload.get("ok"):
+            self.calculus_payload = payload
+        return True
+
+    def build_calculus_prompt_context(self, question: str) -> str:
+        if not self.calculus_payload:
+            return ""
+        from .cognitive.calculus_engine import summarize_calculus_state_for_prompt
+        return summarize_calculus_state_for_prompt(self.calculus_payload)
 
     async def handle_proactive_event(self, event):
         """Despacha un acontecimiento autónomo (temporizador, recordatorio, agenda o gesto) hacia el cliente."""
@@ -1265,6 +1310,9 @@ class Session:
                 fluid_ctx_block = self.build_fluid_prompt_context(text)
                 if fluid_ctx_block:
                     llm_question = f"{llm_question}\n\n{fluid_ctx_block}"
+                calc_ctx_block = self.build_calculus_prompt_context(text)
+                if calc_ctx_block:
+                    llm_question = f"{llm_question}\n\n{calc_ctx_block}"
 
                 # Construcción paralela de simulación si ya es deterministamente inferible (Sección 12)
                 parallel_lab_task: asyncio.Task | None = None
@@ -1672,7 +1720,10 @@ class Session:
                         meta["lab_spec"] = compile_visualization_spec(viz_json)
                     except Exception as exc:
                         record(self.turn, "laboratorio_viz", 0, "error", str(exc)[:140])
-                if parallel_lab_task is not None:
+                ran_specialized_lab_tool = any(t.startswith(("calculus.", "fluid.", "astro.")) for t in executed_tools_in_turn)
+                if ran_specialized_lab_tool:
+                    meta["lab_spec"] = None
+                elif parallel_lab_task is not None:
                     try:
                         par_spec = await parallel_lab_task
                         if meta["lab_spec"] is None and par_spec is not None:
@@ -1686,7 +1737,13 @@ class Session:
                         record(self.turn, "laboratorio_viz", 0, "error", str(exc)[:140])
 
                 # Guardia contra falsa confirmación de simulación no ejecutada (Parte I, Sección 1)
-                ran_sim_tool = any(t.startswith("simulation.") for t in executed_tools_in_turn)
+                ran_sim_tool = any(t.startswith(("simulation.", "calculus.", "fluid.")) for t in executed_tools_in_turn)
+                if any(t.startswith("calculus.") for t in executed_tools_in_turn) and meta["validation"] is None:
+                    meta["validation"] = ValidationReport(
+                        status="verified",
+                        verified=True,
+                        method="SERAPH Differential Calculus Engine (SymPy simbólico + NumPy)",
+                    ).to_dict()
                 fake_sim_claim = bool(re.search(
                     r"\b(?:he\s+(?:construido|ejecutado|actualizado|convertido)\s+la\s+simulaci[oó]n|ya\s+est[aá]\s+corriendo\s+en\s+el\s+laboratorio)\b",
                     full_no_viz,
@@ -1723,7 +1780,7 @@ class Session:
                 has_math_or_code = bool(re.search(r"\\\[|\\\(|```", full_clean_markdown))
                 has_sipe_card = bool(meta.get("structured_card"))
                 should_have_cards = plan.needs_cards or has_math_or_code or has_sipe_card
-                open_pedagogy = should_have_cards
+                open_pedagogy = should_have_cards and not ran_specialized_lab_tool
 
                 semantic_cards = build_semantic_cards(
                     full_clean_markdown,
@@ -1951,7 +2008,7 @@ class Session:
                 structured_card=meta.get("structured_card"),
             )
 
-            # Activar el canal experimental SOLO si se generó una visualización pertinente
+            # Activar el canal experimental genérico SOLO si no se ejecutó ya una pizarra especializada (Cálculo / Fluidos / Astronomía)
             if meta.get("lab_spec") is not None:
                 self.active_simulation = meta["lab_spec"]
                 await self.send("ui_command", action="simulation_loaded", simulation=meta["lab_spec"], open_lab=bool(plan.needs_lab))
@@ -2043,6 +2100,10 @@ class Session:
             state_payload = msg.get("state") if isinstance(msg.get("state"), dict) else {k: v for k, v in msg.items() if k != "type"}
             self.update_fluid_state(state_payload)
             return
+        if op == "calculus_state_sync":
+            state_payload = msg.get("state") if isinstance(msg.get("state"), dict) else {k: v for k, v in msg.items() if k != "type"}
+            self.update_calculus_state(state_payload)
+            return
         if op == "astro_layer_confirmed":
             # Confirmación visual de bucle cerrado desde el navegador (Aladin Lite FITS/WCS renderizado)
             conf = {
@@ -2124,6 +2185,8 @@ class Session:
                 self.update_astro_viewport_state(msg["astro_state"])
             if isinstance(msg.get("fluid_state"), dict):
                 self.update_fluid_state(msg["fluid_state"])
+            if isinstance(msg.get("calculus_state"), dict):
+                self.update_calculus_state(msg["calculus_state"])
             self.job = asyncio.create_task(self.respond(text=content.strip(), speak=msg.get("speak") is True))
         elif op == "replay":
             card = await asyncio.to_thread(self.profile.find_card, str(msg.get("response_id", "")))

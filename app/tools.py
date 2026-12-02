@@ -78,6 +78,7 @@ def _infer_family(name: str) -> str:
         "reminder": "temporal",
         "agenda": "temporal",
         "simulation": "simulation",
+        "calculus": "calculus",
         "astro": "astronomy",
         "web": "web",
         "interface": "interface",
@@ -118,6 +119,8 @@ class ToolRegistry:
         self._tools: dict[str, ToolSpec] = {}
         self._executed_ids: set[str] = set()
         self._register_builtin_tools()
+        from .cognitive.calculus_tools import register_calculus_tools
+        register_calculus_tools(self, ToolSpec)
 
     def register(self, spec: ToolSpec):
         self._tools[spec.name] = spec
@@ -188,6 +191,21 @@ class ToolRegistry:
             q,
         ):
             fams.add("web")
+        if re.search(
+            r"\b(derivad\w*|limite\w*|asintot\w*|tangent\w*|secant\w*|critico\w*|inflexion|concav\w*|"
+            r"creciente|decreciente|maximo\w*|minimo\w*|taylor|rolle|valor\s+medio|incremento\s+h|"
+            r"pendiente|funcion\s+(?:exponencial|cuadratica|cubica|seno|coseno|logaritm|racional)|"
+            r"grafica\w*|desplaza\s+la\s+recta|acerca\s+(?:lentamente\s+)?los\s+dos\s+puntos|"
+            r"frecuencia\s+de\s+la\s+funcion|deten\s+la\s+animacion|calculo\s+diferencial|gradiente|parcial\w*)\b",
+            q,
+        ):
+            fams.add("calculus")
+        if session is not None and getattr(session, "calculus_payload", None) is not None:
+            if re.search(
+                r"\b(cambia|ajusta|mueve|desplaza|acerca|resalta|compara|deten|pausa|anima|reinicia|restablece|explica|desarrolla|parametro|punto|curva|grafica)\b",
+                q,
+            ):
+                fams.add("calculus")
         if re.search(
             r"\b(fluido|fluidos|hidraulic\w*|deposito|depositos|tuberia|tuberias|bomba|bombas|"
             r"valvula|valvulas|caudal|npsh|cavitacion|bernoulli|darcy|weisbach|colebrook|"

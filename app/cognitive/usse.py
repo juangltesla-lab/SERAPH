@@ -152,11 +152,15 @@ _UNICODE_MATH_EXTRA: tuple[tuple[str, str], ...] = (
     ("→", " tiende a "),
     ("←", " proviene de "),
     ("∀", " para todo "),
+    ("∄", " no existe "),
     ("∃", " existe "),
+    ("∅", " conjunto vacío "),
     ("∈", " pertenece a "),
     ("∉", " no pertenece a "),
     ("⊆", " subconjunto de "),
+    ("⊇", " superconjunto de "),
     ("⊂", " contenido en "),
+    ("⊃", " contiene a "),
     ("∪", " unión "),
     ("∩", " intersección "),
     ("∝", " es proporcional a "),
@@ -182,10 +186,63 @@ _UNICODE_MATH_EXTRA: tuple[tuple[str, str], ...] = (
     ("√", " raíz cuadrada de "),
     ("⊗", " producto tensorial "),
     ("⊕", " suma directa "),
+    ("⊥", " perpendicular a "),
+    ("∥", " paralelo a "),
+    ("∠", " ángulo "),
+    ("∘", " compuesto con "),
     ("·", " por "),
     ("×", " por "),
     ("÷", " dividido entre "),
 )
+
+
+def disambiguate_ambiguous_characters(text: str, *, lang: str = "es") -> str:
+    """Desambiguador contextual de caracteres (Sección 3):
+    Distingue guion tipográfico de signo negativo, resta, rango numérico, prima de derivada vs
+    minutos/segundos de arco, y superíndices/subíndices según el entorno sintáctico real.
+    """
+    s = text or ""
+    if not s or lang != "es":
+        return s
+
+    # 1. Guion largo (—) o en-dash espaciado ( – ) en prosa -> pausa de coma, JAMÁS "menos"
+    s = re.sub(r"\s*[—]\s*", ", ", s)
+    s = re.sub(r"(?<=[A-Za-zÀ-ÖØ-öø-ÿ])\s+[–]\s+(?=[A-Za-zÀ-ÖØ-öø-ÿ])", ", ", s)
+
+    # 2. Rango numérico con en-dash (ej. "2–5", "10–20") -> "de 2 a 5" (antes de tratar signos negativos)
+    s = re.sub(r"(?<![\d.,-])(\d+(?:[.,]\d+)?)\s*–\s*(\d+(?:[.,]\d+)?)(?![\d.,])", r"de \1 a \2", s)
+
+    # 3. Prima de derivada vs minutos/segundos de arco:
+    #    Tras letra de función (f'(x), f''(x), f′(x), g″(x), y') -> derivada prima / segunda
+    #    (Cuando sigue a un dígito como 50′ o 13.7″ NO se toca aquí; lo maneja el normalizador de coordenadas)
+    s = re.sub(r"\b([fghypqrFGH])(?:'{3}|‴)\s*\(", r"\1 tercera de (", s)
+    s = re.sub(r"\b([fghypqrFGH])(?:'{2}|″)\s*\(", r"\1 segunda de (", s)
+    s = re.sub(r"\b([fghypqrFGH])(?:'|′)\s*\(", r"\1 prima de (", s)
+    s = re.sub(r"\b([fghypqrFGH])(?:'{2}|″)(?=\s*(?:=|,|\.|;|$|\s))", r"\1 segunda", s)
+    s = re.sub(r"\b([fghypqrFGH])(?:'|′)(?=\s*(?:=|,|\.|;|$|\s))", r"\1 prima", s)
+
+    # 4. Resta binaria explícita entre expresiones o números espaciados ("4.41 - 4", "f(x) - g(x)", "x - 2")
+    #    Preserva intactos los guiones compuestos sin espacios ("espacio-tiempo", "ácido-base", "Euler-Lagrange")!
+    s = re.sub(r"(?<=[0-9)\]])\s+[−-]\s+(?=[0-9A-Za-z(])", " menos ", s)
+    s = re.sub(r"(?<=\b[xyztuvabcdfgh])\s+[−-]\s+(?=[0-9A-Za-z(])", " menos ", s)
+    s = re.sub(r"(?<=[0-9])\s*−\s*(?=[0-9])", " menos ", s)
+
+    # 5. Signo negativo unario delante de números o variables ("-5", "−20", "(-2)", "= -3.5", "x^-2")
+    s = re.sub(r"\^\s*\{?\s*[−-]\s*(\d+)\s*\}?", r" elevado a menos \1", s)
+    s = re.sub(r"(?:(?<=^)|(?<=[\s(,;:=]))[−-]\s*(\d+(?:[.,]\d+)?)", r"menos \1", s)
+
+    # 6. Subíndices simples en texto suelto (x_0 -> "x sub 0", v_0 -> "v sub 0") sin tocar snake_case de palabras
+    s = re.sub(r"\b([A-Za-z])_(\d+)\b", r"\1 sub \2", s)
+
+    # 7. Superíndices Unicode comunes (⁻¹, ⁻², ², ³)
+    sup_neg = {"⁻¹": " elevado a menos uno", "⁻²": " elevado a menos dos", "⁻³": " elevado a menos tres"}
+    for k, v in sup_neg.items():
+        if k in s:
+            s = s.replace(k, v)
+    s = re.sub(r"([A-Za-z)\]])²", r"\1 al cuadrado", s)
+    s = re.sub(r"([A-Za-z)\]])³", r"\1 al cubo", s)
+
+    return s
 
 _ASTRO_CATALOG_RE = re.compile(
     r"\b(NGC|IC|MESSIER|HIP|HD|HR|TYC|PSR|SGR|GW|GRB|ABELL|ARP|UGC|PGC|WISE|2MASS)\s*([0-9]+[A-Za-z]?)\b",
@@ -306,7 +363,8 @@ def _normalize_universal_spanish_linguistics(text: str, *, lang: str = "es") -> 
     # 4. Catálogos astronómicos
     s = _normalize_astronomy_identifiers(s)
 
-    # 5. Símbolos matemáticos Unicode universales
+    # 5. Desambiguación contextual de caracteres (guion vs negativo vs resta vs rango vs prima) + Unicode matemático
+    s = disambiguate_ambiguous_characters(s, lang=lang)
     for sym, spoken in _UNICODE_MATH_EXTRA:
         if sym in s:
             s = s.replace(sym, spoken)
@@ -314,12 +372,12 @@ def _normalize_universal_spanish_linguistics(text: str, *, lang: str = "es") -> 
     # 6. Normalizador científico existente (coordenadas RA/Dec, decimales con coma, notación científica, negativos)
     s = normalize_scientific_spanish(s)
 
-    # 7. Signo menos delante de números residuales ("-20" -> "menos 20", "−5" -> "menos 5")
-    s = re.sub(r"(?:(?<=^)|(?<=[\s(,;:]))[−-]\s*(\d+(?:[.,]\d+)?)", r"menos \1", s)
-    # Decimales con punto en números restantes ("3.14" -> "3 coma 14", evitando versiones o fechas como 2026.11.30)
+    # 7. Signo menos delante de números residuales y decimales con punto restantes
+    s = re.sub(r"(?:(?<=^)|(?<=[\s(,;:=]))[−-]\s*(\d+(?:[.,]\d+)?)", r"menos \1", s)
     s = re.sub(r"(?<![.\d])(\d+)\.(\d+)(?![.\d])", r"\1 coma \2", s)
 
-    # 8. Limpiar pipes de tablas Markdown, asteriscos huérfanos, tipografía SRE y palabras deletreadas
+    # 8. Limpiar símbolos Unicode desconocidos no pronunciables (sin inventar pronunciaciones) y artefactos tipográficos
+    s = re.sub(r"[\u2190-\u23ff\u25a0-\u27ef\u2900-\u2bff\U0001d400-\U0001d7ff]", " ", s)
     s = re.sub(r"\s*\|\s*", ". ", s)
     s = re.sub(r"\bnegrita\s+de\s+pizarra\b", "", s, flags=re.I)
     s = re.sub(

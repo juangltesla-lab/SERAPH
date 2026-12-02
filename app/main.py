@@ -1856,6 +1856,114 @@ class LearnerFeedbackBody(BaseModel):
     note: str = ""
 
 
+class CalculusAnalyzeBody(BaseModel):
+    expr: str = Field(default="x**2", min_length=1, max_length=260)
+    var: str = Field(default="x", max_length=4)
+    params: dict[str, float] = Field(default_factory=dict)
+    x0: float = 1.0
+    h: float = 1.0
+    xmin: float = -5.0
+    xmax: float = 5.0
+    ymin: float | None = None
+    ymax: float | None = None
+    show_derivative: bool = True
+    show_second_derivative: bool = False
+    show_tangent: bool = True
+    show_secant: bool = False
+    show_critical: bool = True
+    show_inflection: bool = False
+    show_asymptotes: bool = True
+    taylor_order: int = 0
+    compare_exprs: list[str] = Field(default_factory=list)
+    highlight_region: str = "none"
+    mvt_interval: list[float] | None = None
+    animation: dict[str, Any] = Field(default_factory=dict)
+    physical_context: str = ""
+    rev: int = 0
+
+
+class CalculusLimitBody(BaseModel):
+    expr: str = Field(min_length=1, max_length=260)
+    point: str | float = 0.0
+    direction: str = "+-"
+    var: str = "x"
+    params: dict[str, float] = Field(default_factory=dict)
+
+
+class CalculusDerivativeBody(BaseModel):
+    expr: str = Field(default="x**2", max_length=260)
+    var: str = "x"
+    order: int = Field(default=1, ge=1, le=6)
+    point: float | None = None
+    params: dict[str, float] = Field(default_factory=dict)
+    implicit_equation: str = ""
+
+
+@app.post("/api/calculus/analyze")
+async def calculus_analyze_endpoint(body: CalculusAnalyzeBody):
+    from .cognitive.calculus_engine import CalculusWorkbenchState, analyze_and_build_workbench
+
+    try:
+        st = CalculusWorkbenchState(
+            expr=body.expr,
+            var=body.var,
+            params=dict(body.params),
+            x0=body.x0,
+            h=body.h,
+            xmin=body.xmin,
+            xmax=body.xmax,
+            ymin=body.ymin,
+            ymax=body.ymax,
+            show_derivative=body.show_derivative,
+            show_second_derivative=body.show_second_derivative,
+            show_tangent=body.show_tangent,
+            show_secant=body.show_secant,
+            show_critical=body.show_critical,
+            show_inflection=body.show_inflection,
+            show_asymptotes=body.show_asymptotes,
+            taylor_order=body.taylor_order,
+            compare_exprs=list(body.compare_exprs),
+            highlight_region=body.highlight_region,
+            mvt_interval=list(body.mvt_interval) if body.mvt_interval else None,
+            animation=dict(body.animation) if body.animation else {"active": False, "param": "h", "from": 2.0, "to": 0.02, "speed": 1.0},
+            physical_context=body.physical_context,
+            rev=body.rev,
+        )
+        return await asyncio.to_thread(analyze_and_build_workbench, st)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/calculus/limit")
+async def calculus_limit_endpoint(body: CalculusLimitBody):
+    from .cognitive.calculus_engine import compute_limit_analysis
+
+    try:
+        return await asyncio.to_thread(
+            compute_limit_analysis, body.expr, point=body.point, direction=body.direction, var=body.var, params=body.params
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/calculus/derivative")
+async def calculus_derivative_endpoint(body: CalculusDerivativeBody):
+    from .cognitive.calculus_engine import compute_derivative_analysis
+
+    try:
+        return await asyncio.to_thread(
+            compute_derivative_analysis,
+            body.expr,
+            var=body.var,
+            order=body.order,
+            point=body.point,
+            params=body.params,
+            implicit_equation=body.implicit_equation,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 @app.get("/api/education/state")
 def get_education_state():
     from .cognitive.adaptive_pedagogy import education_manager

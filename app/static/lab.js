@@ -10,6 +10,7 @@
  */
 import { appendSafeMathML, appendSafeSvg, renderDefinitionSymbol } from "./markdown_math.js";
 import { renderFluidsWorkbench } from "./fluids_ui.js";
+import { renderCalculusWorkbench } from "./calculus_ui.js";
 import { createHilBench } from "./hil.js";
 
 function el(tag, text, cls) {
@@ -763,7 +764,7 @@ const TAB_SESSION_ID = (() => {
   }
 })();
 
-export function createLabController(container, { onBack, onReplay, onNotice, onCatalogChange, onAstroLayerConfirmed, onAstroStateSync, onFluidStateSync } = {}) {
+export function createLabController(container, { onBack, onReplay, onNotice, onCatalogChange, onAstroLayerConfirmed, onAstroStateSync, onFluidStateSync, onCalculusStateSync } = {}) {
   let activeSimulation = null;
   let currentCard = null;
   let currentFocusedEq = null;
@@ -775,8 +776,10 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
   let activeAbortCtrl = null;
   let liveParamValues = {};
   let liveRefs = {};
-  let activeTab = "sim"; // sim | fluids | astro | web
+  let activeTab = "sim"; // sim | calculus | fluids | hil | astro | web
   let activePlayback = null;
+  let calculusPayload = null;
+  let calculusCtrl = null;
   let fluidRev = 0;
   let fluidState = (() => {
     try {
@@ -2139,6 +2142,10 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       captureLiveAladinSnapshot({ viewActive: activeTab === "astro", flush: true });
       releaseAladin({ preserveSaved: false });
     }
+    if (calculusCtrl) {
+      try { calculusCtrl.destroy(); } catch {}
+      calculusCtrl = null;
+    }
     container.replaceChildren();
     stopPlayback();
 
@@ -2146,22 +2153,24 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     const header = el("div", undefined, "lab-head");
     const titleWrap = el("div");
     const hdrTitle =
-      activeTab === "hil" ? "Banco de robótica HIL" : activeTab === "fluids"
-        ? "Mecánica de Fluidos · Hidráulica 1D y Navier–Stokes 2D"
-        : activeTab === "astro"
-          ? "Investigación Astronómica y Atlas Celeste"
-          : activeTab === "web"
-            ? "Búsqueda Web Verificable y Navegador Controlado"
-            : (activeSimulation?.title || activeScientificTopic || "Laboratorio generativo y análisis científico");
+      activeTab === "calculus"
+        ? "Motor Interactivo de Cálculo Diferencial"
+        : activeTab === "hil" ? "Banco de robótica HIL" : activeTab === "fluids"
+          ? "Mecánica de Fluidos · Hidráulica 1D y Navier–Stokes 2D"
+          : activeTab === "astro"
+            ? "Investigación Astronómica y Atlas Celeste"
+            : activeTab === "web"
+              ? "Búsqueda Web Verificable y Navegador Controlado"
+              : (activeSimulation?.title || activeScientificTopic || "Laboratorio generativo y análisis científico");
     titleWrap.append(
       el("span", "SERAPH · LABORATORIO E INVESTIGACIÓN", "eyebrow"),
       el("h2", hdrTitle)
     );
     const actions = el("div", undefined, "lab-actions");
 
-    // Pestañas integradas (Simulación | Fluidos | Astronomía | Web) — arquitectura unificada sin duplicar apps
+    // Pestañas integradas (Simulación | Cálculo | Fluidos | Robótica HIL | Astronomía | Web)
     const tabs = el("div", undefined, "lab-tabs");
-    for (const [tid, tlabel] of [["sim", "Simulación"], ["fluids", "Fluidos"], ["hil", "Robótica HIL"], ["astro", "Astronomía"], ["web", "Web"]]) {
+    for (const [tid, tlabel] of [["sim", "Simulación"], ["calculus", "Cálculo"], ["fluids", "Fluidos"], ["hil", "Robótica HIL"], ["astro", "Astronomía"], ["web", "Web"]]) {
       const tb = el("button", tlabel, "lab-tab-btn" + (activeTab === tid ? " active" : ""));
       tb.type = "button";
       tb.dataset.labTab = tid;
@@ -2190,6 +2199,22 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     }
     header.append(titleWrap, actions);
     container.append(header);
+
+    // ===== PESTAÑA CÁLCULO DIFERENCIAL INTERACTIVO (SERAPH DIFFERENTIAL CALCULUS ENGINE) =====
+    if (activeTab === "calculus") {
+      calculusCtrl = renderCalculusWorkbench(container, {
+        api,
+        initialPayload: calculusPayload,
+        onNotice,
+        onStateSync: (data) => {
+          calculusPayload = data;
+          if (onCalculusStateSync && data?.state) {
+            onCalculusStateSync(data.state);
+          }
+        },
+      });
+      return;
+    }
 
     // ===== PESTAÑA FLUIDOS: HIDRÁULICA 1D Y NAVIER–STOKES 2D =====
     if (activeTab === "hil") {
@@ -3949,6 +3974,19 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         selected_component: fluidState.selectedComponent,
         fluid_1d: compactFluid1dForSync(fluidState.fluid1d),
       };
+    },
+    setCalculusView(payload) {
+      if (!payload || typeof payload !== "object") return;
+      calculusPayload = payload;
+      if (activeTab === "calculus" && calculusCtrl && container.querySelector(".calc-workbench")) {
+        calculusCtrl.updatePayload(payload);
+        return;
+      }
+      activeTab = "calculus";
+      render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
+    },
+    getCalculusStateSnapshot() {
+      return calculusPayload?.state || null;
     },
     clearSimulation() {
       stopPlayback();

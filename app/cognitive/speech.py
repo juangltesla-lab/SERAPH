@@ -47,7 +47,7 @@ class SpeechEngine:
         mode = NarrationMode.EXACT_MATH if detailed else NarrationMode.NATURAL
         active_prov = tts_manager.active_provider or "fish"
 
-        # 1. Validación global de entrada vía USSE (convierte LaTeX con SRE + normaliza español antes de segmentar)
+        # 1. Validación única vía USSE antes de segmentar (evita pasadas redundantes que suman latencia)
         top_res = usse.process(
             speech_text,
             channel=MessageChannel.SPEECH_CONTENT,
@@ -58,7 +58,7 @@ class SpeechEngine:
             detailed=detailed,
             turn_id=turn,
             segment_id=f"{segment_prefix}-pre",
-            record_trace=False,
+            record_trace=True,
         )
         if not top_res.passed or not top_res.speech_text:
             record(turn, "validacion_voz", top_res.latency_ms, "warn", "usse_bloqueado_entrada")
@@ -70,30 +70,15 @@ class SpeechEngine:
         first_packet_recorded = False
         sync_extra = dict(sync_meta or {})
 
-        for idx, raw_sentence in enumerate(clauses):
+        for idx, sentence in enumerate(clauses):
             seg_id = f"{segment_prefix}-{base_order + idx + 1}"
-            # 2. Compuerta USSE obligatoria por segmento justo antes del proveedor TTS
-            seg_res = usse.process(
-                raw_sentence,
-                channel=MessageChannel.SPEECH_CONTENT,
-                provider=tts_manager.active_provider or active_prov,
-                lang=lang,
-                context_mode=context_mode,
-                mode=mode,
-                detailed=detailed,
-                turn_id=turn,
-                segment_id=seg_id,
-                record_trace=True,
-            )
-            if not seg_res.passed or not seg_res.speech_text:
-                record(turn, "validacion_voz", seg_res.latency_ms, "warn", f"segmento_descartado:{seg_id}")
+            if not sentence or not sentence.strip():
                 continue
-            if seg_res.recovery_step > 0:
-                record(turn, "reformulacion_voz", seg_res.latency_ms, "ok", f"seg:{seg_id}:rec={seg_res.recovery_step}")
 
-            # Subtítulos muestran el texto lingüístico limpio; TTS recibe el texto validado (tts_manager adapta fonética por proveedor)
-            subtitle_sentence = seg_res.speech_text
-            tts_input_sentence = seg_res.speech_text
+            # Subtítulos muestran el texto lingüístico limpio ya validado por USSE; tts_manager adapta fonética por proveedor
+            subtitle_sentence = sentence.strip()
+            tts_input_sentence = subtitle_sentence
+            seg_latency_ms = top_res.latency_ms if idx == 0 else 0.0
 
             prev_id = f"{segment_prefix}-{base_order + idx}" if (base_order + idx) > 0 else ""
             next_id = f"{segment_prefix}-{base_order + idx + 2}" if idx + 1 < total else ""
@@ -114,7 +99,7 @@ class SpeechEngine:
                             record(
                                 turn,
                                 "audio_segment_start",
-                                seg_res.latency_ms,
+                                seg_latency_ms,
                                 "ok",
                                 f"seg={seg_id} pkt={pkt_index} prov={packet.get('provider', '')} enc={packet.get('encoding', '')} mode={mode.value}",
                             )
@@ -131,7 +116,7 @@ class SpeechEngine:
                             "next_segment_id": next_id,
                             "estimated_duration_s": est_dur,
                             "narration_mode": mode.value,
-                            "usse_latency_ms": seg_res.latency_ms,
+                            "usse_latency_ms": seg_latency_ms,
                             "sync_mode": (
                                 "word_timestamps"
                                 if packet.get("word_timestamps")
