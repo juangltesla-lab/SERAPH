@@ -1857,8 +1857,9 @@ class LearnerFeedbackBody(BaseModel):
 
 
 class CalculusAnalyzeBody(BaseModel):
-    expr: str = Field(default="x**2", min_length=1, max_length=260)
+    expr: str = Field(default="x**2", min_length=1, max_length=360)
     var: str = Field(default="x", max_length=4)
+    lab_mode: str = "explore"
     params: dict[str, float] = Field(default_factory=dict)
     x0: float = 1.0
     h: float = 1.0
@@ -1874,9 +1875,24 @@ class CalculusAnalyzeBody(BaseModel):
     show_inflection: bool = False
     show_asymptotes: bool = True
     taylor_order: int = 0
+    taylor_orders: list[int] = Field(default_factory=list)
     compare_exprs: list[str] = Field(default_factory=list)
     highlight_region: str = "none"
     mvt_interval: list[float] | None = None
+    opt_interval: list[float] | None = None
+    transform_enabled: bool = False
+    transform_kind: str = "affine"
+    transform_A: float = 1.0
+    transform_B: float = 1.0
+    transform_H: float = 0.0
+    transform_K: float = 0.0
+    transform_aux_expr: str = "x**2"
+    limit_point: str = "0"
+    limit_delta_left: float = 0.5
+    limit_delta_right: float = 0.5
+    epsilon_delta_enabled: bool = False
+    epsilon: float = 0.5
+    delta: float = 0.25
     animation: dict[str, Any] = Field(default_factory=dict)
     physical_context: str = ""
     rev: int = 0
@@ -1907,6 +1923,7 @@ async def calculus_analyze_endpoint(body: CalculusAnalyzeBody):
         st = CalculusWorkbenchState(
             expr=body.expr,
             var=body.var,
+            lab_mode=body.lab_mode,
             params=dict(body.params),
             x0=body.x0,
             h=body.h,
@@ -1922,10 +1939,25 @@ async def calculus_analyze_endpoint(body: CalculusAnalyzeBody):
             show_inflection=body.show_inflection,
             show_asymptotes=body.show_asymptotes,
             taylor_order=body.taylor_order,
+            taylor_orders=list(body.taylor_orders),
             compare_exprs=list(body.compare_exprs),
             highlight_region=body.highlight_region,
             mvt_interval=list(body.mvt_interval) if body.mvt_interval else None,
-            animation=dict(body.animation) if body.animation else {"active": False, "param": "h", "from": 2.0, "to": 0.02, "speed": 1.0},
+            opt_interval=list(body.opt_interval) if body.opt_interval else None,
+            transform_enabled=body.transform_enabled,
+            transform_kind=body.transform_kind,
+            transform_A=body.transform_A,
+            transform_B=body.transform_B,
+            transform_H=body.transform_H,
+            transform_K=body.transform_K,
+            transform_aux_expr=body.transform_aux_expr,
+            limit_point=str(body.limit_point),
+            limit_delta_left=body.limit_delta_left,
+            limit_delta_right=body.limit_delta_right,
+            epsilon_delta_enabled=body.epsilon_delta_enabled,
+            epsilon=body.epsilon,
+            delta=body.delta,
+            animation=dict(body.animation) if body.animation else {"active": False, "param": "h", "from": 2.0, "to": 0.02, "speed": 1.0, "direction": "forward"},
             physical_context=body.physical_context,
             rev=body.rev,
         )

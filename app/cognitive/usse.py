@@ -215,32 +215,85 @@ def disambiguate_ambiguous_characters(text: str, *, lang: str = "es") -> str:
     # 3. Prima de derivada vs minutos/segundos de arco:
     #    Tras letra de función (f'(x), f''(x), f′(x), g″(x), y') -> derivada prima / segunda
     #    (Cuando sigue a un dígito como 50′ o 13.7″ NO se toca aquí; lo maneja el normalizador de coordenadas)
+    _fn_spoken = {"f": "efe", "g": "ge", "h": "hache", "p": "pe", "q": "cu", "r": "erre", "s": "ese", "y": "ye", "F": "efe", "G": "ge", "H": "hache"}
+    _var_spoken = {"x": "equis", "y": "ye", "z": "zeta", "t": "te", "u": "u", "v": "ve", "w": "doble ve", "n": "ene", "k": "ka", "h": "hache", "a": "a", "b": "be"}
+    _small_num = {"0": "cero", "1": "uno", "2": "dos", "3": "tres", "4": "cuatro", "5": "cinco", "6": "seis", "7": "siete", "8": "ocho", "9": "nueve", "10": "diez"}
+    _ord_pow = {"2": "al cuadrado", "3": "al cubo", "4": "a la cuarta", "5": "a la quinta", "6": "a la sexta"}
+
+    def _fn_call_repl(m: re.Match, suffix: str = "") -> str:
+        fn = _fn_spoken.get(m.group(1), m.group(1))
+        arg = _var_spoken.get(m.group(2), m.group(2))
+        mid = f" {suffix}" if suffix else ""
+        return f"{fn}{mid} de {arg}"
+
+    s = re.sub(r"\b([fghypqrFGH])(?:'{3}|‴)\s*\(\s*([xyztuv])\s*\)", lambda m: _fn_call_repl(m, "tercera"), s)
+    s = re.sub(r"\b([fghypqrFGH])(?:'{2}|″)\s*\(\s*([xyztuv])\s*\)", lambda m: _fn_call_repl(m, "segunda"), s)
+    s = re.sub(r"\b([fghypqrFGH])(?:'|′)\s*\(\s*([xyztuv])\s*\)", lambda m: _fn_call_repl(m, "prima"), s)
     s = re.sub(r"\b([fghypqrFGH])(?:'{3}|‴)\s*\(", r"\1 tercera de (", s)
     s = re.sub(r"\b([fghypqrFGH])(?:'{2}|″)\s*\(", r"\1 segunda de (", s)
     s = re.sub(r"\b([fghypqrFGH])(?:'|′)\s*\(", r"\1 prima de (", s)
     s = re.sub(r"\b([fghypqrFGH])(?:'{2}|″)(?=\s*(?:=|,|\.|;|$|\s))", r"\1 segunda", s)
     s = re.sub(r"\b([fghypqrFGH])(?:'|′)(?=\s*(?:=|,|\.|;|$|\s))", r"\1 prima", s)
+    # Notación funcional simple f(x), g(x), h(t) -> "efe de equis" (evita pausas bruscas por paréntesis en TTS)
+    s = re.sub(r"\b([fghpqsFGH])\s*\(\s*([xyztuv])\s*\)", lambda m: _fn_call_repl(m, ""), s)
+
+    # 3b. Potencias en sintaxis Python/SymPy (x**3), caret (x^3) y Unicode (x³) -> español natural sin "ele3"
+    def _pow_repl(m: re.Match) -> str:
+        base_raw = m.group(1)
+        sign = (m.group(2) or "").strip()
+        exp_raw = m.group(3).strip()
+        base = _var_spoken.get(base_raw, base_raw)
+        if sign in {"-", "−"}:
+            exp_w = _small_num.get(exp_raw, _var_spoken.get(exp_raw, exp_raw))
+            return f"{base} a la menos {exp_w}"
+        if exp_raw in _ord_pow:
+            return f"{base} {_ord_pow[exp_raw]}"
+        exp_w = _small_num.get(exp_raw, _var_spoken.get(exp_raw, exp_raw))
+        return f"{base} a la {exp_w}"
+
+    s = re.sub(r"\b([xyztuvabce])\s*(?:\*\*|\^)\s*\{?\s*\(?\s*([−-])?\s*(\d+|[nmkxyzt])\s*\)?\s*\}?", _pow_repl, s)
+    s = re.sub(r"\b(\d+)\s*\*\s*([xyztuv])\b", lambda m: f"{_small_num.get(m.group(1), m.group(1))} {_var_spoken.get(m.group(2), m.group(2))}", s)
+    s = re.sub(r"\b(\d)([xyzt])\b", lambda m: f"{_small_num.get(m.group(1), m.group(1))} {_var_spoken.get(m.group(2), m.group(2))}", s)
+    # Superíndices Unicode antes de resta binaria para que "x³ - 3x" -> "equis al cubo menos tres equis"
+    sup_neg = {"⁻¹": " a la menos uno", "⁻²": " a la menos dos", "⁻³": " a la menos tres"}
+    for k, v in sup_neg.items():
+        if k in s:
+            s = s.replace(k, v)
+    s = re.sub(r"\b([xyztuv])²", lambda m: f"{_var_spoken.get(m.group(1), m.group(1))} al cuadrado", s)
+    s = re.sub(r"\b([xyztuv])³", lambda m: f"{_var_spoken.get(m.group(1), m.group(1))} al cubo", s)
+    s = re.sub(r"([A-Za-z)\]])²", r"\1 al cuadrado", s)
+    s = re.sub(r"([A-Za-z)\]])³", r"\1 al cubo", s)
 
     # 4. Resta binaria explícita entre expresiones o números espaciados ("4.41 - 4", "f(x) - g(x)", "x - 2")
     #    Preserva intactos los guiones compuestos sin espacios ("espacio-tiempo", "ácido-base", "Euler-Lagrange")!
     s = re.sub(r"(?<=[0-9)\]])\s+[−-]\s+(?=[0-9A-Za-z(])", " menos ", s)
     s = re.sub(r"(?<=\b[xyztuvabcdfgh])\s+[−-]\s+(?=[0-9A-Za-z(])", " menos ", s)
+    s = re.sub(r"\b(equis|cubo|cuadrado|cuarta|quinta|prima|segunda)\s+[−-]\s+(?=[0-9A-Za-z(])", r"\1 menos ", s)
     s = re.sub(r"(?<=[0-9])\s*−\s*(?=[0-9])", " menos ", s)
 
     # 5. Signo negativo unario delante de números o variables ("-5", "−20", "(-2)", "= -3.5", "x^-2")
-    s = re.sub(r"\^\s*\{?\s*[−-]\s*(\d+)\s*\}?", r" elevado a menos \1", s)
+    s = re.sub(r"\^\s*\{?\s*[−-]\s*(\d+)\s*\}?", lambda m: f" a la menos {_small_num.get(m.group(1), m.group(1))}", s)
     s = re.sub(r"(?:(?<=^)|(?<=[\s(,;:=]))[−-]\s*(\d+(?:[.,]\d+)?)", r"menos \1", s)
+
+    # 5b. Signo "=" suelto en expresiones -> "igual a"
+    s = re.sub(r"\s*=\s*", " igual a ", s)
 
     # 6. Subíndices simples en texto suelto (x_0 -> "x sub 0", v_0 -> "v sub 0") sin tocar snake_case de palabras
     s = re.sub(r"\b([A-Za-z])_(\d+)\b", r"\1 sub \2", s)
 
-    # 7. Superíndices Unicode comunes (⁻¹, ⁻², ², ³)
-    sup_neg = {"⁻¹": " elevado a menos uno", "⁻²": " elevado a menos dos", "⁻³": " elevado a menos tres"}
-    for k, v in sup_neg.items():
-        if k in s:
-            s = s.replace(k, v)
-    s = re.sub(r"([A-Za-z)\]])²", r"\1 al cuadrado", s)
-    s = re.sub(r"([A-Za-z)\]])³", r"\1 al cubo", s)
+    # 7b. Frases de exponentes propensas a enredarse en Fish Audio ("x elevado a 3" -> "equis al cubo", "elevado a 4" -> "a la cuarta")
+    s = re.sub(r"\belevado\s+a(?:\s+la)?\s+2\b", "al cuadrado", s, flags=re.I)
+    s = re.sub(r"\belevado\s+a(?:\s+la)?\s+3\b", "al cubo", s, flags=re.I)
+    s = re.sub(r"\belevado\s+a(?:\s+la)?\s+4\b", "a la cuarta", s, flags=re.I)
+    s = re.sub(r"\belevado\s+a(?:\s+la)?\s+5\b", "a la quinta", s, flags=re.I)
+    s = re.sub(r"\belevado\s+a(?:\s+la)?\s+([6-9]|10)\b", lambda m: f"a la {_small_num.get(m.group(1), m.group(1))}", s, flags=re.I)
+    s = re.sub(r"\belevado\s+a(?:\s+la)?\s+menos\s+(\d)\b", lambda m: f"a la menos {_small_num.get(m.group(1), m.group(1))}", s, flags=re.I)
+    s = re.sub(r"\belevado\s+a(?:\s+la)?\s+n\b", "a la ene", s, flags=re.I)
+    # Variable "x" aislada en contexto matemático -> "equis" para pronunciación limpia en español
+    s = re.sub(r"\bx\b(?=\s+(?:al\s+(?:cuadrado|cubo)|a\s+la|igual|tiende|menos|m[aá]s|sub|entre|por|vale|es)\b|\s*[,.;:?)]|$)", "equis", s)
+    s = re.sub(r"\b(de|en|para|cuando|menos|m[aá]s|igual\s+a|entre|por|sobre|respecto\s+a|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|uno|\d+)\s+x\b", r"\1 equis", s)
+    s = re.sub(r"\bl[ií]mite\s+l[ií]mite\b", "límite", s, flags=re.I)
+    s = re.sub(r"\bl[ií]mite\s+sobre\s+", "límite cuando ", s, flags=re.I)
 
     return s
 
@@ -380,9 +433,16 @@ def _normalize_universal_spanish_linguistics(text: str, *, lang: str = "es") -> 
     s = re.sub(r"[\u2190-\u23ff\u25a0-\u27ef\u2900-\u2bff\U0001d400-\U0001d7ff]", " ", s)
     s = re.sub(r"\s*\|\s*", ". ", s)
     s = re.sub(r"\bnegrita\s+de\s+pizarra\b", "", s, flags=re.I)
+    # Reagrupar SOLO deletreos reales (>= 5 letras) sin juntar conjunciones/variables matemáticas como "a n y x"
+    def _safe_unspell(m: re.Match) -> str:
+        toks = m.group(1).split()
+        if len(toks) < 5 or any(t.lower() in {"y", "x"} for t in toks[:4]):
+            return m.group(1)
+        return "".join(toks)
+
     s = re.sub(
-        r"(?:^|(?<=\s))([A-Za-z](?:\s+[a-z]){3,})(?=\s|[.,;:!?]|$)",
-        lambda m: "".join(re.findall(r"[A-Za-z]", m.group(1))),
+        r"(?:^|(?<=\s))([A-Za-z](?:\s+[a-z]){4,})(?=\s|[.,;:!?]|$)",
+        _safe_unspell,
         s,
     )
     s = re.sub(r"(?<!\w)\*+|\*+(?!\w)", " ", s)
@@ -521,6 +581,9 @@ class UniversalScientificSpeechEngine:
 
         stage_math = _LATEX_BLOCK_RE.sub(lambda m: _replace_math(m, is_block=True), stage_raw)
         stage_math = _LATEX_INLINE_RE.sub(lambda m: _replace_math(m, is_block=False), stage_math)
+
+        # Preservar potencias Python/SymPy (x**3 -> x^3) antes de que el filtro Markdown elimine ** de negritas
+        stage_math = re.sub(r"\b([A-Za-z0-9)])\*\*(\(?\s*[+-]?\s*[A-Za-z0-9]+\s*\)?)", r"\1^\2", stage_math)
 
         # Limpieza estructural del canal verbal (markdown, backticks, monedas, etc.)
         stage_validated, _ = validate_speech_text(

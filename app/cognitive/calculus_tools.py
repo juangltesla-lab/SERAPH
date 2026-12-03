@@ -201,8 +201,35 @@ def register_calculus_tools(registry: Any, ToolSpec: Any) -> None:
         if pname in {"x0", "point", "punto"}:
             st.x0 = float(val) if val is not None else (st.x0 + float(delta or 0.5))
         elif pname in {"h", "incremento", "dx"}:
-            st.h = max(0.005, float(val) if val is not None else (st.h + float(delta or -0.3)))
+            nv = float(val) if val is not None else (st.h + float(delta or -0.3))
+            st.h = nv if abs(nv) >= 1e-5 else (1e-4 if nv >= 0 else -1e-4)
             st.show_secant = True
+        elif pname in {"A", "amplitud"}:
+            st.transform_enabled = True
+            st.transform_A = float(val) if val is not None else (st.transform_A + float(delta or 0.5))
+        elif pname in {"B", "frecuencia"}:
+            st.transform_enabled = True
+            st.transform_B = float(val) if val is not None else (st.transform_B + float(delta or 0.5))
+        elif pname in {"H", "fase", "desplazamiento_horizontal"}:
+            st.transform_enabled = True
+            st.transform_H = float(val) if val is not None else (st.transform_H + float(delta or 1.0))
+        elif pname in {"K", "desplazamiento_vertical"}:
+            st.transform_enabled = True
+            st.transform_K = float(val) if val is not None else (st.transform_K + float(delta or 1.0))
+        elif pname in {"epsilon", "ε"}:
+            st.lab_mode = "limits"
+            st.epsilon_delta_enabled = True
+            st.epsilon = max(1e-4, float(val) if val is not None else (st.epsilon * 0.5 if delta is None else st.epsilon + float(delta)))
+        elif pname in {"delta", "δ"}:
+            st.lab_mode = "limits"
+            st.epsilon_delta_enabled = True
+            st.delta = max(1e-5, float(val) if val is not None else (st.delta * 0.5 if delta is None else st.delta + float(delta)))
+        elif pname in {"limit_delta_left", "delta_left"}:
+            st.lab_mode = "limits"
+            st.limit_delta_left = max(1e-6, abs(float(val) if val is not None else (st.limit_delta_left + float(delta or -0.2))))
+        elif pname in {"limit_delta_right", "delta_right"}:
+            st.lab_mode = "limits"
+            st.limit_delta_right = max(1e-6, abs(float(val) if val is not None else (st.limit_delta_right + float(delta or -0.2))))
         else:
             cur = float(st.params.get(pname, 1.0))
             st.params[pname] = float(val) if val is not None else (cur + float(delta or 0.5))
@@ -293,22 +320,168 @@ def register_calculus_tools(registry: Any, ToolSpec: Any) -> None:
     async def h_animate_parameter(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         st = _get_state(ctx)
         param = str(args.get("param") or "h")
-        st.show_secant = True
-        st.show_tangent = True
-        if args.get("from_val") is not None and param == "h":
-            st.h = float(args["from_val"])
+        if param == "h":
+            st.show_secant = True
+            st.show_tangent = True
+            if args.get("from_val") is not None:
+                st.h = float(args["from_val"])
+        elif param in {"A", "B", "H", "K"}:
+            st.lab_mode = "transformations"
+            st.transform_enabled = True
+        elif param in {"limit_deltas", "limit_delta_left", "limit_delta_right", "epsilon", "delta"}:
+            st.lab_mode = "limits"
+            if param in {"epsilon", "delta"}:
+                st.epsilon_delta_enabled = True
         st.animation = {
             "active": True,
             "param": param,
-            "from": float(args.get("from_val", 2.0)),
-            "to": float(args.get("to_val", 0.015)),
-            "speed": float(args.get("speed", 1.0)),
+            "from": float(args.get("from_val", 2.0 if param == "h" else (1.0 if param in {"epsilon", "delta", "limit_deltas"} else -3.0))),
+            "to": float(args.get("to_val", 0.015 if param == "h" else (0.01 if param in {"epsilon", "delta", "limit_deltas"} else 3.0))),
+            "speed": max(0.1, min(5.0, float(args.get("speed", 1.0)))),
+            "direction": str(args.get("direction") or "forward"),
         }
         payload = await asyncio.to_thread(analyze_and_build_workbench, st)
         _commit_state(ctx, st, payload)
         return {
             "ok": True,
-            "summary": f"Animación iniciada: acercando {param} desde {st.animation['from']} hacia {st.animation['to']} para mostrar cómo la secante converge a la tangente.",
+            "summary": f"Animación iniciada sobre {param} desde {st.animation['from']} hacia {st.animation['to']} (velocidad {st.animation['speed']}x, dirección {st.animation['direction']}).",
+            "data": payload,
+            "ui_events": _ui_event(payload, open_lab=True),
+        }
+
+    async def h_set_mode(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        st = _get_state(ctx)
+        mode = str(args.get("mode") or "explore").strip().lower()
+        mode_alias = {
+            "exploracion": "explore", "explore": "explore",
+            "transformaciones": "transformations", "transformations": "transformations",
+            "limites": "limits", "limits": "limits", "continuidad": "limits",
+            "derivacion": "derivatives", "derivatives": "derivatives",
+            "optimizacion": "optimization", "optimization": "optimization",
+            "aproximaciones": "approximations", "approximations": "approximations", "taylor": "approximations",
+            "simulacion": "simulation", "simulation": "simulation", "cinematica": "simulation",
+            "multivariable": "multivariable", "3d": "multivariable",
+        }
+        st.lab_mode = mode_alias.get(mode, "explore")
+        if st.lab_mode != "limits":
+            st.epsilon_delta_enabled = False
+        if st.lab_mode == "transformations":
+            st.transform_enabled = True
+        elif st.lab_mode == "simulation":
+            st.physical_context = "kinematics"
+        elif st.lab_mode == "approximations" and not st.taylor_orders:
+            st.taylor_orders = [1, 3, 5]
+        if args.get("expr"):
+            st.expr = str(args["expr"]).strip()
+            st.ymin = None
+            st.ymax = None
+        payload = await asyncio.to_thread(analyze_and_build_workbench, st)
+        _commit_state(ctx, st, payload)
+        return {
+            "ok": True,
+            "summary": f"Modo contextual cambiado a '{st.lab_mode}' sobre f({st.var}) = {st.expr}.",
+            "data": payload,
+            "ui_events": _ui_event(payload, open_lab=True),
+        }
+
+    async def h_configure_transformation(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        st = _get_state(ctx)
+        st.lab_mode = "transformations"
+        st.transform_enabled = True
+        st.epsilon_delta_enabled = False
+        if args.get("expr"):
+            st.expr = str(args["expr"]).strip()
+            st.ymin = None
+            st.ymax = None
+        if args.get("kind"):
+            st.transform_kind = str(args["kind"]).strip().lower()
+        if args.get("A") is not None:
+            st.transform_A = float(args["A"])
+        if args.get("B") is not None:
+            st.transform_B = float(args["B"])
+        if args.get("H") is not None:
+            st.transform_H = float(args["H"])
+        if args.get("K") is not None:
+            st.transform_K = float(args["K"])
+        if args.get("delta_H") is not None:
+            st.transform_H = round(st.transform_H + float(args["delta_H"]), 4)
+        if args.get("delta_K") is not None:
+            st.transform_K = round(st.transform_K + float(args["delta_K"]), 4)
+        if args.get("reflect_x"):
+            st.transform_A = -abs(st.transform_A) if st.transform_A >= 0 else abs(st.transform_A)
+        if args.get("reflect_y"):
+            st.transform_B = -abs(st.transform_B) if st.transform_B >= 0 else abs(st.transform_B)
+        if args.get("aux_expr"):
+            st.transform_aux_expr = str(args["aux_expr"]).strip()
+        payload = await asyncio.to_thread(analyze_and_build_workbench, st)
+        _commit_state(ctx, st, payload)
+        tr = payload.get("transformation") or {}
+        return {
+            "ok": True,
+            "summary": (
+                f"Transformación '{tr.get('kind')}' aplicada sobre f({st.var})={st.expr}: "
+                f"A={tr.get('A')}, B={tr.get('B')}, H={tr.get('H')}, K={tr.get('K')}. "
+                f"g = {tr.get('g_expr_latex')}. {' '.join(tr.get('notes') or [])}"
+            ),
+            "data": payload,
+            "ui_events": _ui_event(payload, open_lab=True),
+        }
+
+    async def h_explore_limit(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        st = _get_state(ctx)
+        st.lab_mode = "limits"
+        if args.get("expr"):
+            st.expr = str(args["expr"]).strip()
+            st.ymin = None
+            st.ymax = None
+        if args.get("point") is not None:
+            st.limit_point = str(args["point"]).strip()
+        if args.get("delta_left") is not None:
+            st.limit_delta_left = max(1e-6, abs(float(args["delta_left"])))
+        if args.get("delta_right") is not None:
+            st.limit_delta_right = max(1e-6, abs(float(args["delta_right"])))
+        if args.get("epsilon_delta_enabled") is not None:
+            st.epsilon_delta_enabled = bool(args["epsilon_delta_enabled"])
+        if args.get("epsilon") is not None:
+            st.epsilon_delta_enabled = True
+            st.epsilon = max(1e-4, float(args["epsilon"]))
+        if args.get("delta") is not None:
+            st.epsilon_delta_enabled = True
+            st.delta = max(1e-5, float(args["delta"]))
+        payload = await asyncio.to_thread(analyze_and_build_workbench, st)
+        _commit_state(ctx, st, payload)
+        la = (payload.get("limits_lab") or {}).get("analysis") or {}
+        return {
+            "ok": True,
+            "summary": (
+                f"Laboratorio de límites en punto {st.limit_point} para f({st.var})={st.expr}: "
+                f"izq={la.get('left_latex', la.get('limit_latex'))}, der={la.get('right_latex', la.get('limit_latex'))}, "
+                f"bilateral={la.get('bilateral_latex', la.get('limit_latex'))}, f(x0)={la.get('f_at_point')}, "
+                f"continuidad={la.get('continuity', 'asintótico')}."
+            ),
+            "data": payload,
+            "ui_events": _ui_event(payload, open_lab=True),
+        }
+
+    async def h_set_epsilon_delta(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        st = _get_state(ctx)
+        st.lab_mode = "limits"
+        st.epsilon_delta_enabled = bool(args.get("enabled", True))
+        if args.get("point") is not None:
+            st.limit_point = str(args["point"]).strip()
+        if args.get("epsilon") is not None:
+            st.epsilon = max(1e-4, float(args["epsilon"]))
+        if args.get("delta") is not None:
+            st.delta = max(1e-5, float(args["delta"]))
+        payload = await asyncio.to_thread(analyze_and_build_workbench, st)
+        _commit_state(ctx, st, payload)
+        ed = (payload.get("limits_lab") or {}).get("epsilon_delta") or {}
+        return {
+            "ok": True,
+            "summary": (
+                f"Bandas épsilon-delta actualizadas en x0={st.limit_point}: ε={st.epsilon}, δ={st.delta}, "
+                f"error máx observado={ed.get('max_observed_error')}, dentro de banda={ed.get('all_sampled_within_epsilon')}."
+            ),
             "data": payload,
             "ui_events": _ui_event(payload, open_lab=True),
         }
@@ -377,7 +550,11 @@ def register_calculus_tools(registry: Any, ToolSpec: Any) -> None:
         ("calculus.create_tangent", "Muestra o desplaza la recta tangente (aproximación lineal) en el punto x0.", {"type": "object", "properties": {"x0": {"type": "number"}, "delta_x": {"type": "number"}, "show": {"type": "boolean"}}}, h_create_tangent),
         ("calculus.create_secant", "Muestra la recta secante entre x0 y x0 + h comparando su pendiente con la tangente.", {"type": "object", "properties": {"x0": {"type": "number"}, "h": {"type": "number"}, "show": {"type": "boolean"}}}, h_create_secant),
         ("calculus.highlight_region", "Resalta regiones donde la función es creciente, decreciente, cóncava o un intervalo específico, y puntos críticos/inflexión.", {"type": "object", "properties": {"region": {"type": "string"}, "show_critical": {"type": "boolean"}, "show_inflection": {"type": "boolean"}}}, h_highlight_region),
-        ("calculus.animate_parameter", "Anima suavemente el incremento h -> 0 (o un parámetro) para visualizar la convergencia secante a tangente.", {"type": "object", "properties": {"param": {"type": "string"}, "from_val": {"type": "number"}, "to_val": {"type": "number"}, "speed": {"type": "number"}}}, h_animate_parameter),
+        ("calculus.animate_parameter", "Anima suavemente cualquier parámetro (h, A, B, H, K, limit_deltas, epsilon, delta, x0) con velocidad y dirección configurables.", {"type": "object", "properties": {"param": {"type": "string"}, "from_val": {"type": "number"}, "to_val": {"type": "number"}, "speed": {"type": "number"}, "direction": {"type": "string"}}}, h_animate_parameter),
+        ("calculus.set_mode", "Cambia el modo contextual de la Pizarra de Cálculo: explore, transformations, limits, derivatives, optimization, approximations, simulation o multivariable.", {"type": "object", "properties": {"mode": {"type": "string"}, "expr": {"type": "string"}}, "required": ["mode"]}, h_set_mode),
+        ("calculus.configure_transformation", "Aplica transformaciones g(x) = A*f(B*(x-H))+K (traslaciones, reflexiones, dilataciones/compresiones, amplitud, frecuencia, fase) o no afines (abs_outer, abs_inner, compose, compose_outer, inverse, sum, product, quotient, nonlinear_arg).", {"type": "object", "properties": {"expr": {"type": "string"}, "kind": {"type": "string"}, "A": {"type": "number"}, "B": {"type": "number"}, "H": {"type": "number"}, "K": {"type": "number"}, "delta_H": {"type": "number"}, "delta_K": {"type": "number"}, "reflect_x": {"type": "boolean"}, "reflect_y": {"type": "boolean"}, "aux_expr": {"type": "string"}}}, h_configure_transformation),
+        ("calculus.explore_limit", "Abre el Laboratorio de Límites en cualquier punto finito o ±oo, controlando distancias laterales (delta_left, delta_right) y opcionalmente bandas épsilon-delta.", {"type": "object", "properties": {"expr": {"type": "string"}, "point": {"type": "string"}, "delta_left": {"type": "number"}, "delta_right": {"type": "number"}, "epsilon_delta_enabled": {"type": "boolean"}, "epsilon": {"type": "number"}, "delta": {"type": "number"}}}, h_explore_limit),
+        ("calculus.set_epsilon_delta", "Activa o ajusta las bandas horizontales (epsilon) y verticales (delta) en el Laboratorio de Límites.", {"type": "object", "properties": {"enabled": {"type": "boolean"}, "point": {"type": "string"}, "epsilon": {"type": "number"}, "delta": {"type": "number"}}}, h_set_epsilon_delta),
         ("calculus.pause_simulation", "Detiene la animación activa y devuelve el estado matemático exacto actual para explicarlo.", {"type": "object", "properties": {}}, h_pause_simulation),
         ("calculus.compare_expressions", "Compara la función activa con otras expresiones, su derivada, polinomios de Taylor o el Teorema de Rolle/Valor Medio.", {"type": "object", "properties": {"expressions": {"type": "array", "items": {"type": "string"}}, "show_derivative": {"type": "boolean"}, "taylor_order": {"type": "integer"}, "mvt_interval": {"type": "array", "items": {"type": "number"}}}}, h_compare_expressions),
         ("calculus.explain_current_state", "Lee el estado exacto actual de la Pizarra de Cálculo (función, x0, f(x0), f'(x0), h, puntos críticos) para explicarlo.", {"type": "object", "properties": {}}, h_explain_current_state),

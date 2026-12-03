@@ -77,8 +77,8 @@ async def fish_pcm(
     *,
     temperature: float | None = None,
     top_p: float | None = None,
-    chunk_length: int = 250,
-    normalize: bool = True,
+    chunk_length: int = 160,
+    normalize: bool = False,
 ):
     if not key:
         raise Fault("Configurá FISH_API_KEY en el servidor para usar Fish Audio.")

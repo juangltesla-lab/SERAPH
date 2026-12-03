@@ -192,17 +192,19 @@ class ToolRegistry:
         ):
             fams.add("web")
         if re.search(
-            r"\b(derivad\w*|limite\w*|asintot\w*|tangent\w*|secant\w*|critico\w*|inflexion|concav\w*|"
+            r"\b(derivad\w*|limite\w*|asintot\w*|tangent\w*|secant\w*|critico\w*|inflexion|concav\w*|curvatura|"
             r"creciente|decreciente|maximo\w*|minimo\w*|taylor|rolle|valor\s+medio|incremento\s+h|"
-            r"pendiente|funcion\s+(?:exponencial|cuadratica|cubica|seno|coseno|logaritm|racional)|"
-            r"grafica\w*|desplaza\s+la\s+recta|acerca\s+(?:lentamente\s+)?los\s+dos\s+puntos|"
+            r"pendiente|funcion\s+(?:exponencial|cuadratica|cubica|seno|coseno|logaritm|racional|por\s+partes|inversa)|"
+            r"grafica\w*|desplaza\w*|traslada\w*|refleja\w*|dilata\w*|comprime\w*|transformacion\w*|amplitud|fase|"
+            r"epsilon|delta|tiende\s+a|infinito|discontinuidad\w*|paridad|periodicidad|valor\s+absoluto|composicion|"
+            r"acerca\s+(?:lentamente\s+)?los\s+(?:dos\s+)?puntos|amplia\s+esta\s+region|"
             r"frecuencia\s+de\s+la\s+funcion|deten\s+la\s+animacion|calculo\s+diferencial|gradiente|parcial\w*)\b",
             q,
         ):
             fams.add("calculus")
         if session is not None and getattr(session, "calculus_payload", None) is not None:
             if re.search(
-                r"\b(cambia|ajusta|mueve|desplaza|acerca|resalta|compara|deten|pausa|anima|reinicia|restablece|explica|desarrolla|parametro|punto|curva|grafica)\b",
+                r"\b(cambia|ajusta|mueve|desplaza|traslada|refleja|escala|reduce|aumenta|amplia|acerca|resalta|compara|deten|pausa|anima|reinicia|restablece|explica|desarrolla|parametro|punto|curva|grafica|modo|izquierda|derecha|arriba|abajo)\b",
                 q,
             ):
                 fams.add("calculus")

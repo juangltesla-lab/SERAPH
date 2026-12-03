@@ -110,6 +110,23 @@ class SpeechRefinementTests(unittest.TestCase):
         self.assertIn("menos", joined.lower())
         self.assertIn("de 2 a 5", joined.lower())
 
+    def test_exponents_and_no_spelled_word_mangling(self):
+        cases = [
+            "Derivamos $x^2$, $x^3$, $x^4$, $x^5$, $x^n$ y $x^{-2}$.",
+            "La función es f(x) = x**3 - 3*x.",
+            "La función es f(x) = x³ - 3x.",
+            "El límite $\\lim_{x \\to 1} \\frac{x^3 - 1}{x - 1} = 3$.",
+        ]
+        for txt in cases:
+            res = usse.process(txt, channel=MessageChannel.SPEECH_CONTENT, provider="fish", lang="es", mode=NarrationMode.NATURAL)
+            self.assertTrue(res.passed)
+            low = res.speech_text.lower()
+            self.assertNotIn("anyx", low)
+            self.assertNotIn("ele3", low)
+            self.assertNotIn("elevado a 3", low)
+            self.assertNotIn("límite límite", low)
+            self.assertIn("equis al cubo", low)
+
 
 class CalculusEngineTests(unittest.TestCase):
     def test_safe_parser_rejects_code_injection(self):
@@ -235,6 +252,105 @@ class CalculusEngineTests(unittest.TestCase):
         self.assertTrue(wb_3d["surface_3d"]["x"])
         self.assertTrue(wb_3d["surface_3d"]["z"])
 
+    def test_transformations_lab_affine_degenerate_and_non_affine(self):
+        # Affine g(x) = -2*f(2*(x - 1)) + 3 on x**2
+        wb_aff = analyze_and_build_workbench(
+            CalculusWorkbenchState(
+                expr="x**2",
+                lab_mode="transformations",
+                transform_enabled=True,
+                transform_kind="affine",
+                transform_A=-2.0,
+                transform_B=2.0,
+                transform_H=1.0,
+                transform_K=3.0,
+            )
+        )
+        tr = wb_aff["transformation"]
+        self.assertIsNotNone(tr)
+        self.assertFalse(tr["degenerate"])
+        self.assertTrue(tr["g_segments"])
+        self.assertTrue(any("Reflexión" in n for n in tr["notes"]))
+
+        # Degenerate A = 0
+        wb_deg = analyze_and_build_workbench(
+            CalculusWorkbenchState(expr="sin(x)", lab_mode="transformations", transform_A=0.0, transform_K=2.0)
+        )
+        self.assertTrue(wb_deg["transformation"]["degenerate"])
+
+        # Non-affine: |f(x)|, f(|x|), compose, inverse, quotient
+        for kind in ("abs_outer", "abs_inner", "compose", "inverse", "quotient"):
+            wb_na = analyze_and_build_workbench(
+                CalculusWorkbenchState(
+                    expr="x**3 - x" if kind != "inverse" else "2*x + 1",
+                    lab_mode="transformations",
+                    transform_kind=kind,
+                    transform_aux_expr="x**2 + 1",
+                )
+            )
+            self.assertTrue(wb_na["transformation"]["g_segments"], f"Empty segments for transform {kind}")
+
+    def test_limits_lab_piecewise_oscillatory_and_epsilon_delta(self):
+        # Piecewise with jump discontinuity at x = 0
+        wb_pw = analyze_and_build_workbench(
+            CalculusWorkbenchState(
+                expr="x < 0: x**2; x >= 0: x + 1",
+                lab_mode="limits",
+                limit_point="0",
+                limit_delta_left=0.2,
+                limit_delta_right=0.2,
+            )
+        )
+        la = wb_pw["limits_lab"]["analysis"]
+        self.assertFalse(la["bilateral_exists"])
+        self.assertAlmostEqual(la["left_numeric"], 0.0, places=4)
+        self.assertAlmostEqual(la["right_numeric"], 1.0, places=4)
+        self.assertEqual(la["continuity"], "discontinuidad_de_salto")
+        self.assertTrue(wb_pw["plot_data"]["open_circles"])
+        self.assertTrue(wb_pw["plot_data"]["closed_circles"])
+
+        # Oscillatory sin(1/x) at 0
+        osc = compute_limit_analysis("sin(1/x)", point="0", var="x")
+        self.assertTrue(osc["oscillatory"])
+        self.assertFalse(osc["bilateral_exists"])
+        self.assertEqual(osc["continuity"], "discontinuidad_esencial_oscilatoria")
+
+        # Removable hole (x**2 - 1)/(x - 1) at 1 + epsilon-delta band
+        wb_ed = analyze_and_build_workbench(
+            CalculusWorkbenchState(
+                expr="(x**2 - 1)/(x - 1)",
+                lab_mode="limits",
+                limit_point="1",
+                epsilon_delta_enabled=True,
+                epsilon=0.5,
+                delta=0.2,
+            )
+        )
+        self.assertEqual(wb_ed["limits_lab"]["analysis"]["indeterminate_form"], "0/0")
+        ed = wb_ed["limits_lab"]["epsilon_delta"]
+        self.assertIsNotNone(ed)
+        self.assertTrue(ed["all_sampled_within_epsilon"])
+        self.assertIn("no sustituye una demostración", ed["formal_disclaimer"].lower())
+
+    def test_curvature_vs_second_derivative_and_x4_not_inflection(self):
+        # x^4 has f''(0) = 0 WITHOUT sign change -> NOT an inflection point!
+        wb_x4 = analyze_and_build_workbench(CalculusWorkbenchState(expr="x**4", x0=0.0))
+        self.assertEqual(wb_x4["properties"]["parity"], "par")
+        self.assertEqual(len(wb_x4["numeric"]["inflection_points"]), 0)
+        self.assertTrue(any(abs(p["x"]) < 1e-4 for p in wb_x4["numeric"]["flat_second_deriv_points"]))
+
+        # x^2 at x0 = 1: f''(1) = 2, curvature κ(1) = 2 / 5^(3/2) ≈ 0.178885 != 2
+        wb_x2 = analyze_and_build_workbench(CalculusWorkbenchState(expr="x**2", x0=1.0))
+        self.assertAlmostEqual(wb_x2["numeric"]["f2_x0"], 2.0, places=4)
+        self.assertAlmostEqual(wb_x2["numeric"]["curvature_k"], 2.0 / (5.0 ** 1.5), places=4)
+        self.assertNotAlmostEqual(wb_x2["numeric"]["f2_x0"], wb_x2["numeric"]["curvature_k"], places=2)
+
+        # sin(x): odd parity + period 2*pi + multi-order Taylor comparison
+        wb_sin = analyze_and_build_workbench(CalculusWorkbenchState(expr="sin(x)", lab_mode="approximations", x0=0.0))
+        self.assertEqual(wb_sin["properties"]["parity"], "impar")
+        self.assertIn("pi", wb_sin["properties"]["period_latex"])
+        self.assertGreaterEqual(len(wb_sin["numeric"]["taylor_comparisons"]), 3)
+
 
 class CalculusToolsAndApiTests(unittest.TestCase):
     def test_all_15_calculus_tools_and_session_sync(self):
@@ -255,6 +371,10 @@ class CalculusToolsAndApiTests(unittest.TestCase):
             "calculus.compare_expressions",
             "calculus.explain_current_state",
             "calculus.reset_visualization",
+            "calculus.set_mode",
+            "calculus.configure_transformation",
+            "calculus.explore_limit",
+            "calculus.set_epsilon_delta",
         ]
         for name in expected_tools:
             self.assertIn(name, reg._tools, f"Missing calculus tool: {name}")
@@ -295,6 +415,14 @@ class CalculusToolsAndApiTests(unittest.TestCase):
             self.assertTrue(r13["ok"])
             r14 = await reg.execute("calculus.explain_current_state", {}, ctx)
             self.assertTrue(r14["ok"] and "f(" in r14["summary"])
+            r16 = await reg.execute("calculus.set_mode", {"mode": "transformations"}, ctx)
+            self.assertTrue(r16["ok"] and sess.calculus_state.lab_mode == "transformations")
+            r17 = await reg.execute("calculus.configure_transformation", {"delta_H": -2.0, "reflect_x": True}, ctx)
+            self.assertTrue(r17["ok"] and sess.calculus_state.transform_H == -2.0 and sess.calculus_state.transform_A < 0)
+            r18 = await reg.execute("calculus.explore_limit", {"expr": "(x**2 - 1)/(x - 1)", "point": "1", "delta_left": 0.1, "delta_right": 0.1}, ctx)
+            self.assertTrue(r18["ok"] and sess.calculus_state.lab_mode == "limits")
+            r19 = await reg.execute("calculus.set_epsilon_delta", {"enabled": True, "epsilon": 0.25, "delta": 0.1}, ctx)
+            self.assertTrue(r19["ok"] and sess.calculus_state.epsilon_delta_enabled is True)
             r15 = await reg.execute("calculus.reset_visualization", {}, ctx)
             self.assertTrue(r15["ok"] and sess.calculus_state.expr == "x**2")
             # Confirm UI events are emitted by tools

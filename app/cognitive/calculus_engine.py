@@ -18,7 +18,8 @@ from typing import Any
 
 import numpy as np
 import sympy as sp
-from sympy.calculus.util import continuous_domain
+from sympy.calculus.util import continuous_domain, function_range
+from sympy.core.relational import Relational
 from sympy.parsing.sympy_parser import (
     convert_xor,
     implicit_multiplication_application,
@@ -29,7 +30,7 @@ from sympy.parsing.sympy_parser import (
 _TRANSFORMS = standard_transformations + (implicit_multiplication_application, convert_xor)
 
 _FORBIDDEN_EXPR_RE = re.compile(
-    r"(__|\b(?:import|exec|eval|open|os|sys|subprocess|lambda|getattr|setattr|delattr|globals|locals|compile|class|def|return|while|for)\b|\[|\]|;)",
+    r"(__|\b(?:import|exec|eval|open|os|sys|subprocess|lambda|getattr|setattr|delattr|globals|locals|compile|class|def|return|while|for)\b|\[|\])",
     re.I,
 )
 
@@ -60,25 +61,38 @@ _ALLOWED_FUNCS: dict[str, Any] = {
     "sign": sp.sign,
     "floor": sp.floor,
     "ceiling": sp.ceiling,
+    "Piecewise": sp.Piecewise,
+    "Eq": sp.Eq,
+    "Ne": sp.Ne,
+    "Lt": sp.Lt,
+    "Le": sp.Le,
+    "Gt": sp.Gt,
+    "Ge": sp.Ge,
+    "And": sp.And,
+    "Or": sp.Or,
     "pi": sp.pi,
     "E": sp.E,
     "e": sp.E,
     "oo": sp.oo,
     "inf": sp.oo,
+    "True": sp.S.true,
+    "False": sp.S.false,
 }
 
 _PRIMARY_VARS = ("x", "y", "z", "t", "u", "v")
-_PARAM_NAMES = ("a", "b", "c", "d", "k", "m", "n", "p", "q", "r", "w", "A", "B", "C", "omega", "alpha", "beta", "gamma", "g")
+_PARAM_NAMES = ("a", "b", "c", "d", "k", "m", "n", "p", "q", "r", "w", "A", "B", "C", "H", "K", "omega", "alpha", "beta", "gamma", "g")
 
 
-def _clean_expr_string(raw: str) -> str:
+def _clean_expr_string(raw: str, *, allow_piecewise_sep: bool = False) -> str:
     s = (raw or "").strip()
     if not s:
         raise ValueError("La expresión matemática está vacía.")
-    if len(s) > 260:
-        raise ValueError("La expresión excede el límite seguro de 260 caracteres.")
+    if len(s) > 360:
+        raise ValueError("La expresión excede el límite seguro de 360 caracteres.")
     if _FORBIDDEN_EXPR_RE.search(s):
         raise ValueError("La expresión contiene tokens no permitidos por seguridad.")
+    if not allow_piecewise_sep and ";" in s:
+        raise ValueError("La expresión contiene ';' fuera de una función definida por partes.")
     # Normalizar unicode común a sintaxis SymPy
     s = (
         s.replace("−", "-")
@@ -93,31 +107,103 @@ def _clean_expr_string(raw: str) -> str:
         .replace("²", "**2")
         .replace("³", "**3")
         .replace("⁴", "**4")
+        .replace("≤", "<=")
+        .replace("≥", ">=")
     )
-    # Quitar prefijo tipo "f(x) =" o "y =" si el usuario escribió una asignación explícita
-    s = re.sub(r"^\s*(?:[fghsyFGH]\s*\([a-zA-Z,\s]+\)|y)\s*=\s*", "", s)
+    # Quitar prefijo tipo "f(x) =" o "y =" si el usuario escribió una asignación explícita (no "x == 0")
+    s = re.sub(r"^\s*(?:[fghsyFGH]\s*\([a-zA-Z,\s]+\)|y)\s*=(?!=)\s*", "", s)
     return s.strip()
 
 
-def parse_safe_expression(raw: str, *, var: str = "x") -> tuple[sp.Expr, list[str]]:
-    """Parsea y valida una expresión matemática arbitraria sin `eval()` inseguro.
+def _parse_piecewise_condition(cond_str: str, x_sym: sp.Symbol, local_dict: dict[str, Any]) -> tuple[Any, list[float]]:
+    c = cond_str.strip()
+    if c.lower() in {"else", "otherwise", "si no", "en otro caso", "true", "resto"}:
+        return sp.S.true, []
+    breakpoints: list[float] = []
+    # Doble desigualdad tipo "0 <= x < 2"
+    m_double = re.match(r"^\s*([^<>!=]+?)\s*(<=|<)\s*([a-zA-Z])\s*(<=|<)\s*([^<>!=]+?)\s*$", c)
+    if m_double:
+        a_e = parse_expr(m_double.group(1).strip(), local_dict=local_dict, transformations=_TRANSFORMS)
+        b_e = parse_expr(m_double.group(5).strip(), local_dict=local_dict, transformations=_TRANSFORMS)
+        v_s = sp.Symbol(m_double.group(3), real=True)
+        op1 = sp.Le if m_double.group(2) == "<=" else sp.Lt
+        op2 = sp.Le if m_double.group(4) == "<=" else sp.Lt
+        for bp in (a_e, b_e):
+            bf = _safe_float(bp)
+            if bf is not None:
+                breakpoints.append(bf)
+        return sp.And(op1(a_e, v_s), op2(v_s, b_e)), breakpoints
 
+    m_rel = re.match(r"^\s*([^<>!=]+?)\s*(<=|>=|==|!=|<|>)\s*([^<>!=]+?)\s*$", c)
+    if not m_rel:
+        raise ValueError(f"Condición por partes no válida: «{cond_str}».")
+    lhs = parse_expr(m_rel.group(1).strip(), local_dict=local_dict, transformations=_TRANSFORMS)
+    rhs = parse_expr(m_rel.group(3).strip(), local_dict=local_dict, transformations=_TRANSFORMS)
+    op = m_rel.group(2)
+    rel_map = {"<": sp.Lt, "<=": sp.Le, ">": sp.Gt, ">=": sp.Ge, "==": sp.Eq, "!=": sp.Ne}
+    for side in (lhs, rhs):
+        sf = _safe_float(side)
+        if sf is not None:
+            breakpoints.append(sf)
+    return rel_map[op](lhs, rhs), breakpoints
+
+
+def parse_safe_expression(raw: str, *, var: str = "x") -> tuple[sp.Expr, list[str]]:
+    """Parsea y valida una expresión matemática arbitraria (incluyendo funciones por partes) sin `eval()` inseguro.
+
+    Sintaxis por partes admitida:
+    - `x < 0: x**2; x >= 0: x + 1`
+    - `Piecewise((x**2, x < 0), (x + 1, True))`
     Retorna `(sympy_expr, lista_de_parametros_libres_detectados)`.
     """
-    cleaned = _clean_expr_string(raw)
+    is_pw_human = (":" in (raw or "")) and (";" in (raw or ""))
+    cleaned = _clean_expr_string(raw, allow_piecewise_sep=is_pw_human)
     local_dict: dict[str, Any] = dict(_ALLOWED_FUNCS)
     for name in (*_PRIMARY_VARS, *_PARAM_NAMES):
         local_dict[name] = sp.Symbol(name, real=True)
-    try:
-        expr = parse_expr(cleaned, local_dict=local_dict, transformations=_TRANSFORMS, evaluate=True)
-    except Exception as exc:
-        raise ValueError(f"No se pudo interpretar la expresión «{raw}»: {exc}") from exc
+    x_sym = sp.Symbol(var, real=True)
+
+    if is_pw_human:
+        clauses = [seg.strip() for seg in cleaned.split(";") if seg.strip()]
+        if len(clauses) > 8:
+            raise ValueError("Máximo 8 ramas permitidas en una función por partes.")
+        pw_pairs: list[tuple[sp.Expr, Any]] = []
+        for cl in clauses:
+            if ":" not in cl:
+                raise ValueError(f"Rama por partes sin ':': «{cl}». Usa formato 'condición: expresión'.")
+            cond_s, expr_s = cl.split(":", 1)
+            cond_sym, _ = _parse_piecewise_condition(cond_s, x_sym, local_dict)
+            val_sym = parse_expr(expr_s.strip(), local_dict=local_dict, transformations=_TRANSFORMS, evaluate=True)
+            pw_pairs.append((sp.sympify(val_sym), cond_sym))
+        expr = sp.Piecewise(*pw_pairs)
+    else:
+        try:
+            expr = parse_expr(cleaned, local_dict=local_dict, transformations=_TRANSFORMS, evaluate=True)
+        except Exception as exc:
+            raise ValueError(f"No se pudo interpretar la expresión «{raw}»: {exc}") from exc
     if not isinstance(expr, sp.Basic):
         raise ValueError("La entrada no produjo una expresión matemática válida.")
     expr = sp.sympify(expr)
     free_names = sorted(str(sym) for sym in expr.free_symbols)
     params = [n for n in free_names if n not in {var, "x", "y", "z", "t"}]
     return expr, params
+
+
+def extract_piecewise_breakpoints(expr: sp.Expr, x_sym: sp.Symbol) -> list[float]:
+    """Extrae puntos de quiebre reales de una expresión `Piecewise` para cortar la curva y dibujar círculos abiertos/cerrados."""
+    pts: list[float] = []
+    if not expr.has(sp.Piecewise):
+        return pts
+    for pw in expr.atoms(sp.Piecewise):
+        for _, cond in pw.args:
+            for rel in cond.atoms(Relational):
+                for side in (rel.lhs, rel.rhs):
+                    if not side.has(x_sym):
+                        v = _safe_float(side)
+                        if v is not None and not any(abs(v - p) < 1e-6 for p in pts):
+                            pts.append(round(v, 5))
+    pts.sort()
+    return pts
 
 
 def _safe_float(val: Any) -> float | None:
@@ -333,6 +419,14 @@ def compute_limit_analysis(
 
     if is_inf:
         lim_val = sp.limit(expr_eval, x_sym, pt_sym)
+        is_osc = bool(lim_val.has(sp.AccumBounds))
+        # Tabla numérica hacia ±infinito
+        inf_sign = 1.0 if pt_sym == sp.oo else -1.0
+        approach_rows = []
+        for mag in (10.0, 100.0, 1000.0, 10000.0, 100000.0):
+            xv = inf_sign * mag
+            yv = _round_opt(_safe_float(expr_eval.subs(x_sym, xv)), 6)
+            approach_rows.append({"x": xv, "fx": yv})
         return {
             "ok": True,
             "kind": "limit_at_infinity",
@@ -340,17 +434,60 @@ def compute_limit_analysis(
             "expr_latex": sp.latex(expr),
             "point": str(point),
             "point_latex": r"\infty" if pt_sym == sp.oo else r"-\infty",
-            "limit_latex": sp.latex(lim_val),
+            "limit_latex": r"\text{Oscila sin límite}" if is_osc else sp.latex(lim_val),
             "limit_numeric": _round_opt(_safe_float(lim_val)),
             "exists": not lim_val.has(sp.AccumBounds, sp.nan),
+            "oscillatory": is_osc,
             "horizontal_asymptote": _round_opt(_safe_float(lim_val)),
-            "verification_method": "SymPy symbolic limit",
+            "approach_table": approach_rows,
+            "verification_method": "SymPy symbolic limit at infinity",
             "compute_ms": round((time.perf_counter() - t0) * 1000, 2),
         }
 
-    lim_left = sp.limit(expr_eval, x_sym, pt_sym, dir="-")
-    lim_right = sp.limit(expr_eval, x_sym, pt_sym, dir="+")
-    same_sides = bool(sp.simplify(lim_left - lim_right) == 0) if (not lim_left.has(sp.oo, -sp.oo, sp.zoo, sp.AccumBounds) and not lim_right.has(sp.oo, -sp.oo, sp.zoo, sp.AccumBounds)) else (lim_left == lim_right)
+    # Detectar forma indeterminada antes de simplificar (0/0, oo/oo, etc.)
+    indeterminate_form = ""
+    try:
+        num_e, den_e = sp.fraction(expr_eval)
+        if den_e != 1:
+            n_at = num_e.subs(x_sym, pt_sym)
+            d_at = den_e.subs(x_sym, pt_sym)
+            if n_at == 0 and d_at == 0:
+                indeterminate_form = "0/0"
+            elif n_at in (sp.oo, -sp.oo, sp.zoo) and d_at in (sp.oo, -sp.oo, sp.zoo):
+                indeterminate_form = "∞/∞"
+    except Exception:
+        pass
+
+    def _lateral_limit(expr_e: sp.Expr, side: str) -> sp.Expr:
+        if expr_e.has(sp.Piecewise):
+            pt_f = _safe_float(pt_sym)
+            if pt_f is not None:
+                probe = pt_f - 1e-6 if side == "-" else pt_f + 1e-6
+                for pw in expr_e.atoms(sp.Piecewise):
+                    chosen = None
+                    for b_expr, b_cond in pw.args:
+                        try:
+                            if bool(b_cond.subs(x_sym, probe)):
+                                chosen = b_expr
+                                break
+                        except Exception:
+                            continue
+                    if chosen is not None:
+                        expr_e = expr_e.subs(pw, chosen)
+        return sp.limit(expr_e, x_sym, pt_sym, dir=side)
+
+    lim_left = _lateral_limit(expr_eval, "-")
+    lim_right = _lateral_limit(expr_eval, "+")
+    is_osc = bool(lim_left.has(sp.AccumBounds) or lim_right.has(sp.AccumBounds))
+    same_sides = (
+        False
+        if is_osc
+        else (
+            bool(sp.simplify(lim_left - lim_right) == 0)
+            if (not lim_left.has(sp.oo, -sp.oo, sp.zoo, sp.AccumBounds) and not lim_right.has(sp.oo, -sp.oo, sp.zoo, sp.AccumBounds))
+            else (lim_left == lim_right)
+        )
+    )
     bilateral = lim_right if same_sides else None
 
     try:
@@ -360,8 +497,10 @@ def compute_limit_analysis(
         direct_val = sp.nan
         direct_num = None
 
-    # Clasificación de continuidad en x0
-    if lim_left in (sp.oo, -sp.oo, sp.zoo) or lim_right in (sp.oo, -sp.oo, sp.zoo):
+    # Clasificación rigurosa de continuidad en x0 (jamás confundir existencia de límite con continuidad)
+    if is_osc:
+        continuity = "discontinuidad_esencial_oscilatoria"
+    elif lim_left in (sp.oo, -sp.oo, sp.zoo) or lim_right in (sp.oo, -sp.oo, sp.zoo):
         continuity = "discontinuidad_infinita_asintota_vertical"
     elif not same_sides:
         continuity = "discontinuidad_de_salto"
@@ -370,23 +509,45 @@ def compute_limit_analysis(
     else:
         continuity = "continua"
 
+    pt_num = _safe_float(pt_sym)
+    approach_table: list[dict[str, Any]] = []
+    if pt_num is not None:
+        for delta_step in (0.5, 0.1, 0.01, 0.001, 0.0001):
+            xl = pt_num - delta_step
+            xr = pt_num + delta_step
+            fl = _round_opt(_safe_float(expr_eval.subs(x_sym, xl)), 6)
+            fr = _round_opt(_safe_float(expr_eval.subs(x_sym, xr)), 6)
+            approach_table.append({
+                "delta": delta_step,
+                "x_left": round(xl, 6),
+                "f_left": fl,
+                "x_right": round(xr, 6),
+                "f_right": fr,
+            })
+
+    bilateral_finite = same_sides and not is_osc and (bilateral is not None) and (_safe_float(bilateral) is not None)
     return {
         "ok": True,
         "kind": "limit",
         "expr": expr_str,
         "expr_latex": sp.latex(expr),
-        "point": _round_opt(_safe_float(pt_sym)) if _safe_float(pt_sym) is not None else str(point),
+        "point": _round_opt(pt_num) if pt_num is not None else str(point),
         "point_latex": sp.latex(pt_sym),
         "direction": direction,
-        "left_latex": sp.latex(lim_left),
+        "indeterminate_form": indeterminate_form,
+        "oscillatory": is_osc,
+        "left_latex": r"\text{Oscila}" if lim_left.has(sp.AccumBounds) else sp.latex(lim_left),
         "left_numeric": _round_opt(_safe_float(lim_left)),
-        "right_latex": sp.latex(lim_right),
+        "right_latex": r"\text{Oscila}" if lim_right.has(sp.AccumBounds) else sp.latex(lim_right),
         "right_numeric": _round_opt(_safe_float(lim_right)),
-        "bilateral_exists": same_sides and not lim_right.has(sp.AccumBounds, sp.nan),
-        "bilateral_latex": sp.latex(bilateral) if bilateral is not None else r"\text{No existe}",
-        "bilateral_numeric": _round_opt(_safe_float(bilateral)) if bilateral is not None else None,
+        "bilateral_exists": same_sides and not is_osc and not lim_right.has(sp.AccumBounds, sp.nan),
+        "bilateral_finite": bilateral_finite,
+        "bilateral_latex": sp.latex(bilateral) if (bilateral is not None and not is_osc) else r"\text{No existe}",
+        "bilateral_numeric": _round_opt(_safe_float(bilateral)) if (bilateral is not None and not is_osc) else None,
         "f_at_point": _round_opt(direct_num),
+        "is_continuous": continuity == "continua",
         "continuity": continuity,
+        "approach_table": approach_table,
         "verification_method": "SymPy symbolic lateral & bilateral limits",
         "compute_ms": round((time.perf_counter() - t0) * 1000, 2),
     }
@@ -508,10 +669,36 @@ def compute_derivative_analysis(
     }
 
 
+VALID_LAB_MODES = (
+    "explore",
+    "transformations",
+    "limits",
+    "derivatives",
+    "optimization",
+    "approximations",
+    "simulation",
+    "multivariable",
+)
+
+VALID_TRANSFORM_KINDS = (
+    "affine",         # g(x) = A * f(B*(x - H)) + K
+    "abs_outer",      # g(x) = |f(x)|
+    "abs_inner",      # g(x) = f(|x|)
+    "compose",        # g(x) = f(u(x))
+    "compose_outer",  # g(x) = u(f(x))
+    "inverse",        # g(x) = f^{-1}(x) cuando exista / curva reflejada (y, x)
+    "sum",            # g(x) = f(x) + q(x)
+    "product",        # g(x) = f(x) * q(x)
+    "quotient",       # g(x) = f(x) / q(x)
+    "nonlinear_arg",  # g(x) = f(u(x)) con argumento no lineal
+)
+
+
 @dataclass
 class CalculusWorkbenchState:
     expr: str = "x**2"
     var: str = "x"
+    lab_mode: str = "explore"  # explore | transformations | limits | derivatives | optimization | approximations | simulation | multivariable
     params: dict[str, float] = field(default_factory=dict)
     x0: float = 1.0
     h: float = 1.0
@@ -527,10 +714,29 @@ class CalculusWorkbenchState:
     show_inflection: bool = False
     show_asymptotes: bool = True
     taylor_order: int = 0
+    taylor_orders: list[int] = field(default_factory=list)
     compare_exprs: list[str] = field(default_factory=list)
     highlight_region: str = "none"  # none | increasing | decreasing | concave_up | concave_down | interval:a,b
     mvt_interval: list[float] | None = None
-    animation: dict[str, Any] = field(default_factory=lambda: {"active": False, "param": "h", "from": 2.0, "to": 0.02, "speed": 1.0})
+    opt_interval: list[float] | None = None
+    # Laboratorio Universal de Transformaciones
+    transform_enabled: bool = False
+    transform_kind: str = "affine"
+    transform_A: float = 1.0
+    transform_B: float = 1.0
+    transform_H: float = 0.0
+    transform_K: float = 0.0
+    transform_aux_expr: str = "x**2"
+    # Laboratorio Universal de Límites + Épsilon-Delta
+    limit_point: str = "0"
+    limit_delta_left: float = 0.5
+    limit_delta_right: float = 0.5
+    epsilon_delta_enabled: bool = False
+    epsilon: float = 0.5
+    delta: float = 0.25
+    animation: dict[str, Any] = field(
+        default_factory=lambda: {"active": False, "param": "h", "from": 2.0, "to": 0.02, "speed": 1.0, "direction": "forward"}
+    )
     active_step_index: int = 0
     physical_context: str = ""  # ej. "kinematics" (posición/velocidad/aceleración)
     rev: int = 0
@@ -539,6 +745,7 @@ class CalculusWorkbenchState:
         return {
             "expr": self.expr,
             "var": self.var,
+            "lab_mode": self.lab_mode if self.lab_mode in VALID_LAB_MODES else "explore",
             "params": dict(self.params),
             "x0": self.x0,
             "h": self.h,
@@ -554,14 +761,278 @@ class CalculusWorkbenchState:
             "show_inflection": self.show_inflection,
             "show_asymptotes": self.show_asymptotes,
             "taylor_order": self.taylor_order,
+            "taylor_orders": list(self.taylor_orders),
             "compare_exprs": list(self.compare_exprs),
             "highlight_region": self.highlight_region,
             "mvt_interval": list(self.mvt_interval) if self.mvt_interval else None,
+            "opt_interval": list(self.opt_interval) if self.opt_interval else None,
+            "transform_enabled": bool(self.transform_enabled or self.lab_mode == "transformations"),
+            "transform_kind": self.transform_kind if self.transform_kind in VALID_TRANSFORM_KINDS else "affine",
+            "transform_A": float(self.transform_A),
+            "transform_B": float(self.transform_B),
+            "transform_H": float(self.transform_H),
+            "transform_K": float(self.transform_K),
+            "transform_aux_expr": self.transform_aux_expr,
+            "limit_point": str(self.limit_point),
+            "limit_delta_left": float(self.limit_delta_left),
+            "limit_delta_right": float(self.limit_delta_right),
+            "epsilon_delta_enabled": bool(self.epsilon_delta_enabled),
+            "epsilon": float(self.epsilon),
+            "delta": float(self.delta),
             "animation": dict(self.animation),
             "active_step_index": self.active_step_index,
             "physical_context": self.physical_context,
             "rev": self.rev,
         }
+
+
+def _build_transformation_lab(
+    expr_sub: sp.Expr,
+    x_sym: sp.Symbol,
+    state: CalculusWorkbenchState,
+) -> dict[str, Any]:
+    """Laboratorio Universal de Transformaciones: g(x) = A f(B(x - H)) + K y transformaciones no afines."""
+    kind = state.transform_kind if state.transform_kind in VALID_TRANSFORM_KINDS else "affine"
+    A = float(state.transform_A)
+    B = float(state.transform_B)
+    H = float(state.transform_H)
+    K = float(state.transform_K)
+    notes: list[str] = []
+    degenerate = False
+    g_expr: sp.Expr | None = None
+    formula_symbolic_latex = ""
+    inverse_curve_segments: list[list[list[float]]] = []
+
+    if kind == "affine":
+        if abs(A) < 1e-9:
+            degenerate = True
+            notes.append(f"Caso degenerado: A = 0 colapsa la función a la constante g({state.var}) = {round(K, 4)}.")
+        if abs(B) < 1e-9:
+            degenerate = True
+            notes.append(f"Caso degenerado: B = 0 fija el argumento en 0, produciendo la constante g({state.var}) = A·f(0) + K.")
+        if A < 0:
+            notes.append("Reflexión respecto al eje horizontal (A < 0).")
+        if B < 0:
+            notes.append("Reflexión respecto al eje vertical (B < 0).")
+        if abs(H) > 1e-6:
+            notes.append(f"Traslación horizontal {'derecha' if H > 0 else 'izquierda'} de |H| = {round(abs(H), 3)}.")
+        if abs(K) > 1e-6:
+            notes.append(f"Traslación vertical hacia {'arriba' if K > 0 else 'abajo'} de |K| = {round(abs(K), 3)}.")
+        if abs(abs(A) - 1.0) > 1e-6 and abs(A) >= 1e-9:
+            notes.append(f"{'Dilatación' if abs(A) > 1 else 'Compresión'} vertical / cambio de amplitud por |A| = {round(abs(A), 3)}.")
+        if abs(abs(B) - 1.0) > 1e-6 and abs(B) >= 1e-9:
+            notes.append(f"{'Compresión' if abs(B) > 1 else 'Dilatación'} horizontal / cambio de frecuencia por |B| = {round(abs(B), 3)}.")
+        inner = sp.Float(B) * (x_sym - sp.Float(H))
+        g_expr = sp.Float(A) * expr_sub.subs(x_sym, inner) + sp.Float(K)
+        formula_symbolic_latex = (
+            rf"g({state.var}) = {round(A, 3)}\,f\!\left({round(B, 3)}({state.var} - ({round(H, 3)}))\right) + ({round(K, 3)})"
+        )
+    elif kind == "abs_outer":
+        g_expr = sp.Abs(expr_sub)
+        formula_symbolic_latex = rf"g({state.var}) = \left|f({state.var})\right|"
+        notes.append("Refleja hacia arriba toda porción donde f(x) < 0; puede introducir esquinas no derivables en las raíces de f.")
+    elif kind == "abs_inner":
+        g_expr = expr_sub.subs(x_sym, sp.Abs(x_sym))
+        formula_symbolic_latex = rf"g({state.var}) = f\!\left(|{state.var}|\right)"
+        notes.append("Simetriza la gráfica respecto al eje vertical (función par construida desde la rama x ≥ 0).")
+    elif kind in {"compose", "compose_outer", "sum", "product", "quotient", "nonlinear_arg"}:
+        aux_raw = (state.transform_aux_expr or "x**2").strip()
+        try:
+            q_expr, _ = parse_safe_expression(aux_raw, var=state.var)
+            q_sub = _substitute_params(q_expr, state.params)
+        except Exception:
+            q_sub = x_sym**2
+        if kind in {"compose", "nonlinear_arg"}:
+            g_expr = expr_sub.subs(x_sym, q_sub)
+            formula_symbolic_latex = rf"g({state.var}) = f\!\left({sp.latex(q_sub)}\right)"
+            notes.append("Composición / transformación no lineal del argumento; el dominio requiere que u(x) pertenezca al dominio de f.")
+        elif kind == "compose_outer":
+            g_expr = q_sub.subs(x_sym, expr_sub)
+            formula_symbolic_latex = rf"g({state.var}) = u\!\left(f({state.var})\right), \quad u({state.var}) = {sp.latex(q_sub)}"
+        elif kind == "sum":
+            g_expr = expr_sub + q_sub
+            formula_symbolic_latex = rf"g({state.var}) = f({state.var}) + \left({sp.latex(q_sub)}\right)"
+        elif kind == "product":
+            g_expr = expr_sub * q_sub
+            formula_symbolic_latex = rf"g({state.var}) = f({state.var}) \cdot \left({sp.latex(q_sub)}\right)"
+        else:
+            g_expr = expr_sub / q_sub
+            formula_symbolic_latex = rf"g({state.var}) = \frac{{f({state.var})}}{{{sp.latex(q_sub)}}}"
+            notes.append("Cociente de funciones: se excluyen del dominio los ceros del denominador q(x) = 0.")
+    elif kind == "inverse":
+        y_tmp = sp.Symbol("_y_inv", real=True)
+        formula_symbolic_latex = rf"g({state.var}) = f^{{-1}}({state.var})"
+        # Reflejar geométricamente la curva f(x) sobre y = x para visualizar siempre la relación inversa
+        orig_pts = sample_curve_discontinuity_safe(expr_sub, x_sym, state.xmin, state.xmax)
+        for seg in orig_pts["segments"]:
+            reflected = [[pt[1], pt[0]] for pt in seg if state.xmin - 10 <= pt[1] <= state.xmax + 10]
+            if len(reflected) >= 2:
+                inverse_curve_segments.append(reflected)
+        try:
+            sols = sp.solve(sp.Eq(expr_sub, y_tmp), x_sym)
+            real_branch = None
+            for cand in sols:
+                if not cand.has(sp.I):
+                    real_branch = cand.subs(y_tmp, x_sym)
+                    break
+            if real_branch is not None:
+                g_expr = sp.simplify(real_branch)
+                if len(sols) > 1:
+                    notes.append("f no es globalmente inyectiva en ℝ: se muestra la rama principal real y la reflexión completa respecto a y = x.")
+                else:
+                    notes.append("Función inversa exacta obtenida por reflexión simétrica respecto a la diagonal y = x.")
+            else:
+                notes.append("Inversa simbólica cerrada no disponible; se muestra la reflexión geométrica exacta (y, x) respecto a y = x.")
+        except Exception:
+            notes.append("Inversa simbólica cerrada no disponible; se muestra la reflexión geométrica exacta (y, x) respecto a y = x.")
+
+    g_domain_latex = r"\mathbb{R}"
+    g_range_latex = ""
+    g_deriv_latex = ""
+    g_expr_latex = ""
+    g_segments: list[list[list[float]]] = list(inverse_curve_segments)
+    g_crit: list[dict[str, Any]] = []
+    g_roots: list[float] = []
+    g_y_int: float | None = None
+    g_asymptotes_v: list[float] = []
+
+    if g_expr is not None:
+        try:
+            g_simp = sp.simplify(g_expr)
+        except Exception:
+            g_simp = g_expr
+        g_expr_latex = sp.latex(g_simp)
+        try:
+            g_domain_latex = sp.latex(continuous_domain(g_simp, x_sym, sp.S.Reals))
+        except Exception:
+            pass
+        try:
+            rng = function_range(g_simp, x_sym, sp.S.Reals)
+            g_range_latex = sp.latex(rng)
+        except Exception:
+            g_range_latex = ""
+        try:
+            g1 = sp.simplify(sp.diff(g_simp, x_sym))
+            g_deriv_latex = sp.latex(g1)
+        except Exception:
+            g1 = None
+        try:
+            _, g_den = sp.fraction(sp.together(g_simp))
+            if g_den != 1:
+                g_asymptotes_v = [r["x"] for r in _find_real_roots_in_interval(g_den, x_sym, state.xmin, state.xmax)]
+        except Exception:
+            pass
+        if not g_segments:
+            g_plot = sample_curve_discontinuity_safe(g_simp, x_sym, state.xmin, state.xmax, singularities_x=g_asymptotes_v)
+            g_segments = g_plot["segments"]
+        g_roots = [r["x"] for r in _find_real_roots_in_interval(g_simp, x_sym, state.xmin, state.xmax)][:8]
+        g_y_int = _round_opt(_safe_float(g_simp.subs(x_sym, 0.0)))
+        if g1 is not None and not degenerate:
+            for r in _find_real_roots_in_interval(g1, x_sym, state.xmin, state.xmax)[:6]:
+                gy = _round_opt(_safe_float(g_simp.subs(x_sym, r["x"])))
+                if gy is not None:
+                    g_crit.append({"x": r["x"], "y": gy})
+
+    return {
+        "enabled": True,
+        "kind": kind,
+        "A": A,
+        "B": B,
+        "H": H,
+        "K": K,
+        "aux_expr": state.transform_aux_expr,
+        "degenerate": degenerate,
+        "notes": notes,
+        "formula_symbolic_latex": formula_symbolic_latex,
+        "g_expr_latex": g_expr_latex or formula_symbolic_latex,
+        "g_deriv_latex": g_deriv_latex,
+        "g_domain_latex": g_domain_latex,
+        "g_range_latex": g_range_latex,
+        "g_roots": g_roots,
+        "g_y_intercept": g_y_int,
+        "g_critical_points": g_crit,
+        "g_vertical_asymptotes": g_asymptotes_v,
+        "g_segments": g_segments,
+    }
+
+
+def _build_limits_lab(
+    expr_sub: sp.Expr,
+    x_sym: sp.Symbol,
+    state: CalculusWorkbenchState,
+) -> dict[str, Any]:
+    """Laboratorio Universal de Límites + exploración interactiva épsilon-delta."""
+    lim_res = compute_limit_analysis(state.expr, point=state.limit_point, var=state.var, params=state.params)
+    dl = max(1e-6, min(4.0, abs(float(state.limit_delta_left or 0.5))))
+    dr = max(1e-6, min(4.0, abs(float(state.limit_delta_right or 0.5))))
+    pt_num = _safe_float(lim_res.get("point")) if lim_res.get("kind") == "limit" else None
+
+    live_left = None
+    live_right = None
+    open_circles: list[dict[str, float]] = []
+    closed_circles: list[dict[str, float]] = []
+
+    if pt_num is not None:
+        xl = pt_num - dl
+        xr = pt_num + dr
+        fl = _round_opt(_safe_float(expr_sub.subs(x_sym, xl)), 6)
+        fr = _round_opt(_safe_float(expr_sub.subs(x_sym, xr)), 6)
+        live_left = {"x": round(xl, 6), "y": fl, "delta": round(dl, 6)}
+        live_right = {"x": round(xr, 6), "y": fr, "delta": round(dr, 6)}
+
+        f_at = lim_res.get("f_at_point")
+        l_num = lim_res.get("left_numeric")
+        r_num = lim_res.get("right_numeric")
+        if f_at is not None:
+            closed_circles.append({"x": pt_num, "y": f_at})
+        if lim_res.get("continuity") == "discontinuidad_evitable_hueco" and lim_res.get("bilateral_numeric") is not None:
+            open_circles.append({"x": pt_num, "y": lim_res["bilateral_numeric"]})
+        elif lim_res.get("continuity") == "discontinuidad_de_salto":
+            if l_num is not None and (f_at is None or abs(l_num - f_at) > 1e-5):
+                open_circles.append({"x": pt_num, "y": l_num})
+            if r_num is not None and (f_at is None or abs(r_num - f_at) > 1e-5):
+                open_circles.append({"x": pt_num, "y": r_num})
+
+    # Modo avanzado épsilon-delta (exploración visual y numérica, nunca presentada como demostración formal universal)
+    eps_delta_info = None
+    if state.epsilon_delta_enabled and pt_num is not None and lim_res.get("bilateral_numeric") is not None:
+        L = float(lim_res["bilateral_numeric"])
+        eps = max(1e-4, float(state.epsilon or 0.5))
+        dlt = max(1e-5, float(state.delta or 0.25))
+        xs_test = np.concatenate([
+            np.linspace(pt_num - dlt, pt_num - max(1e-6, dlt * 1e-3), 60),
+            np.linspace(pt_num + max(1e-6, dlt * 1e-3), pt_num + dlt, 60),
+        ])
+        fn = sp.lambdify(x_sym, expr_sub, modules=["numpy"])
+        with np.errstate(all="ignore"):
+            raw_v = np.asarray(fn(xs_test), dtype=np.complex128)
+        valid = np.isfinite(raw_v.real) & (np.abs(raw_v.imag) < 1e-6)
+        errs = np.abs(raw_v.real[valid] - L) if np.any(valid) else np.array([])
+        max_err = round(float(np.max(errs)), 6) if errs.size > 0 else None
+        within = bool(max_err is not None and max_err < eps)
+        eps_delta_info = {
+            "enabled": True,
+            "x0": pt_num,
+            "L": L,
+            "epsilon": round(eps, 5),
+            "delta": round(dlt, 5),
+            "sampled_points": int(errs.size),
+            "max_observed_error": max_err,
+            "all_sampled_within_epsilon": within,
+            "formal_disclaimer": (
+                "Exploración visual y numérica sobre muestras en (x₀ − δ, x₀ + δ) \\ {x₀}: "
+                "sirve para construir intuición y detectar fallos, pero no sustituye una demostración analítica formal universal."
+            ),
+        }
+
+    return {
+        "analysis": lim_res,
+        "live_left": live_left,
+        "live_right": live_right,
+        "open_circles": open_circles,
+        "closed_circles": closed_circles,
+        "epsilon_delta": eps_delta_info,
+    }
 
 
 def analyze_and_build_workbench(state: CalculusWorkbenchState) -> dict[str, Any]:
@@ -618,15 +1089,24 @@ def analyze_and_build_workbench(state: CalculusWorkbenchState) -> dict[str, Any]
     f1 = sp.simplify(sp.diff(expr_sub, x_sym))
     f2 = sp.simplify(sp.diff(f1, x_sym))
 
-    # 1. Dominio y singularidades simbólicas (asíntotas verticales / polos)
+    # 1. Dominio, rango, singularidades y puntos de quiebre por partes
     domain_latex = r"\mathbb{R}"
-    singularities_x: list[float] = []
+    range_latex = ""
+    singularities_x: list[float] = list(extract_piecewise_breakpoints(expr_sub, x_sym))
     vertical_asymptotes: list[dict[str, Any]] = []
+    open_circles: list[dict[str, float]] = []
+    closed_circles: list[dict[str, float]] = []
     try:
         dom = continuous_domain(expr_sub, x_sym, sp.S.Reals)
         domain_latex = sp.latex(dom)
     except Exception:
         pass
+    try:
+        if not expr_sub.has(sp.Piecewise):
+            rng = function_range(expr_sub, x_sym, sp.S.Reals)
+            range_latex = sp.latex(rng)
+    except Exception:
+        range_latex = ""
     try:
         # Buscar ceros del denominador para detectar asíntotas/huecos con precisión
         _, denom = sp.fraction(sp.together(expr_sub))
@@ -634,7 +1114,8 @@ def analyze_and_build_workbench(state: CalculusWorkbenchState) -> dict[str, Any]
             den_roots = _find_real_roots_in_interval(denom, x_sym, state.xmin, state.xmax)
             for dr in den_roots:
                 sx = dr["x"]
-                singularities_x.append(sx)
+                if not any(abs(sx - existing) < 1e-4 for existing in singularities_x):
+                    singularities_x.append(sx)
                 lim_info = compute_limit_analysis(str(expr_sub), point=sx, var=state.var)
                 vertical_asymptotes.append({
                     "x": sx,
@@ -642,8 +1123,23 @@ def analyze_and_build_workbench(state: CalculusWorkbenchState) -> dict[str, Any]
                     "left_latex": lim_info["left_latex"],
                     "right_latex": lim_info["right_latex"],
                 })
+                if lim_info["continuity"] == "discontinuidad_evitable_hueco" and lim_info.get("bilateral_numeric") is not None:
+                    open_circles.append({"x": sx, "y": lim_info["bilateral_numeric"]})
     except Exception:
         pass
+    # Puntos abiertos/cerrados en quiebres de funciones por partes
+    if expr_sub.has(sp.Piecewise):
+        for bp in extract_piecewise_breakpoints(expr_sub, x_sym):
+            if not (state.xmin <= bp <= state.xmax):
+                continue
+            lim_bp = compute_limit_analysis(state.expr, point=bp, var=state.var, params=state.params)
+            f_bp = lim_bp.get("f_at_point")
+            if f_bp is not None:
+                closed_circles.append({"x": bp, "y": f_bp})
+            for side_v in (lim_bp.get("left_numeric"), lim_bp.get("right_numeric")):
+                if side_v is not None and (f_bp is None or abs(side_v - f_bp) > 1e-4):
+                    if not any(abs(oc["x"] - bp) < 1e-4 and abs(oc["y"] - side_v) < 1e-4 for oc in open_circles):
+                        open_circles.append({"x": bp, "y": side_v})
 
     # Asíntotas horizontales (±oo)
     horizontal_asymptotes: list[dict[str, Any]] = []
@@ -709,6 +1205,7 @@ def analyze_and_build_workbench(state: CalculusWorkbenchState) -> dict[str, Any]
 
     infl_raw = _find_real_roots_in_interval(f2, x_sym, state.xmin, state.xmax)
     inflection_points: list[dict[str, Any]] = []
+    flat_second_deriv_points: list[dict[str, Any]] = []
     for ip in infl_raw:
         ix = ip["x"]
         iy = _safe_float(expr_sub.subs(x_sym, ix))
@@ -723,6 +1220,13 @@ def analyze_and_build_workbench(state: CalculusWorkbenchState) -> dict[str, Any]
                 "y": round(iy, 5),
                 "exact_latex": ip["exact_latex"],
                 "method": ip["method"],
+            })
+        else:
+            # Rigor matemático: f''(c) = 0 SIN cambio de signo de concavidad NO es punto de inflexión (ej. x^4 en 0)
+            flat_second_deriv_points.append({
+                "x": ix,
+                "y": round(iy, 5),
+                "note": "f''(x) = 0 sin cambio de signo de concavidad: NO es punto de inflexión.",
             })
 
     # Intervalos de crecimiento / decrecimiento y concavidad dentro del viewport
@@ -886,57 +1390,196 @@ def analyze_and_build_workbench(state: CalculusWorkbenchState) -> dict[str, Any]
             },
         }
 
-    # 10. Desarrollo matemático progresivo sincronizable por pasos
+    # 9b. Propiedades globales (raíces, intersección Y, paridad, periodicidad, extremos absolutos y curvatura geométrica)
+    roots_in_window = _find_real_roots_in_interval(expr_sub, x_sym, state.xmin, state.xmax)[:10]
+    y_intercept = _round_opt(_safe_float(expr_sub.subs(x_sym, 0.0)))
+    parity = "ni par ni impar"
+    try:
+        if not expr_sub.has(sp.Piecewise):
+            f_neg = expr_sub.subs(x_sym, -x_sym)
+            if sp.simplify(f_neg - expr_sub) == 0:
+                parity = "par"
+            elif sp.simplify(f_neg + expr_sub) == 0:
+                parity = "impar"
+    except Exception:
+        pass
+    period_str = ""
+    try:
+        if not expr_sub.has(sp.Piecewise):
+            per = sp.periodicity(expr_sub, x_sym)
+            if per is not None and per != 0:
+                period_str = sp.latex(per)
+    except Exception:
+        period_str = ""
+
+    # Curvatura geométrica κ(x0) = |f''(x0)| / (1 + f'(x0)^2)^(3/2) — estrictamente diferenciada de f''(x0)
+    f2_x0_val = _safe_float(f2.subs(x_sym, x0))
+    curvature_k = None
+    curvature_radius = None
+    if slope_tan is not None and f2_x0_val is not None:
+        denom_k = (1.0 + slope_tan * slope_tan) ** 1.5
+        if denom_k > 1e-12:
+            curvature_k = round(abs(f2_x0_val) / denom_k, 6)
+            curvature_radius = round(1.0 / curvature_k, 5) if curvature_k > 1e-6 else None
+
+    # Extremos absolutos en intervalo cerrado [a, b] (modo Optimización o ventana actual)
+    opt_ab = state.opt_interval if (state.opt_interval and len(state.opt_interval) == 2) else [state.xmin, state.xmax]
+    oa, ob = sorted([float(opt_ab[0]), float(opt_ab[1])])
+    abs_candidates: list[dict[str, Any]] = []
+    for cand_x, src in [(oa, "extremo_izquierdo"), (ob, "extremo_derecho")] + [(cp["x"], cp["type"]) for cp in critical_points if oa <= cp["x"] <= ob]:
+        cy = _safe_float(expr_sub.subs(x_sym, cand_x))
+        if cy is not None:
+            abs_candidates.append({"x": round(cand_x, 5), "y": round(cy, 5), "source": src})
+    abs_min = min(abs_candidates, key=lambda c: c["y"]) if abs_candidates else None
+    abs_max = max(abs_candidates, key=lambda c: c["y"]) if abs_candidates else None
+
+    # Comparación multi-orden de polinomios de Taylor (modo Aproximaciones)
+    taylor_comparisons: list[dict[str, Any]] = []
+    orders_req = [int(o) for o in (state.taylor_orders or []) if 1 <= int(o) <= 9]
+    if state.lab_mode == "approximations" and not orders_req:
+        orders_req = [1, 3, 5]
+    for n_ord in orders_req[:4]:
+        try:
+            tp = sp.series(expr_sub, x_sym, x0, n_ord + 1).removeO()
+            tp_plot = sample_curve_discontinuity_safe(tp, x_sym, state.xmin, state.xmax)
+            test_x = x0 + 0.5
+            f_test = _safe_float(expr_sub.subs(x_sym, test_x))
+            t_test = _safe_float(tp.subs(x_sym, test_x))
+            err_half = round(abs(f_test - t_test), 6) if (f_test is not None and t_test is not None) else None
+            taylor_comparisons.append({
+                "order": n_ord,
+                "latex": sp.latex(tp),
+                "segments": tp_plot["segments"],
+                "error_at_x0_plus_0_5": err_half,
+            })
+        except Exception:
+            continue
+
+    # 9c. Laboratorio Universal de Transformaciones (cuando está activo)
+    transformation_data = None
+    if state.transform_enabled or state.lab_mode == "transformations":
+        transformation_data = _build_transformation_lab(expr_sub, x_sym, state)
+
+    # 9d. Laboratorio Universal de Límites + épsilon-delta (cuando está activo)
+    limits_lab_data = None
+    if state.lab_mode == "limits" or state.epsilon_delta_enabled:
+        limits_lab_data = _build_limits_lab(expr_sub, x_sym, state)
+        for oc in limits_lab_data.get("open_circles") or []:
+            if not any(abs(c["x"] - oc["x"]) < 1e-4 and abs(c["y"] - oc["y"]) < 1e-4 for c in open_circles):
+                open_circles.append(oc)
+        for cc in limits_lab_data.get("closed_circles") or []:
+            if not any(abs(c["x"] - cc["x"]) < 1e-4 and abs(c["y"] - cc["y"]) < 1e-4 for c in closed_circles):
+                closed_circles.append(cc)
+
+    # 10. Desarrollo matemático progresivo contextualizado al modo activo
     steps = [
         {
             "id": "calc-step-1",
-            "title": "Función y dominio",
-            "latex": rf"f({state.var}) = {sp.latex(expr_raw)}, \quad \operatorname{{Dom}}(f) = {domain_latex}",
-            "explanation": f"Función activa evaluada en [{state.xmin}, {state.xmax}] con {len(vertical_asymptotes)} singularidades detectadas en ventana.",
+            "title": "Función, dominio y propiedades",
+            "latex": (
+                rf"f({state.var}) = {sp.latex(expr_raw)}, \quad \operatorname{{Dom}}(f) = {domain_latex}"
+                + (rf", \quad \operatorname{{Ran}}(f) = {range_latex}" if range_latex else "")
+            ),
+            "explanation": (
+                f"Paridad: {parity}. "
+                + (f"Período: {period_str}. " if period_str else "")
+                + f"Intersección eje Y: {y_intercept if y_intercept is not None else 'no definida'}. "
+                + f"Raíces en ventana: {[r['x'] for r in roots_in_window[:6]]}."
+            ),
         },
         {
             "id": "calc-step-2",
             "title": "Primera derivada (tasa de cambio y pendiente)",
             "latex": rf"f'({state.var}) = {sp.latex(f1_raw)}",
             "explanation": (
-                f"En {state.var} = {round(x0, 3)}, la función vale {round(y0, 4)} y su pendiente instantánea es f'({round(x0, 3)}) = {round(slope_tan, 4)}."
+                f"En {state.var} = {round(x0, 3)}, f({round(x0, 3)}) = {round(y0, 4)} y f'({round(x0, 3)}) = {round(slope_tan, 4)}."
                 if (y0 is not None and slope_tan is not None)
                 else "Primera derivada simbólica exacta."
             ),
         },
         {
             "id": "calc-step-3",
-            "title": "Segunda derivada y curvatura",
-            "latex": rf"f''({state.var}) = {sp.latex(f2_raw)}",
-            "explanation": f"Se detectaron {len(critical_points)} puntos críticos y {len(inflection_points)} puntos de inflexión dentro de la ventana actual.",
+            "title": "Segunda derivada vs. curvatura geométrica",
+            "latex": (
+                rf"f''({state.var}) = {sp.latex(f2_raw)}"
+                + (rf", \quad \kappa({round(x0, 2)}) = \frac{{|f''|}}{{(1+(f')^2)^{{3/2}}}} \approx {curvature_k}" if curvature_k is not None else "")
+            ),
+            "explanation": (
+                f"Puntos críticos: {len(critical_points)} · Inflexión verdaderos (con cambio de concavidad): {len(inflection_points)}"
+                + (f" · f''=0 sin cambio de signo: {[p['x'] for p in flat_second_deriv_points]}" if flat_second_deriv_points else "")
+                + (f" · Radio de curvatura R ≈ {curvature_radius}." if curvature_radius is not None else ".")
+            ),
         },
     ]
-    if tangent_data:
+    if tangent_data and state.show_tangent:
         steps.append({
             "id": "calc-step-4",
             "title": "Recta tangente y aproximación lineal",
             "latex": tangent_data["equation_latex"],
             "explanation": f"Recta tangente en ({tangent_data['x0']}, {tangent_data['y0']}) con pendiente {tangent_data['slope']}.",
         })
+    if transformation_data:
+        steps.insert(1, {
+            "id": "calc-step-transform",
+            "title": f"Transformación ({transformation_data['kind']})",
+            "latex": rf"{transformation_data['formula_symbolic_latex']} = {transformation_data['g_expr_latex']}",
+            "explanation": " ".join(transformation_data.get("notes") or ["Comparación simultánea de f(x) y g(x)."]),
+        })
+    if limits_lab_data:
+        la = limits_lab_data["analysis"]
+        if la.get("kind") == "limit_at_infinity":
+            lim_lat = rf"\lim_{{{state.var} \to {la['point_latex']}}} f({state.var}) = {la['limit_latex']}"
+            lim_exp = f"Comportamiento asintótico hacia {la['point']} (asíntota horizontal: {la.get('horizontal_asymptote')})."
+        else:
+            lim_lat = (
+                rf"\lim_{{{state.var} \to {la['point_latex']}^-}} f = {la['left_latex']}, \quad "
+                rf"\lim_{{{state.var} \to {la['point_latex']}^+}} f = {la['right_latex']}, \quad "
+                rf"\lim_{{{state.var} \to {la['point_latex']}}} f = {la['bilateral_latex']}"
+            )
+            lim_exp = (
+                f"f({la['point']}) = {la['f_at_point'] if la['f_at_point'] is not None else 'no definida'} · "
+                f"Clasificación: {la['continuity'].replace('_', ' ')}."
+                + (f" Forma indeterminada detectada: {la['indeterminate_form']}." if la.get("indeterminate_form") else "")
+            )
+        steps.insert(1, {
+            "id": "calc-step-limit",
+            "title": "Laboratorio de límites y continuidad",
+            "latex": lim_lat,
+            "explanation": lim_exp,
+        })
 
     return {
         "ok": True,
         "mode": "single_variable_2d",
+        "lab_mode": state.lab_mode if state.lab_mode in VALID_LAB_MODES else "explore",
         "state": state.to_dict(),
         "symbolic": {
             "expr_latex": sp.latex(expr_raw),
             "derivative_latex": sp.latex(f1_raw),
             "second_derivative_latex": sp.latex(f2_raw),
             "domain_latex": domain_latex,
+            "range_latex": range_latex,
             "params_detected": detected_params,
+        },
+        "properties": {
+            "domain_latex": domain_latex,
+            "range_latex": range_latex,
+            "roots": roots_in_window,
+            "y_intercept": y_intercept,
+            "parity": parity,
+            "period_latex": period_str,
+            "absolute_extrema": {"interval": [oa, ob], "min": abs_min, "max": abs_max},
         },
         "numeric": {
             "x0": round(x0, 5),
             "f_x0": _round_opt(y0),
             "f1_x0": _round_opt(slope_tan),
-            "f2_x0": _round_opt(_safe_float(f2.subs(x_sym, x0))),
+            "f2_x0": _round_opt(f2_x0_val),
+            "curvature_k": curvature_k,
+            "curvature_radius": curvature_radius,
             "critical_points": critical_points,
             "inflection_points": inflection_points,
+            "flat_second_deriv_points": flat_second_deriv_points,
             "increasing_intervals": inc_intervals,
             "decreasing_intervals": dec_intervals,
             "concave_up_intervals": cup_intervals,
@@ -946,9 +1589,12 @@ def analyze_and_build_workbench(state: CalculusWorkbenchState) -> dict[str, Any]
             "tangent": tangent_data,
             "secant": secant_data,
             "taylor": taylor_data,
+            "taylor_comparisons": taylor_comparisons,
             "mvt": mvt_data,
             "kinematics": kinematics,
         },
+        "transformation": transformation_data,
+        "limits_lab": limits_lab_data,
         "plot_data": {
             "xmin": float(state.xmin),
             "xmax": float(state.xmax),
@@ -957,6 +1603,9 @@ def analyze_and_build_workbench(state: CalculusWorkbenchState) -> dict[str, Any]
             "f_segments": f_plot["segments"],
             "f1_segments": f1_plot["segments"] if f1_plot else [],
             "f2_segments": f2_plot["segments"] if f2_plot else [],
+            "g_segments": transformation_data["g_segments"] if transformation_data else [],
+            "open_circles": open_circles,
+            "closed_circles": closed_circles,
             "comparisons": comparisons,
             "highlighted_intervals": highlighted_intervals,
             "highlight_kind": state.highlight_region,
@@ -974,24 +1623,44 @@ def summarize_calculus_state_for_prompt(payload: dict[str, Any] | None) -> str:
     st = payload.get("state") or {}
     sym = payload.get("symbolic") or {}
     num = payload.get("numeric") or {}
+    props = payload.get("properties") or {}
     parts = [
-        f"[Estado REAL del Motor de Cálculo Diferencial en ESTA sesión (rev={st.get('rev', 0)}, modo={payload.get('mode', '2d')}):",
+        f"[Estado REAL del Motor de Cálculo Diferencial en ESTA sesión (rev={st.get('rev', 0)}, modo_lab={st.get('lab_mode', 'explore')}, vista={payload.get('mode', '2d')}):",
         f"Función activa: f({st.get('var', 'x')}) = {st.get('expr')} (LaTeX: {sym.get('expr_latex', '')}). Parámetros: {st.get('params', {})}.",
-        f"Ventana: x en [{st.get('xmin')}, {st.get('xmax')}]. Punto seleccionado: x0 = {st.get('x0')}, f(x0) = {num.get('f_x0')}, f'(x0) = {num.get('f1_x0')}, f''(x0) = {num.get('f2_x0')}.",
+        f"Ventana: x en [{st.get('xmin')}, {st.get('xmax')}]. Punto seleccionado: x0 = {st.get('x0')}, f(x0) = {num.get('f_x0')}, f'(x0) = {num.get('f1_x0')}, f''(x0) = {num.get('f2_x0')}, curvatura κ(x0) = {num.get('curvature_k')}.",
     ]
+    if props:
+        parts.append(f"Propiedades: paridad={props.get('parity')}, intersección Y={props.get('y_intercept')}, raíces={[r['x'] for r in (props.get('roots') or [])[:6]]}.")
     if sym.get("derivative_latex"):
         parts.append(f"Derivadas exactas: f' = {sym.get('derivative_latex')}; f'' = {sym.get('second_derivative_latex')}.")
+    if payload.get("transformation"):
+        tr = payload["transformation"]
+        parts.append(
+            f"Transformación ACTIVA ({tr.get('kind')}): A={tr.get('A')}, B={tr.get('B')}, H={tr.get('H')}, K={tr.get('K')}, "
+            f"g = {tr.get('g_expr_latex')}. Notas: {' '.join(tr.get('notes') or [])}"
+        )
+    if payload.get("limits_lab"):
+        la = payload["limits_lab"].get("analysis") or {}
+        ll = payload["limits_lab"].get("live_left")
+        lr = payload["limits_lab"].get("live_right")
+        ed = payload["limits_lab"].get("epsilon_delta")
+        parts.append(
+            f"Laboratorio de Límites en punto {la.get('point')}: izq={la.get('left_latex')}, der={la.get('right_latex')}, "
+            f"bilateral={la.get('bilateral_latex')}, f(punto)={la.get('f_at_point')}, continuidad={la.get('continuity')}."
+        )
+        if ll and lr:
+            parts.append(f"Puntos en aproximación: izq x={ll['x']} (f={ll['y']}), der x={lr['x']} (f={lr['y']}).")
+        if ed:
+            parts.append(f"Épsilon-Delta activo: ε={ed['epsilon']}, δ={ed['delta']}, error máx observado={ed['max_observed_error']}, dentro_de_banda={ed['all_sampled_within_epsilon']}.")
     if num.get("secant") and st.get("show_secant"):
         sc = num["secant"]
         parts.append(f"Secante activa: h = {sc['h']}, pendiente secante = {sc['slope']} (pendiente tangente = {sc['tangent_slope']}).")
     if num.get("critical_points"):
         cps = ", ".join(f"({p['x']}, {p['y']}, {p['type']})" for p in num["critical_points"][:5])
         parts.append(f"Puntos críticos en ventana: {cps}.")
-    if num.get("increasing_intervals"):
-        parts.append(f"Intervalos crecientes: {num['increasing_intervals']}; decrecientes: {num.get('decreasing_intervals', [])}.")
-    if st.get("highlight_region") and st.get("highlight_region") != "none":
-        parts.append(f"Región resaltada actualmente: {st['highlight_region']}.")
+    if num.get("flat_second_deriv_points"):
+        parts.append(f"Puntos con f''=0 sin cambio de concavidad (NO inflexión): {[p['x'] for p in num['flat_second_deriv_points']]}.")
     if st.get("animation", {}).get("active"):
-        parts.append(f"Animación ACTIVA sobre parámetro {st['animation'].get('param')}.")
-    parts.append("Regla: refiere explícitamente estos valores reales y usa las herramientas `calculus.*` para modificar la gráfica/parámetros; nunca anuncies un cambio sin invocar la herramienta.]")
+        parts.append(f"Animación ACTIVA sobre parámetro {st['animation'].get('param')} (velocidad {st['animation'].get('speed', 1.0)}x).")
+    parts.append("Regla: explica el significado geométrico/conceptual de estos valores reales (no leas fórmulas mecánicamente) y usa las herramientas `calculus.*` para modificar la pizarra.]")
     return "\n".join(parts)

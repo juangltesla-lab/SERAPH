@@ -64,7 +64,7 @@ class SpeechEngine:
             record(turn, "validacion_voz", top_res.latency_ms, "warn", "usse_bloqueado_entrada")
             return
 
-        clauses = split_speech_clauses(top_res.speech_text, limit=360)
+        clauses = split_speech_clauses(top_res.speech_text, limit=240)
         total = len(clauses)
         t0 = time.perf_counter()
         first_packet_recorded = False

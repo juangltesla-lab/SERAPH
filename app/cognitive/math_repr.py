@@ -299,7 +299,11 @@ def _clean_sre_spanish(sre_text: str, raw_latex: str = "") -> str:
     s = re.sub(r"\boperador\s+de\s+Alembert\s+de\s+de\b", "operador de Alembert de", s, flags=re.I)
     s = re.sub(r"\bde\s+de\b", "de", s, flags=re.I)
 
-    # 5b. Legibilidad acústica de variables aisladas y signos de igualdad (evita que TTS confunda H/V/t/0)
+    # 5b. Legibilidad acústica de variables aisladas, funciones, derivadas y signos (evita "f, x," y "ele3" en TTS)
+    s = re.sub(r"\bf\s+dos\s+prima\s*,\s*x\s*,", "efe segunda de equis", s, flags=re.I)
+    s = re.sub(r"\bf\s+prima\s*,\s*x\s*,", "efe prima de equis", s, flags=re.I)
+    s = re.sub(r"\b([fgh])\s*,\s*x\s*,", lambda m: f"{ {'f': 'efe', 'g': 'ge', 'h': 'hache'}[m.group(1).lower()] } de equis", s, flags=re.I)
+    s = re.sub(r"\bl[ií]mite\s+sobre\s+", "límite cuando ", s, flags=re.I)
     s = re.sub(r"\bigual\s+0\b", "igual a cero", s, flags=re.I)
     s = re.sub(r"\bigual\s+(?!a\b)", "igual a ", s, flags=re.I)
     s = re.sub(r"\bel\s+operador\s+H\b", "el operador hache aplicado a", s)
