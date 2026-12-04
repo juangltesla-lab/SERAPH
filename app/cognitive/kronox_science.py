@@ -22,6 +22,7 @@ import csv
 import io
 import json
 import math
+import os
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -33,10 +34,11 @@ from PIL import Image
 
 from .astronomy import SPHEREX_DETECTORS, _apply_scientific_stretch, _make_provenance, _now_utc_iso
 
-# Rutas locales verificadas (solo lectura; los archivos originales jamás se modifican)
+# Una copia del repositorio contiene los mismos activos en Windows y en Linux.
+_KRONOX_DATA = Path(os.getenv("SERAPH_KRONOX_DATA_DIR") or Path(__file__).resolve().parents[2] / "recursos" / "kronox")
 _CANDIDATE_KRONOX_ROOTS = (
-    Path(r"C:\Users\OPPENHEIMER\Desktop\SphereX-Visualizations-main"),
-    Path(r"C:\Users\OPPENHEIMER\Desktop\kronox-juan"),
+    _KRONOX_DATA / "SphereX-Visualizations-main",
+    _KRONOX_DATA / "kronox-juan",
 )
 
 # Catálogo completo de 102 canales LVF oficiales de SPHEREx (6 detectores x 17 canales, 0.75-5.00 µm)

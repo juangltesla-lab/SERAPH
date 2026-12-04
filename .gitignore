@@ -1,4 +1,13 @@
 .env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*-wal
+*.sqlite*-shm
 .venv/
 node_modules/
 __pycache__/

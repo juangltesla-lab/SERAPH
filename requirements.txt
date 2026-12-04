@@ -10,6 +10,7 @@ Pillow==13.0.0
 vosk==0.3.45
 sympy==1.14.0
 numpy==2.5.5
+astropy==8.0.3
 pint==0.26.2
 piper-tts==1.8.0
 google-genai==3.6.1

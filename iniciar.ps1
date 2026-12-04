@@ -2,6 +2,10 @@ param([switch]$SoloInstalar, [switch]$Verificar)
 $ErrorActionPreference = 'Stop'
 $env:PSModulePath = (Join-Path $PSHOME 'Modules') + [IO.Path]::PathSeparator + $env:PSModulePath
 Set-Location -LiteralPath $PSScriptRoot
+if (-not (Test-Path -LiteralPath '.env')) {
+    Copy-Item -LiteralPath '.env.example' -Destination '.env'
+    Write-Host 'Se ha creado .env. Completa GEMINI_API_KEY y FISH_API_KEY para activar ambos proveedores.'
+}
 # Compartido entre arranques; no se requiere activar un entorno ni ser administrador.
 $runtime = if ($env:SERAPH_RUNTIME) { $env:SERAPH_RUNTIME } else { Join-Path $env:LOCALAPPDATA 'Seraph-PC\runtime-v1' }
 $venv = Join-Path $runtime 'python'
@@ -50,6 +54,7 @@ if (-not (Test-Path $stamp) -or (Get-Content $stamp -Raw).Trim() -ne $lock -or -
 $env:NODE_PATH = Join-Path $js 'node_modules'
 $env:PYTHONUTF8 = '1'
 $env:PYTHONDONTWRITEBYTECODE = '1'
+& (Join-Path $PSScriptRoot 'scripts\preparar_voz_portatil.ps1')
 if ($Verificar) {
     & $python -m unittest discover -s tests -v
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

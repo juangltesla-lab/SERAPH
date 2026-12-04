@@ -1,5 +1,7 @@
 # SERAPH DROID — Asistente Científico, Laboratorio y Observatorio Astronómico Integrado
 
+Para instalar la versión portátil en Windows y retomar el desarrollo, lee [Contexto para Codex y Antigravity](CONTEXTO_PORTATIL.md). Incluye la pizarra de cálculo diferencial, la configuración Gemini/Fish y las pruebas para la clase.
+
 SERAPH DROID es un asistente científico multimodal con núcleo visual de 9 anillos, arquitectura cognitiva híbrida (**Gemini** principal + **Ollama** local de respaldo), síntesis vocal prioritaria (**Fish Audio** → **Google Cloud** → **Piper** local), memoria persistente SQLite, laboratorio interactivo determinista (física, matemáticas, **Mecánica de Fluidos 1D + Navier–Stokes 2D**, robótica HIL) y **Observatorio Astronómico Integrado** (**Aladin Lite v3.9.4**, **STScI MAST JWST/Hubble**, **NASA/IPAC IRSA SPHEREx**, **ESA Gaia DR3**, **CDS Sesame/SIMBAD/VizieR CfA**, **NASA Exoplanet Archive**, **NASA/JPL Horizons** y motor científico **Kronox**).
 
 ## Características principales

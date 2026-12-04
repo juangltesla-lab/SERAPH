@@ -1,0 +1,3 @@
+*.fits binary
+*.pt binary
+recursos/kronox/** -text

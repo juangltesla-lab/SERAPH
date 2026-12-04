@@ -1,5 +1,9 @@
 # Referencias y dependencias
 
+El paquete portátil conserva las exposiciones y cabeceras FITS procedentes de los bancos locales `SphereX-Visualizations-main/SPHEREx_DR1_QR3` y `kronox-juan/public/demo`. Los bundles de Kronox, su visor histórico y el README de origen se mantienen junto a ellos en `recursos/kronox`. Los ficheros de demostración conservan sus nombres y cabeceras. [Archivo SPHEREx de NASA/IPAC IRSA](https://irsa.ipac.caltech.edu/Missions/spherex.html).
+
+La voz opcional Piper es `es_MX-ald-medium`. El lanzador la obtiene de su distribución original con una revisión y dos hashes fijados. [Ficha original de la voz](https://huggingface.co/rhasspy/piper-voices/blob/9642c3d66c983be64ac78d7c95eaa30aee17f638/es/es_MX/ald/medium/MODEL_CARD).
+
 SERAPH implementa su interfaz y sus adaptadores en código propio. De la referencia de Pipecat se consultaron la arquitectura de voz y la API pública de Silero. De Reachy Mini se consultaron las instrucciones de desarrollo, la organización de la personalidad y la captura puntual de cámara. Los archivos del escritorio se conservaron intactos.
 
 | Referencia consultada | SHA-256 del ZIP | Aviso incluido |
