@@ -1,10 +1,20 @@
 import asyncio
+import atexit
 import base64
 import io
 import json
+import os
+import re
+import socket
 import subprocess
 import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+import uuid
 import wave
+from pathlib import Path
 
 import httpx
 from PIL import Image, UnidentifiedImageError
@@ -15,6 +25,300 @@ from .identity import PERSONA
 
 _model = None
 _model_lock = threading.Lock()
+
+_NON_SPEECH_RE = re.compile(
+    r"[\[(]\s*(?:m[uú]sica(?:\s+suave)?|music|silencio|silence|ruido|noise|aplausos?|applause|risas?|laughter|inaudible|sonido\s+ambiente|suspiro|tos)\s*[\])]",
+    re.I,
+)
+_WHISPER_HALLUCINATIONS = {
+    "gracias por ver el video",
+    "gracias por ver este video",
+    "suscribete al canal",
+    "subtitulos realizados por la comunidad de amara org",
+    "thank you for watching",
+    "please subscribe",
+    "subtitulado por la comunidad de amara org",
+}
+_WHISPER_FILLERS = {"ah", "eh", "em", "hm", "hmm", "mm", "mmm", "uh", "um"}
+
+_WHISPER_PROMPT_ES = (
+    "SERAPH: conversación en español. ¿Cómo estás? ¿Qué ves ahora? Prueba de voz. "
+    "SERAPH, bro, pon una función interesante, analicemos concavidad, puntos de inflexión, recta tangente, derivada, límite, simulación, laboratorio. "
+    "Busca la nebulosa del Corazón, Orión, Carina, Laguna, Tarántula, Águila, Hélice, Anillo, Cangrejo, Roseta, Velo. "
+    "IC 1805, NGC 2000, cámara, temperatura, grados Celsius."
+)
+
+_GEMINI_STT_SYSTEM_PROMPT = (
+    "Eres el motor de escucha verbatim en español del asistente científico SERAPH. "
+    "Devuelve ÚNICAMENTE la transcripción exacta de lo que dijo la persona, con excelente ortografía en español, "
+    "tildes correctas y signos de puntuación e interrogación naturales (¿...?, ¡...!).\n"
+    "REGLAS ESTRICTAS:\n"
+    "1) El nombre del asistente es SIEMPRE «SERAPH». Cuando el hablante se dirija al asistente pronunciando "
+    "Seraf, Serap, Seraph, Cera, Zera o Será (por ejemplo «Ok, SERAPH...», «SERAPH, bro...», «Oye SERAPH...»), "
+    "escribe «SERAPH». Conserva «será» normal cuando sea el verbo ser (por ejemplo «¿será que podemos...?»).\n"
+    "2) Transcribe con ortografía exacta términos matemáticos, científicos y de interfaz en español: "
+    "función, concavidad, puntos de inflexión, recta tangente, secante, derivada, límite, asíntota, "
+    "x al cuadrado, x al cubo, x a la 3, simulación, laboratorio, deslizador, nebulosa del Corazón, cámara.\n"
+    "3) Escribe las expresiones matemáticas habladas en español natural SIN delimitadores LaTeX `$` "
+    "(usa «x al cuadrado» o «x^2», jamás «$x^2$»).\n"
+    "4) Jamás respondas al usuario, jamás resumas ni agregues explicaciones ni comillas alrededor. "
+    "Si el audio es solo silencio, ruido ambiental, respiración o sonido sin habla humana clara, devuelve exactamente una cadena vacía."
+)
+
+_gemini_stt_client = None
+_gemini_stt_cooldown_until: dict[str, float] = {}
+
+
+def _get_gemini_stt_client():
+    global _gemini_stt_client
+    if _gemini_stt_client is None:
+        from google import genai
+        _gemini_stt_client = genai.Client(api_key=config.GEMINI_API_KEY)
+    return _gemini_stt_client
+
+
+def _pcm16_to_compressed_audio(pcm: bytes) -> tuple[bytes, str]:
+    """Comprime PCM16 mono 16 kHz a OGG Opus (~10x más liviano que WAV) con respaldo WAV."""
+    try:
+        import numpy as np
+        import soundfile as sf
+
+        arr = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        buf = io.BytesIO()
+        sf.write(buf, arr, 16000, format="OGG", subtype="OPUS")
+        data = buf.getvalue()
+        if len(data) > 64:
+            return data, "audio/ogg"
+    except Exception:
+        pass
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(pcm)
+    return buf.getvalue(), "audio/wav"
+
+
+async def transcribe_gemini_audio(pcm: bytes) -> str:
+    """Transcripción nativa multimodal en español usando Gemini Flash (nivel LLM, alta fidelidad ortográfica)."""
+    if not config.GEMINI_API_KEY:
+        raise Fault("GEMINI_API_KEY no configurada para transcripción Gemini.")
+    from google.genai import types
+
+    audio_bytes, mime = await asyncio.to_thread(_pcm16_to_compressed_audio, pcm)
+    client = _get_gemini_stt_client()
+    now = time.monotonic()
+    ordered: list[str] = []
+    for m in config.GEMINI_STT_FALLBACK_MODELS:
+        if m and m not in ordered and _gemini_stt_cooldown_until.get(m, 0.0) <= now:
+            ordered.append(m)
+    if not ordered:
+        ordered = list(dict.fromkeys(config.GEMINI_STT_FALLBACK_MODELS))
+
+    last_err = ""
+    for model_name in ordered:
+        try:
+            cfg_kwargs: dict = {
+                "system_instruction": _GEMINI_STT_SYSTEM_PROMPT,
+                "temperature": 0.0,
+                "max_output_tokens": 600,
+            }
+            if "2.5" in model_name:
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+            resp = await asyncio.wait_for(
+                client.aio.models.generate_content(
+                    model=model_name,
+                    contents=[
+                        types.Part.from_bytes(data=audio_bytes, mime_type=mime),
+                        "Transcribe exactamente lo que dijo la persona en español:",
+                    ],
+                    config=types.GenerateContentConfig(**cfg_kwargs),
+                ),
+                timeout=14.0,
+            )
+            raw = str(getattr(resp, "text", "") or "").strip()
+            return sanitize_stt_transcript(raw)
+        except Exception as exc:
+            err_s = str(exc)
+            last_err = err_s[:180]
+            if "429" in err_s or "RESOURCE_EXHAUSTED" in err_s:
+                _gemini_stt_cooldown_until[model_name] = time.monotonic() + 60.0
+            elif "404" in err_s or "NOT_FOUND" in err_s:
+                _gemini_stt_cooldown_until[model_name] = time.monotonic() + 3600.0
+            continue
+    raise Fault(f"Gemini Audio STT no disponible temporalmente: {last_err}")
+
+
+def sanitize_stt_transcript(raw_text: str) -> str:
+    """Limpia etiquetas no verbales, normaliza vocativos de SERAPH y filtra alucinaciones sin alterar palabras reales."""
+    collapsed = re.sub(r"\s+", " ", str(raw_text or "")).strip()
+    if not collapsed:
+        return ""
+    if len(collapsed) >= 2 and collapsed[0] in {'"', "'", "«"} and collapsed[-1] in {'"', "'", "»"}:
+        collapsed = collapsed[1:-1].strip()
+    cleaned = _NON_SPEECH_RE.sub(" ", collapsed)
+    cleaned = re.sub(r"[♪♫♬]+", " ", cleaned)
+    cleaned = re.sub(r"\$([^$\n]{1,40})\$", r"\1", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" \t\r\n,.;:-")
+    if not cleaned:
+        return ""
+    folded = "".join(c for c in unicodedata.normalize("NFD", cleaned.casefold()) if unicodedata.category(c) != "Mn")
+    comp = re.sub(r"[^a-z0-9]+", " ", folded).strip()
+    if not comp or comp in _WHISPER_FILLERS or comp in _WHISPER_HALLUCINATIONS:
+        return ""
+    tokens = comp.split()
+    if len(tokens) >= 6:
+        unique_ratio = len(set(tokens)) / len(tokens)
+        dominant_ratio = max(tokens.count(t) for t in set(tokens)) / len(tokens)
+        if unique_ratio <= 0.34 or dominant_ratio >= 0.58:
+            return ""
+    # Normaliza el nombre propio del asistente SERAPH cuando el STT local o nube lo escribe fonéticamente
+    cleaned = re.sub(r"\b(?:seraf|serap|seraph|séraf|sérap)\b", "SERAPH", cleaned, flags=re.I)
+    cleaned = re.sub(
+        r"^((?:ok(?:ay)?|hola|oye|hey|bueno|mira|listo)[,\s]+)?(?:cera|zera|ser[aá])(?=\s*[,.:!?]|\s+(?:bro|amigo|mi\s+amigo|de\s+nuevo|mira|dime|puedes|por\s+favor|pon|abre|analiza|simula|busca|escucha|vamos)\b)",
+        lambda m: f"{m.group(1) or ''}SERAPH",
+        cleaned,
+        flags=re.I,
+    )
+    # Corrige la fusión clítica común de Whisper en español ("Búscala nebulosa" -> "Busca la nebulosa")
+    # solo cuando va seguida inmediatamente de un sustantivo femenino del dominio.
+    cleaned = re.sub(
+        r"\b([Bb])[uú]scala\s+(nebulosa|galaxia|estrella|constelaci[oó]n|c[aá]mara|imagen|ecuaci[oó]n|f[oó]rmula|informaci[oó]n|derivada|integral|temperatura|distancia|definici[oó]n)\b",
+        lambda m: f"{'Busca' if m.group(1).isupper() else 'busca'} la {m.group(2)}",
+        cleaned,
+    )
+    return cleaned
+
+
+class _WhisperLocalBackend:
+    """Servidor persistente whisper.cpp en loopback (modelo cargado una vez en RAM, 100% local y gratuito)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._host = "127.0.0.1"
+        self._port = config.WHISPER_SERVER_PORT
+        atexit.register(self.stop)
+
+    def _find_assets(self) -> tuple[Path | None, Path | None]:
+        wdir = config.WHISPER_DIR
+        srv = wdir / ("whisper-server.exe" if os.name == "nt" else "whisper-server")
+        model = wdir / "ggml-base.bin"
+        if not model.is_file():
+            for cand in ("ggml-small.bin", "ggml-base.bin", "ggml-medium.bin"):
+                p = wdir / cand
+                if p.is_file():
+                    model = p
+                    break
+        return (srv if srv.is_file() else None), (model if model.is_file() else None)
+
+    def available(self) -> bool:
+        srv, model = self._find_assets()
+        return bool(srv and model)
+
+    def _is_listening(self) -> bool:
+        try:
+            with socket.create_connection((self._host, self._port), timeout=0.25):
+                return True
+        except OSError:
+            return False
+
+    def _ensure_server(self) -> bool:
+        srv, model = self._find_assets()
+        if not srv or not model:
+            return False
+        with self._lock:
+            if self._is_listening():
+                return True
+            if self._proc and self._proc.poll() is None:
+                pass
+            else:
+                threads = str(min(6, max(2, os.cpu_count() or 4)))
+                cmd = [
+                    str(srv),
+                    "-m", str(model),
+                    "-l", "es",
+                    "--host", self._host,
+                    "--port", str(self._port),
+                    "-t", threads,
+                    "-sns",
+                    "-nth", "0.60",
+                    "-nf",
+                    "-mc", "0",
+                    "--prompt", _WHISPER_PROMPT_ES,
+                    "--inference-path", "/inference",
+                ]
+                self._proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(srv.parent),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                if self._is_listening():
+                    return True
+                if self._proc and self._proc.poll() is not None:
+                    return False
+                time.sleep(0.1)
+            return False
+
+    def stop(self) -> None:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+    def transcribe_pcm(self, pcm: bytes) -> str:
+        if not self._ensure_server():
+            raise Fault("El servidor local de Whisper no está disponible.")
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(pcm)
+        wav_bytes = buf.getvalue()
+        boundary = f"----seraphstt{uuid.uuid4().hex}"
+        body = b"".join([
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n".encode(),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0.0\r\n".encode(),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nes\r\n".encode(),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"turno.wav\"\r\nContent-Type: audio/wav\r\n\r\n".encode(),
+            wav_bytes,
+            f"\r\n--{boundary}--\r\n".encode(),
+        ])
+        req = urllib.request.Request(
+            f"http://{self._host}:{self._port}/inference",
+            data=body,
+            method="POST",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        # Usar opener sin proxy para loopback 127.0.0.1
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=30) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
+            raise Fault(f"Whisper local no pudo transcribir el turno: {exc}") from exc
+        raw = str(payload.get("text") or "").strip()
+        if not raw and isinstance(payload.get("transcription"), list):
+            raw = " ".join(str(seg.get("text") or "").strip() for seg in payload["transcription"] if isinstance(seg, dict)).strip()
+        return sanitize_stt_transcript(raw)
+
+
+_whisper_local = _WhisperLocalBackend()
 
 
 def local_transcript(pcm: bytes) -> str:
@@ -149,8 +453,32 @@ class Providers:
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise Fault("No se pudo leer el flujo de texto del proveedor.") from exc
 
-    async def transcribe(self, pcm: bytes) -> str:
+    async def transcribe(self, pcm: bytes, *, privacy_local_only: bool = False) -> str:
         service = config.STT
+        # 1. Motor principal nivel LLM (Gemini Audio nativo): máxima fidelidad ortográfica, acento natural y vocabulario científico
+        if (
+            not privacy_local_only
+            and service.kind in {"gemini", "auto"}
+            and config.GEMINI_API_KEY
+        ):
+            try:
+                return await transcribe_gemini_audio(pcm)
+            except Fault:
+                # Respaldo automático local (Whisper -> Vosk) sin interrumpir la conversación
+                pass
+        # 2. Respaldo local de alta precisión (whisper-server.exe + ggml-base.bin)
+        if service.kind in {"gemini", "auto", "whisper"} or (
+            service.kind == "vosk"
+            and _whisper_local.available()
+            and os.getenv("SERAPH_STT_PROVIDER", "").strip().lower() != "vosk"
+        ):
+            if _whisper_local.available():
+                try:
+                    return await asyncio.to_thread(_whisper_local.transcribe_pcm, pcm)
+                except Fault:
+                    if service.kind == "whisper" and not (config.VOSK_PATH / "am/final.mdl").is_file():
+                        raise
+            return await asyncio.to_thread(local_transcript, pcm)
         if service.kind == "vosk":
             return await asyncio.to_thread(local_transcript, pcm)
         file = io.BytesIO()

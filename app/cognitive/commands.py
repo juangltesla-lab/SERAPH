@@ -143,4 +143,88 @@ def parse_voice_command(text: str) -> dict | None:
             "reply": "",
         }
 
+    # 12. Frase de prueba de voz dentro del flujo normal de SERAPH
+    if re.fullmatch(r"(?:prueba|probar|test|frase)\s+de\s+voz|prueba\s+tu\s+voz", q):
+        return {
+            "action": "voice_test",
+            "display_text": (
+                "## Prueba de voz de SERAPH\n"
+                "- **Voz activa:** masculina nativa en español con consonantes claras, volumen estable y pausas breves.\n"
+                "- **Ejemplo astronómico:** Nebulosa del Corazón (IC 1805).\n"
+                "- **Ejemplo físico:** temperatura mínima de −5 °C y velocidad de 3 × 10⁸ m/s."
+            ),
+            "reply": (
+                "Prueba de voz de SERAPH. Esta es mi voz activa en español, con consonantes claras, "
+                "volumen estable y ritmo directo. Por ejemplo: la nebulosa del Corazón también se conoce como "
+                "I C, mil ochocientos cinco, y en esa región se registran menos cinco grados Celsius."
+            ),
+        }
+
+    return None
+
+
+KNOWN_ASTRO_OBJECTS_ES: tuple[str, ...] = (
+    "Nebulosa del Corazón",
+    "Nebulosa del Alma",
+    "Nebulosa de Orión",
+    "Nebulosa de la Laguna",
+    "Nebulosa del Águila",
+    "Nebulosa de Carina",
+    "Nebulosa de la Tarántula",
+    "Nebulosa del Cangrejo",
+    "Nebulosa del Anillo",
+    "Nebulosa de la Hélice",
+    "Nebulosa del Velo",
+    "Nebulosa de la Roseta",
+    "Nebulosa Trífida",
+    "Nebulosa de Norteamérica",
+    "Nebulosa Cabeza de Caballo",
+    "Nebulosa de la Mariposa",
+    "Nebulosa de la Burbuja",
+    "Nebulosa de la Flama",
+    "Nebulosa Ojo de Gato",
+    "Nebulosa del Cono",
+    "Pilares de la Creación",
+    "Galaxia de Andrómeda",
+    "Galaxia del Sombrero",
+    "Galaxia del Remolino",
+    "Galaxia del Triángulo",
+)
+
+
+def suggest_astro_candidates(raw_query: str, *, limit: int = 3) -> list[str]:
+    """Sugiere objetos astronómicos cercanos fonética u ortográficamente ante nombres ambiguos."""
+    import difflib
+
+    q_norm = _norm(raw_query)
+    if not q_norm:
+        return list(KNOWN_ASTRO_OBJECTS_ES[:limit])
+    # Quitar prefijo genérico ("nebulosa de", "galaxia de") para comparar el núcleo del nombre
+    core = re.sub(r"^(?:la\s+|el\s+)?(?:nebulosa|galaxia|estrella)\s+(?:de\s+la\s+|del\s+|de\s+)?", "", q_norm).strip()
+    is_neb = "nebulosa" in q_norm
+    pool = [o for o in KNOWN_ASTRO_OBJECTS_ES if (not is_neb or "nebulosa" in o.lower())]
+    norm_to_orig: dict[str, str] = {}
+    for item in pool:
+        item_core = re.sub(r"^(?:nebulosa|galaxia|estrella)\s+(?:de\s+la\s+|del\s+|de\s+)?", "", _norm(item)).strip()
+        norm_to_orig[item_core] = item
+    matches = difflib.get_close_matches(core or q_norm, list(norm_to_orig.keys()), n=limit, cutoff=0.35)
+    out = [norm_to_orig[m] for m in matches]
+    if len(out) < limit:
+        for fallback in ("Nebulosa de la Laguna", "Nebulosa del Corazón", "Nebulosa de Orión"):
+            if fallback not in out and len(out) < limit:
+                out.append(fallback)
+    return out
+
+
+def detect_ambiguous_stt_request(text: str) -> str | None:
+    """Detecta peticiones incompletas o deformadas por ruido/STT donde un nombre ambiguo cambiaría la acción."""
+    q = _norm(text)
+    if not q:
+        return None
+    # Petición genérica truncada sin nombre propio ("realiza nebulosa", "busca nebulosa", "busca la nebulosa")
+    if re.fullmatch(r"(?:realiza|busca|buscar|muestra|muestrame|abre|investiga|localiza)\s+(?:una\s+|la\s+|el\s+)?(?:nebulosa|galaxia|estrella|objeto)", q):
+        return (
+            "Me llegó una petición incompleta sobre una nebulosa. "
+            "¿Qué objeto quieres buscar exactamente, por ejemplo la nebulosa del Corazón, Orión o la Laguna?"
+        )
     return None

@@ -92,7 +92,7 @@ class EmbeddedAndRedundantTTS(unittest.IsolatedAsyncioTestCase):
                 async with aclosing(mgr.stream_sentence(Providers(http), "Hola, soy SERAPH sin conexión.")) as st:
                     pkt = await anext(st)
                     self.assertEqual(pkt["provider"], "piper")
-                    self.assertIn("es_MX", pkt["voice"])
+                    self.assertTrue(pkt["voice"].startswith("es_"), f"Voz Piper esperada en español, obtuvo {pkt['voice']!r}")
                     wav = base64.b64decode(pkt["data"])
                     self.assertEqual(wav[:4], b"RIFF")
                     self.assertGreater(len(wav), 4000)

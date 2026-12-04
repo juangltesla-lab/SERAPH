@@ -256,6 +256,11 @@ export function player({ gainValue, start, end, failure, drained }) {
     if (activeGen >= 0 && pktGen >= 0 && pktGen < activeGen) {
       return;
     }
+    // Si llega audio de una generación NUEVA mientras aún suenan nodos viejos (o un playSample previo),
+    // cancelar los nodos obsoletos para garantizar que JAMÁS hablen dos voces simultáneamente.
+    if ((pktGen > activeGen && activeGen >= 0 && sources.size > 0) || (current?.step_id === "sample" && sources.size > 0)) {
+      stop();
+    }
     if (pktGen > activeGen) {
       activeGen = pktGen;
       turnAudioComplete = false;
@@ -412,11 +417,15 @@ export function player({ gainValue, start, end, failure, drained }) {
 
   async function playSample(sample) {
     stop();
+    const token = epoch;
     await ensureContext();
+    if (token !== epoch) return;
     const buffer = await decodePacket(sample);
+    if (token !== epoch) return;
     const source = ctx.createBufferSource();
     source.buffer = buffer;
     source.connect(gain);
+    count++;
     current = { step_id: "sample", segment_id: "sample", provider: sample.provider };
     segmentMeta.set("sample", {
       startTime: ctx.currentTime,
@@ -429,14 +438,20 @@ export function player({ gainValue, start, end, failure, drained }) {
       wordTimestamps: null,
       text: "",
     });
+    sources.set(source, null);
     start(current);
     return new Promise((resolve) => {
       source.onended = () => {
-        source.disconnect();
-        current = null;
-        segmentMeta.delete("sample");
-        end("fin", { step_id: "sample" });
-        drained();
+        sources.delete(source);
+        try { source.disconnect(); } catch {}
+        if (token === epoch) {
+          count = Math.max(0, count - 1);
+          lastPlaybackEndedAt = performance.now();
+          current = null;
+          segmentMeta.delete("sample");
+          end("fin", { step_id: "sample" });
+          if (count === 0) drained();
+        }
         resolve();
       };
       source.start();

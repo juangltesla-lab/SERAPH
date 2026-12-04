@@ -144,6 +144,63 @@ def _close_dangling_math(pending: str) -> str:
     return s
 
 
+def _latex_or_text_to_sympy_expr(raw: str) -> str:
+    """Convierte una expresión f(x) = ... de LaTeX/texto a sintaxis segura para el motor de cálculo."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"\\(?:left|right|cdot|times)\b", lambda m: "*" if m.group(0) in {"\\cdot", "\\times"} else "", s)
+    s = re.sub(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}", r"((\1)/(\2))", s)
+    s = re.sub(r"e\^\{([^{}]+)\}", r"exp(\1)", s)
+    s = re.sub(r"\\(sin|cos|tan|exp|log|ln|sqrt|abs)\b", r"\1", s)
+    s = s.replace("\\pi", "pi").replace("^", "**").replace("{", "(").replace("}", ")").replace("−", "-")
+    s = re.sub(r"\s+", " ", s).strip(" .,;:")
+    return s
+
+
+def _extract_safe_calculus_expr(user_text: str, model_text: str) -> str:
+    """Extrae una expresión matemática parseable desde el turno o elige una función rica no trivial."""
+    from .cognitive.calculus_engine import parse_safe_expression
+
+    for src in (model_text, user_text):
+        for m in re.finditer(r"(?:f\s*\(\s*x\s*\)|y)\s*=\s*([^\n\r\\;,$]+(?:\{[^}]+\}[^\n\r;,$]*)?)", src or "", re.I):
+            cand = _latex_or_text_to_sympy_expr(m.group(1))
+            if not cand or len(cand) > 90:
+                continue
+            try:
+                parse_safe_expression(cand, var="x")
+                return cand
+            except Exception:
+                continue
+    combined = f"{user_text} {model_text}".lower()
+    if re.search(r"\b(oscilador|amortiguad|onda|arm[oó]nic|seno|coseno)\b", combined):
+        return "exp(-0.2*x)*sin(2*x)"
+    return "(x**3 - 3*x)/(x**2 + 1)"
+
+
+def _should_auto_run_calculus_lab(user_text: str, model_text: str, executed_tools: list[str]) -> bool:
+    if any(t.startswith("calculus.") for t in executed_tools):
+        return False
+    q = (user_text or "").lower()
+    if re.search(
+        r"\b(concav\w*|inflexi[oó]n|recta\s+tangente|tangente|secante|c[aá]lculo\s+diferencial|"
+        r"puntos?\s+cr[ií]ticos?|pon(?:er|me)?\s+(?:una|alguna)\s+funci[oó]n|trabajar\s+con\s+una\s+funci[oó]n|"
+        r"simular?\s+(?:una\s+|la\s+)?funci[oó]n|grafica(?:r)?\s+(?:la\s+|una\s+)?funci[oó]n)\b",
+        q,
+    ):
+        return True
+    if re.search(r"\b(funci[oó]n|c[aá]lculo)\b", q) and re.search(
+        r"\b(simul\w*|grafic\w*|laboratorio|analiz\w*|analicemos|derivad\w*|slider|deslizador|divertir)\b",
+        q,
+    ):
+        return True
+    if re.search(r"\bno\s+est[aá]s?\s+simulando\b|\bsim[uú]la(?:la|lo)\b", q) and re.search(
+        r"f\s*\(\s*x\s*\)|oscilador|funci[oó]n", (model_text or "").lower()
+    ):
+        return True
+    return False
+
+
 class Session:
     def __init__(self, socket, providers, profile):
         self.socket = socket
@@ -184,6 +241,11 @@ class Session:
         self.calculus_payload: dict | None = None
         self.privacy_local_only: bool = False
         self.played_segments: list[str] = []
+        self._audio_emitted_in_turn: bool = False
+        self._pending_voice_task: asyncio.Task | None = None
+        self._pending_voice_pcm: bytes = b""
+        self._inflight_voice_pcm: bytes = b""
+        self._inflight_voice_ts: float = 0.0
         self.session_started_mono: float = time.monotonic()
         self.temporal = None
         self.events = None
@@ -476,6 +538,14 @@ class Session:
             else:
                 await self.send("ui_command", **ev)
 
+    def _cancel_pending_voice_timer(self, *, clear_buffer: bool = False):
+        task = self._pending_voice_task
+        self._pending_voice_task = None
+        if task is not None and not task.done():
+            task.cancel()
+        if clear_buffer:
+            self._pending_voice_pcm = b""
+
     async def cancel_job(self):
         if self.job is not None:
             self.job.cancel()
@@ -491,6 +561,7 @@ class Session:
         self.turn = uuid4().hex[:12]
         self.started = time.perf_counter()
         self.played_segments = []
+        self._audio_emitted_in_turn = False
         self.recent_turns.append((self.generation, self.turn, self.started))
         await self.send("reset")
 
@@ -508,8 +579,11 @@ class Session:
         last_provider_sent = None
         segment_order = 0
         seen_text_keys: set[str] = set()
+        my_gen = self.generation
 
         while (item := await queue.get()) is not None:
+            if self.generation != my_gen:
+                return
             # COMPUERTA ARQUITECTÓNICA DE CANALES (FASE 1 · Sec. 6):
             # Solo el canal SPEECH_CONTENT puede cruzar hacia el sintetizador TTS.
             raw_chan = item.get("channel", MessageChannel.SPEECH_CONTENT)
@@ -570,6 +644,8 @@ class Session:
                         )
                     ) as stream:
                         async for packet in stream:
+                            if self.generation != my_gen:
+                                return
                             if packet.get("event") == "segment_complete":
                                 await self.send(
                                     "audio_segment_complete",
@@ -608,6 +684,9 @@ class Session:
                             if seg_id not in self.played_segments:
                                 self.played_segments.append(seg_id)
                                 emitted_in_item += 1
+                            if self.generation != my_gen:
+                                return
+                            self._audio_emitted_in_turn = True
                             await self.send(
                                 "audio",
                                 response_id=response_id,
@@ -741,6 +820,49 @@ class Session:
                 await self.send("ui_command", action="focus_step", card_id=self.last_card["id"], step_index=idx)
             else:
                 reply = "Todavía no hay una ecuación en pantalla."
+
+        elif action == "voice_test":
+            disp_md = str(cmd.get("display_text") or reply).strip()
+            clean_reply = str(reply or "").strip()
+            u_vt = usse.process(
+                clean_reply,
+                channel=MessageChannel.SPEECH_CONTENT,
+                provider=tts_manager.active_provider or "edge",
+                lang="es",
+                mode=NarrationMode.NATURAL,
+                record_trace=False,
+            )
+            spoken_vt = u_vt.speech_text or clean_reply
+            rendered = await _safe_represent(disp_md, spoken_override=spoken_vt, turn=self.turn)
+            step = dict(rendered, role="paso", title="Prueba de voz", id=f"{self.turn}-1", brief=spoken_vt)
+            card = {
+                "id": self.turn,
+                "title": "Prueba de voz de SERAPH",
+                "question": "Prueba de voz",
+                "math": False,
+                "card_type": "conversacion",
+                "open_pedagogy": False,
+                "steps": [step],
+                "display_text": disp_md,
+                "speech_text": spoken_vt,
+                "speech_segments": split_speech_segments(spoken_vt),
+                "equations": [],
+                "definitions": [],
+                "validation": ValidationReport(status="conversational", verified=False).to_dict(),
+                "status": "pending",
+            }
+            self.last_card = card
+            await self.send("block", response_id=self.turn, question="Prueba de voz", math=False, card_type="conversacion", open_pedagogy=False, step=step)
+            await self.send("answer", source=disp_md, card=card, open_pedagogy=False, display_text=disp_md, speech_text=spoken_vt, speech_segments=card["speech_segments"], equations=[], definitions=[], validation=card["validation"], visual_state=build_visual_state("listo").to_dict())
+            await self.send("subtitle", text=spoken_vt)
+            if speak and spoken_vt:
+                queue = asyncio.Queue()
+                queue.put_nowait({"id": f"{self.turn}-vt", "step_id": f"{self.turn}-1", "channel": MessageChannel.SPEECH_CONTENT, "spoken": spoken_vt, "brief": spoken_vt, "warning": ""})
+                queue.put_nowait(None)
+                await self.speak_steps(queue, self.turn, False)
+            await self.emit_state("listo")
+            await self.send("done")
+            return True
 
         else:
             await self.send("ui_command", **{k: v for k, v in cmd.items() if k != "reply"})
@@ -1110,10 +1232,34 @@ class Session:
             await self.emit_state("procesando", layer="percepcion")
             if pcm:
                 with timing(self.turn, "transcripcion"):
-                    text = await self.providers.transcribe(pcm)
+                    text = await self.providers.transcribe(pcm, privacy_local_only=self.privacy_local_only)
                 if not text:
                     raise Fault("No entendí ese turno. Prueba de nuevo más cerca del micrófono.")
                 await self.send("transcript", text=text)
+
+            from .cognitive.commands import detect_ambiguous_stt_request
+            ambiguous_prompt = detect_ambiguous_stt_request(text)
+            if ambiguous_prompt:
+                rendered = await _safe_represent(ambiguous_prompt, spoken_override=ambiguous_prompt, turn=self.turn)
+                step = dict(rendered, role="paso", title="Confirmación breve", id=f"{self.turn}-1", brief=ambiguous_prompt)
+                card = {
+                    "id": self.turn, "title": text[:95], "question": text, "math": False, "card_type": "conversacion",
+                    "open_pedagogy": False, "steps": [step], "display_text": ambiguous_prompt, "speech_text": ambiguous_prompt,
+                    "equations": [], "definitions": [], "validation": ValidationReport(status="conversational", verified=False).to_dict(),
+                    "status": "pending",
+                }
+                self.last_card = card
+                await self.send("block", response_id=self.turn, question=text, math=False, card_type="conversacion", open_pedagogy=False, step=step)
+                await self.send("answer", source=ambiguous_prompt, card=card, open_pedagogy=False, display_text=ambiguous_prompt, speech_text=ambiguous_prompt, equations=[], definitions=[], validation=card["validation"], visual_state=build_visual_state("listo").to_dict())
+                await self.send("subtitle", text=ambiguous_prompt)
+                if speak:
+                    q_amb = asyncio.Queue()
+                    q_amb.put_nowait({"id": f"{self.turn}-amb", "step_id": f"{self.turn}-1", "channel": MessageChannel.SPEECH_CONTENT, "spoken": ambiguous_prompt, "brief": ambiguous_prompt, "warning": ""})
+                    q_amb.put_nowait(None)
+                    await self.speak_steps(q_amb, self.turn, False)
+                await self.emit_state("listo")
+                await self.send("done")
+                return
 
             voice_cmd = parse_voice_command(text)
             if voice_cmd is not None:
@@ -1225,6 +1371,9 @@ class Session:
 
             rendered_steps: list[dict] = []
             open_pedagogy = plan.needs_cards
+            narration_source = ""
+            synced_segments: list[dict] = []
+            turn_exact_math = detect_narration_mode(text, detailed=self.detail) == NarrationMode.EXACT_MATH
 
             if checked is not None:
                 meta["definitions"] = checked.get("definitions", [])
@@ -1288,6 +1437,7 @@ class Session:
                     if speak:
                         queue.put_nowait(step)
                 full_clean_markdown = "\n\n".join(s["source"] for s in rendered_steps)
+                narration_source = " ".join(s.get("spoken") or s.get("brief") or "" for s in rendered_steps).strip()
             else:
                 if not continuation:
                     self.practice_question = ""
@@ -1489,6 +1639,20 @@ class Session:
                                 if cues_s:
                                     latest_expr_cue = cues_s[-1]
                                 speech_buf += clean_tok_s
+                                # Si el modelo está usando <<<VOZ>>> / <<<PIZARRA>>>, ceder el control exclusivo al stream de <<<VOZ>>>
+                                if voz_stream_started or "<<<VOZ>>>" in speech_buf or "<<<PIZARRA>>>" in speech_buf:
+                                    live_stream_speech = False
+                                    speech_buf = ""
+                                    continue
+                                # Si aparece Markdown estructurado (encabezados, listas o enlaces) antes del primer envío,
+                                # delegar a extract_natural_narration_from_visual para construir una versión oral fluida sin marcas.
+                                if speech_chunk_idx == 0 and re.search(
+                                    r"(?:^|\n)\s*(?:#{1,6}\s+|[-*•+]\s+|\d+[.)]\s+)|\[[^\]]+\]\(https?://",
+                                    speech_buf,
+                                ):
+                                    live_stream_speech = False
+                                    speech_buf = ""
+                                    continue
                                 if "```seraph-viz" in speech_buf.lower():
                                     before_viz = re.split(r"```seraph-viz", speech_buf, maxsplit=1, flags=re.I)[0]
                                     in_viz_block = True
@@ -1556,22 +1720,54 @@ class Session:
                 full_raw_text = _close_dangling_math("".join(full_raw_tokens).strip())
 
                 # RECUPERACIÓN AUTÓNOMA (FASE 1 & 2 · Sec. 6 y 7):
-                # Si el modelo alucinó <tool_code>/<tool_output>/JSON crudo o solo prometió «Permítame consultar…»
-                # sin ejecutar ninguna herramienta real, interceptamos y ejecutamos el pipeline real automáticamente.
+                # Si el modelo alucinó <tool_code>/<tool_output>/JSON crudo, solo prometió «Voy a simular…»,
+                # o respondió solo con una tarjeta textual cuando el usuario pidió trabajar/simular una función
+                # en el Laboratorio de Cálculo, ejecutamos toda la cadena real en este mismo turno.
                 guard_check = detect_hallucinated_tool_or_empty_promise(
                     full_raw_text,
                     executed_tools_count=len(executed_tool_records),
                 )
-                if guard_check["needs_autonomous_recovery"]:
+                needs_calc_recovery = _should_auto_run_calculus_lab(text, full_raw_text, executed_tools_in_turn)
+                if guard_check["needs_autonomous_recovery"] or needs_calc_recovery:
                     record(
                         self.turn,
                         "autonomous_recovery",
                         0,
                         "triggered",
-                        f"fake={guard_check['has_fake_tool_syntax']}:promise={guard_check['is_empty_promise']}",
+                        f"fake={guard_check['has_fake_tool_syntax']}:promise={guard_check['is_empty_promise']}:calc={needs_calc_recovery}",
                     )
+                    prev_model_draft = full_raw_text
                     full_raw_text = ""
-                    if self.astro_viewport_state or re.search(
+                    if needs_calc_recovery:
+                        chosen_expr = _extract_safe_calculus_expr(text, prev_model_draft)
+                        calc_chain: list[tuple[str, dict]] = [
+                            ("calculus.create_function", {"expr": chosen_expr}),
+                            ("calculus.analyze_function", {"expr": chosen_expr, "xmin": -5.0, "xmax": 5.0}),
+                            ("calculus.highlight_region", {"region": "concave_up", "show_critical": True, "show_inflection": True}),
+                            ("calculus.create_tangent", {"x0": 0.5, "show": True}),
+                            ("calculus.animate_parameter", {"param": "x0", "from_val": -3.5, "to_val": 3.5, "speed": 0.8, "direction": "pingpong"}),
+                        ]
+                        for tname, targs in calc_chain:
+                            fc_index += 1
+                            ares = await tool_registry.execute(
+                                tname,
+                                targs,
+                                self._tool_ctx(),
+                                execution_id=f"{self.turn}-crec-{fc_index}",
+                            )
+                            if ares.get("ok"):
+                                executed_tools_in_turn.append(tname)
+                            executed_tool_records.append({
+                                "tool": tname,
+                                "ok": bool(ares.get("ok")),
+                                "summary": ares.get("summary") or ares.get("error", ""),
+                                "data": ares.get("data", {}),
+                                "sipe": ares.get("sipe"),
+                            })
+                            await self._dispatch_ui_events(ares.get("ui_events", []))
+                            if ares.get("summary"):
+                                executed_summaries.append(ares["summary"])
+                    elif self.astro_viewport_state or re.search(
                         r"\b(estrella|regi[oó]n|zona|seleccion|se[nñ]al|espectr|gr[aá]fic|gaia|simbad|aladin|spherex)\b",
                         text,
                         re.I,
@@ -1600,6 +1796,38 @@ class Session:
                             if ares.get("summary"):
                                 executed_summaries.append(ares["summary"])
 
+                # Enriquecimiento automático del Laboratorio de Cálculo cuando el modelo creó/analizó la función
+                # pero omitió activar tangente, concavidad/inflexión o animación de deslizador solicitadas en el prompt.
+                if any(t.startswith("calculus.") for t in executed_tools_in_turn):
+                    q_low_c = text.lower()
+                    extra_calc: list[tuple[str, dict]] = []
+                    if re.search(r"\b(concav\w*|inflexi[oó]n|cr[ií]tic\w*|extremo\w*|analicemos|analiz\w*)\b", q_low_c) and "calculus.highlight_region" not in executed_tools_in_turn:
+                        extra_calc.append(("calculus.highlight_region", {"region": "concave_up", "show_critical": True, "show_inflection": True}))
+                    if re.search(r"\b(tangent\w*|pendiente|varios\s+puntos)\b", q_low_c) and "calculus.create_tangent" not in executed_tools_in_turn:
+                        extra_calc.append(("calculus.create_tangent", {"x0": 0.5, "show": True}))
+                    if re.search(r"\b(simul\w*|anima\w*|slider|deslizador|varios\s+puntos|laboratorio)\b", q_low_c) and "calculus.animate_parameter" not in executed_tools_in_turn:
+                        extra_calc.append(("calculus.animate_parameter", {"param": "x0", "from_val": -3.5, "to_val": 3.5, "speed": 0.8, "direction": "pingpong"}))
+                    for tname, targs in extra_calc:
+                        fc_index += 1
+                        ares = await tool_registry.execute(
+                            tname,
+                            targs,
+                            self._tool_ctx(),
+                            execution_id=f"{self.turn}-cenr-{fc_index}",
+                        )
+                        if ares.get("ok"):
+                            executed_tools_in_turn.append(tname)
+                        executed_tool_records.append({
+                            "tool": tname,
+                            "ok": bool(ares.get("ok")),
+                            "summary": ares.get("summary") or ares.get("error", ""),
+                            "data": ares.get("data", {}),
+                            "sipe": ares.get("sipe"),
+                        })
+                        await self._dispatch_ui_events(ares.get("ui_events", []))
+                        if ares.get("summary"):
+                            executed_summaries.append(ares["summary"])
+
                 # BUCLE MULTI-RONDA DE HERRAMIENTAS (Sec. 7 — alimentado con resúmenes SIPE, nunca con JSON crudo):
                 if executed_tool_records:
                     round_records = list(executed_tool_records)
@@ -1613,12 +1841,12 @@ class Session:
                         allow_more_tools = tool_decls if round_idx < 3 else None
                         followup_prompt = (
                             f"Solicitud original del usuario: {text}\n\n"
-                            + "[Resultados REALES procesados por SIPE en este turno]:\n"
+                            + "[Resultados REALES procesados en este turno]:\n"
                             + "\n".join(tool_evidence_lines)
                             + "\n\nContinúa hasta completar TODAS las partes de la solicitud del usuario. "
-                            + ("Si falta alguna etapa (p. ej. extraer espectro/gráfica o consultar MAST/IRSA), invoca ahora la herramienta correspondiente. " if allow_more_tools else "")
-                            + "Cuando ya tengas todos los datos necesarios, redacta la explicación científica final en español natural claro "
-                            "(SIN bloques `<tool_code>`, SIN `<tool_output>`, SIN JSON crudo, SIN claves snake_case ni IDs de 19 dígitos). "
+                            + ("Si falta alguna etapa (p. ej. analizar, resaltar concavidad/inflexión, tangente, animar un deslizador o extraer espectro), invoca ahora la herramienta correspondiente. " if allow_more_tools else "")
+                            + "Cuando ya tengas todo ejecutado, responde directo al punto en español natural claro y breve "
+                            "(SIN bloques `<tool_code>`, SIN `<tool_output>`, SIN JSON crudo, SIN mencionar nombres internos de herramientas como `calculus.*` o `appearance.*`, SIN claves snake_case ni monólogos teóricos). "
                             "Básate EXCLUSIVAMENTE en los resultados reales anteriores y señala explícitamente cualquier dato ausente."
                         )
                         synth_tokens: list[str] = []
@@ -1796,7 +2024,8 @@ class Session:
                 has_math_or_code = bool(re.search(r"\\\[|\\\(|```", full_clean_markdown))
                 has_sipe_card = bool(meta.get("structured_card"))
                 should_have_cards = plan.needs_cards or has_math_or_code or has_sipe_card
-                open_pedagogy = should_have_cards and not ran_specialized_lab_tool
+                ran_any_lab_tool = ran_specialized_lab_tool or any(t.startswith("simulation.") for t in executed_tools_in_turn) or bool(meta.get("lab_spec"))
+                open_pedagogy = should_have_cards and not ran_any_lab_tool
 
                 semantic_cards = build_semantic_cards(
                     full_clean_markdown,
@@ -2027,7 +2256,7 @@ class Session:
             # Activar el canal experimental genérico SOLO si no se ejecutó ya una pizarra especializada (Cálculo / Fluidos / Astronomía)
             if meta.get("lab_spec") is not None:
                 self.active_simulation = meta["lab_spec"]
-                await self.send("ui_command", action="simulation_loaded", simulation=meta["lab_spec"], open_lab=bool(plan.needs_lab))
+                await self.send("ui_command", action="simulation_loaded", simulation=meta["lab_spec"], open_lab=True)
 
             concepts = [d.get("name", "") for d in structured.definitions if d.get("name")]
             self.orchestrator.memory.record_turn(text, full_clean_markdown, concepts=concepts)
@@ -2083,6 +2312,10 @@ class Session:
                             "error" if msg["event"] == "error" else "ok",
                         )
                         break
+            return
+        if op == "mic_flush":
+            if self.microphone:
+                self.microphone.flush()
             return
         if op == "reading":
             self.detail = msg.get("detailed") is True
@@ -2186,6 +2419,8 @@ class Session:
             raise ValueError("Secuencia de control incorrecta.")
         if self.microphone:
             self.microphone.discard()
+        self._cancel_pending_voice_timer(clear_buffer=True)
+        self._inflight_voice_pcm = b""
         await self.cancel_job()
         self.seq = seq
         await self.reset()
@@ -2223,19 +2458,70 @@ class Session:
         if op not in {"text", "replay"}:
             await self.emit_state("escuchando" if self.microphone else "listo")
 
+    async def _dispatch_coalesced_voice(self):
+        """Espera un breve margen (400 ms) tras fin de voz por si el usuario continúa su idea; luego dispara un solo turno limpio."""
+        try:
+            await asyncio.sleep(0.40)
+        except asyncio.CancelledError:
+            return
+        final_pcm = self._pending_voice_pcm
+        self._pending_voice_pcm = b""
+        self._pending_voice_task = None
+        if not final_pcm:
+            return
+        await self.reset()
+        self._inflight_voice_pcm = final_pcm
+        self._inflight_voice_ts = time.monotonic()
+        self.job = asyncio.create_task(self.respond(pcm=final_pcm, speak=True))
+
     async def audio(self, data: bytes):
         if self.microphone is None:
             return
         event, pcm = await self.microphone.feed(data)
         if event == "start":
+            # Caso 1: el usuario retomó la frase dentro del margen de gracia (400 ms) -> unir al audio pendiente
+            if self._pending_voice_task is not None and not self._pending_voice_task.done():
+                self._cancel_pending_voice_timer(clear_buffer=False)
+                await self.emit_state("escuchando", layer="percepcion")
+                return
+            # Caso 2: el usuario hizo una pausa de 2-5 s y continuó ANTES de que SERAPH empezara a hablar audio ->
+            # NO descartar la primera mitad; cancelar la corrida preliminar y conservar su PCM como prefijo.
+            job_thinking_silent = (
+                self.job is not None
+                and not self.job.done()
+                and not self._audio_emitted_in_turn
+                and bool(self._inflight_voice_pcm)
+                and (time.monotonic() - self._inflight_voice_ts) <= 8.5
+                and len(self._inflight_voice_pcm) < 16000 * 2 * 30
+            )
+            if job_thinking_silent:
+                prev_pcm = self._inflight_voice_pcm
+                self._inflight_voice_pcm = b""
+                await self.cancel_job()
+                self._pending_voice_pcm = prev_pcm
+                await self.emit_state("escuchando", layer="percepcion")
+                return
+            # Caso 3: interrupción real mientras SERAPH habla o nuevo turno limpio -> cancelar turno previo sin superposición
+            self._cancel_pending_voice_timer(clear_buffer=True)
+            self._inflight_voice_pcm = b""
             await self.reset()
             await self.emit_state("escuchando", layer="percepcion")
         elif event == "end":
             record(self.turn, "vad_analisis", self.microphone.elapsed_vad)
             self.microphone.elapsed_vad = 0
             record(self.turn, "audio_entrada", len(pcm) / 32)
-            self.job = asyncio.create_task(self.respond(pcm=pcm, speak=True))
+            bridge_silence = b"\x00" * (16000 * 2 * 240 // 1000)  # 240 ms de pausa natural entre cláusulas unidas
+            if self._pending_voice_pcm:
+                combined = self._pending_voice_pcm + bridge_silence + pcm
+                max_bytes = 16000 * 2 * 42
+                self._pending_voice_pcm = combined[-max_bytes:] if len(combined) > max_bytes else combined
+            else:
+                self._pending_voice_pcm = pcm
+            self._cancel_pending_voice_timer(clear_buffer=False)
+            self._pending_voice_task = asyncio.create_task(self._dispatch_coalesced_voice())
         elif event == "limit":
+            self._cancel_pending_voice_timer(clear_buffer=True)
+            self._inflight_voice_pcm = b""
             await self.emit_system_notice(
                 "El turno de voz superó 45 segundos. Haz una pausa y prueba de nuevo.",
                 level="warn",
@@ -2247,6 +2533,8 @@ class Session:
             )
 
     async def close(self):
+        self._cancel_pending_voice_timer(clear_buffer=True)
+        self._inflight_voice_pcm = b""
         try:
             await self.cancel_job()
         finally:

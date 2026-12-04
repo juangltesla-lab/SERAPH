@@ -32,8 +32,11 @@
     <button id="pill-ai" type="button" class="engine-pill" data-status="gemini" title="Motor cognitivo activo (clic para configurar o diagnosticar)">
       <i class="dot"></i><span id="pill-ai-text">Gemini</span>
     </button>
-    <button id="pill-voice" type="button" class="engine-pill" data-status="fish" title="Motor de voz activo (clic para configurar o diagnosticar)">
-      <i class="dot"></i><span id="pill-voice-text">Fish</span>
+    <button id="pill-voice" type="button" class="engine-pill" data-status="google" title="Motor de voz activo (clic para configurar o diagnosticar)">
+      <i class="dot"></i><span id="pill-voice-text">Voz ES</span>
+    </button>
+    <button id="pill-camera" type="button" class="engine-pill" data-status="off" title="Estado de la cámara (clic para abrir el panel de cámara)">
+      <i class="dot"></i><span id="pill-camera-text">Cámara · Apagada</span>
     </button>
     <output id="state" data-state="reposo" aria-live="polite">Reposo</output>
     <button id="core-info-btn" type="button" class="icon-pill" aria-expanded="false" aria-controls="core-popover" title="Subsistemas de los 9 anillos">◎ 9</button>
@@ -157,7 +160,7 @@
 
 <!-- Panel deslizable: Cámara física bajo demanda -->
 <section id="sheet-camera" class="sheet" hidden aria-label="Cámara">
-  <div class="sheet-head"><h2>Cámara</h2><button type="button" class="secondary" data-close-sheet>Cerrar</button></div>
+  <div class="sheet-head"><h2>Cámara <small id="camera-summary" class="hint" style="margin-left:.45rem">Apagada</small></h2><button type="button" class="secondary" data-close-sheet>Cerrar</button></div>
   <div class="camera-grid">
     <div>
       <div class="preview"><video id="video" muted playsinline autoplay hidden></video><div id="viewfinder" aria-hidden="true"><span>◎</span></div><div id="track-marker" hidden aria-hidden="true"></div></div>
@@ -171,7 +174,7 @@
       <div class="actions"><button id="cam" type="button">Encender cámara</button><button id="refresh-cameras" type="button" class="secondary">Buscar</button></div>
       <form id="photo-form">
         <label for="visual-question">Pregunta sobre la captura</label>
-        <input id="visual-question" maxlength="1500" value="¿Qué observás en esta imagen?" required>
+        <input id="visual-question" maxlength="1500" value="¿Qué ves ahora?" required>
         <button id="capture" type="submit" disabled>Capturar y analizar</button>
       </form>
     </div>
@@ -270,12 +273,23 @@
         <label class="check"><input id="detail-reading" type="checkbox"> Lectura matemática detallada</label>
         <label for="tts-provider-select">Proveedor de voz preferido
           <select id="tts-provider-select">
-            <option value="auto">Automático (Fish → OpenAI → Google → Piper offline)</option>
+            <option value="auto">Automático (Voz nativa ES Lorenzo → Google Charon → Piper offline)</option>
+            <option value="edge">Voz neuronal nativa ES (Lorenzo / Álvaro · clara y gratuita)</option>
+            <option value="gemini">Google Gemini TTS (Charon masculino · gratis con GEMINI_API_KEY)</option>
+            <option value="piper">Piper TTS (masculina offline · respaldo sin red)</option>
             <option value="fish">Fish Audio (voz SERAPH)</option>
-            <option value="piper">Piper TTS (masculina offline · recomendada en clase)</option>
             <option value="openai">OpenAI Audio TTS (requiere OPENAI_API_KEY)</option>
             <option value="google">Google Cloud TTS</option>
             <option value="local">Voz local del sistema</option>
+          </select>
+        </label>
+        <label for="edge-voice-select">Voz masculina nativa en español (dicción clara, sin bajar tono)
+          <select id="edge-voice-select">
+            <option value="es-CL-LorenzoNeural">Lorenzo (es-CL · masculina profunda, dicción nítida — recomendada)</option>
+            <option value="es-ES-AlvaroNeural">Álvaro (es-ES · masculina firme, consonantes muy claras)</option>
+            <option value="es-CO-GonzaloNeural">Gonzalo (es-CO · masculina colombiana)</option>
+            <option value="es-US-AlonsoNeural">Alonso (es-US · masculina neutra profunda)</option>
+            <option value="es-AR-TomasNeural">Tomás (es-AR · masculina clara)</option>
           </select>
         </label>
         <div class="audio-controls">
@@ -288,9 +302,11 @@
       <div class="tts-diag-box">
         <div class="actions">
           <button id="diag-tts" type="button" class="secondary">Diagnosticar voces</button>
-          <button id="sample-fish" type="button" class="secondary">Probar Fish</button>
+          <button id="sample-edge" type="button" class="secondary">Probar voz (Lorenzo)</button>
+          <button id="btn-voice-test-flow" type="button" class="secondary">Frase de prueba en chat</button>
+          <button id="sample-gemini" type="button" class="secondary">Probar Google Charon</button>
           <button id="sample-piper" type="button" class="secondary">Probar Piper</button>
-          <button id="sample-google" type="button" class="secondary">Probar Google</button>
+          <button id="sample-fish" type="button" class="secondary">Probar Fish</button>
         </div>
         <label for="google-voice-select">Voz masculina Google Cloud TTS (Chirp3-HD)
           <select id="google-voice-select">

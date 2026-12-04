@@ -91,9 +91,10 @@ _RAW_JSON_OBJECT_DUMP_RE = re.compile(
 # Frases donde el modelo SOLO promete que va a ejecutar algo pero no entregó resultados reales
 _PROMISE_WITHOUT_ACTION_RE = re.compile(
     r"\b(?:"
-    r"perm[ií]tame\s+(?:obtener|consultar|buscar|revisar|verificar|analizar|acceder)|"
-    r"voy\s+a\s+(?:obtener|consultar|buscar|revisar|verificar|realizar|ejecutar|analizar)\s+(?:el\s+estado|los\s+datos|simbad|gaia|irsa|mast|spherex|la\s+regi[oó]n|las?\s+observaciones)|"
-    r"proceder[eé]\s+a\s+(?:consultar|buscar|analizar|obtener|realizar)|"
+    r"perm[ií]tame\s+(?:obtener|consultar|buscar|revisar|verificar|analizar|acceder|simular|graficar|cargar)|"
+    r"voy\s+a\s+(?:obtener|consultar|buscar|revisar|verificar|realizar|ejecutar|analizar|simular|graficar|trazar|cargar|abrir|mostrar)\s+(?:el\s+estado|los\s+datos|simbad|gaia|irsa|mast|spherex|la\s+regi[oó]n|las?\s+observaciones|la\s+funci[oó]n|esta\s+funci[oó]n|una\s+funci[oó]n|el\s+laboratorio|la\s+simulaci[oó]n|los\s+c[aá]lculos)|"
+    r"proceder[eé]\s+a\s+(?:consultar|buscar|analizar|obtener|realizar|simular|graficar|ejecutar)|"
+    r"ejecutando\s+motor\s+num[eé]rico|"
     r"necesito\s+(?:obtener\s+el\s+estado|las\s+coordenadas\s+exactas\s+de\s+la\s+regi[oó]n\s+que\s+est[aá]s?\s+se[nñ]alando)"
     r")\b",
     re.I,

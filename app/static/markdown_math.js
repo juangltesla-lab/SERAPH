@@ -35,15 +35,37 @@ export function appendSafeSvg(container, svgText) {
 }
 
 function appendInlineMarkdown(parent, text) {
-  // Tokenizar negrita (**...**), cursiva (*...*) y código en línea (`...`)
-  const pattern = /(\*\*[^*\n]+?\*\*|`[^`\n]+?`|\*[^*\n]+?\*)/g;
+  // Tokenizar enlaces Markdown [etiqueta](https://...), negrita (**...**), cursiva (*...*) y código en línea (`...`)
+  const pattern = /(\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*\n]+?\*\*|`[^`\n]+?`|\*[^*\n]+?\*)/g;
   let last = 0;
   for (const match of text.matchAll(pattern)) {
     if (match.index > last) {
       parent.append(document.createTextNode(text.slice(last, match.index)));
     }
     const token = match[0];
-    if (token.startsWith("**") && token.endsWith("**")) {
+    if (token.startsWith("[") && token.includes("](") && token.endsWith(")")) {
+      const mLink = token.match(/^\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)$/);
+      if (mLink) {
+        try {
+          const parsedUrl = new URL(mLink[2]);
+          if (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:") {
+            const a = document.createElement("a");
+            a.className = "md-link";
+            a.href = parsedUrl.href;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            a.textContent = mLink[1];
+            parent.append(a);
+          } else {
+            parent.append(document.createTextNode(mLink[1]));
+          }
+        } catch {
+          parent.append(document.createTextNode(mLink[1]));
+        }
+      } else {
+        parent.append(document.createTextNode(token));
+      }
+    } else if (token.startsWith("**") && token.endsWith("**")) {
       const strong = document.createElement("strong");
       strong.textContent = token.slice(2, -2);
       parent.append(strong);
@@ -117,8 +139,8 @@ function renderMarkdownSegment(container, rawText) {
     }
     flushTable();
 
-    // Encabezado Markdown (### ...)
-    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    // Encabezado Markdown (# .. ######)
+    const hMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
     if (hMatch) {
       flushList();
       const h = document.createElement("h4");
@@ -252,6 +274,9 @@ export function renderRichMath(target, result, { onExpandEquation } = {}) {
   const parts = result.parts || [];
 
   let currentInlineHost = null;
+  let openItalic = false;
+
+  const isBlockStart = (s) => /^(\s*[-•*]\s+|\s*#{1,6}\s+|\s*\d+[.)]\s+|\s*\|)/.test(s);
 
   const ensureInlineHost = () => {
     if (!currentInlineHost) {
@@ -262,11 +287,41 @@ export function renderRichMath(target, result, { onExpandEquation } = {}) {
     return currentInlineHost;
   };
 
+  const appendStyledInline = (host, rawStr) => {
+    let s = rawStr;
+    // Manejar cursiva (*...*) que cruza fórmulas matemáticas en línea (p. ej. "*Aquí ... \(A\) ... \(t^2\).*")
+    if (!openItalic && /^\*(?!\*)([^*\n]+)$/.test(s.trimStart())) {
+      const idx = s.indexOf("*");
+      const before = s.slice(0, idx);
+      if (before) appendInlineMarkdown(host, before);
+      s = s.slice(idx + 1);
+      openItalic = true;
+    }
+    if (openItalic) {
+      const closeIdx = s.search(/(?<!\*)\*(?!\*)/);
+      if (closeIdx >= 0) {
+        const em = document.createElement("em");
+        appendInlineMarkdown(em, s.slice(0, closeIdx));
+        host.append(em);
+        openItalic = false;
+        const rest = s.slice(closeIdx + 1);
+        if (rest) appendInlineMarkdown(host, rest);
+      } else {
+        const em = document.createElement("em");
+        appendInlineMarkdown(em, s);
+        host.append(em);
+      }
+      return;
+    }
+    appendInlineMarkdown(host, s);
+  };
+
   for (const part of parts) {
     if (part.text !== undefined) {
       const txt = part.text;
       if (txt.startsWith("```") && txt.endsWith("```")) {
         currentInlineHost = null;
+        openItalic = false;
         body.append(buildCodeBlockWidget(txt));
         continue;
       }
@@ -274,6 +329,7 @@ export function renderRichMath(target, result, { onExpandEquation } = {}) {
       const detMatch = txt.match(/<details>\s*<summary>([\s\S]*?)<\/summary>([\s\S]*?)<\/details>/i);
       if (detMatch) {
         currentInlineHost = null;
+        openItalic = false;
         const before = txt.slice(0, detMatch.index).trim();
         if (before) renderMarkdownSegment(body, before);
         const det = document.createElement("details");
@@ -290,26 +346,31 @@ export function renderRichMath(target, result, { onExpandEquation } = {}) {
         if (after) renderMarkdownSegment(body, after);
         continue;
       }
-      // Si contiene saltos de línea, encabezados, listas o tablas, renderizar por bloques
-      if (txt.includes("\n") || /^(\s*[-•*#]|\s*\d+[.)]|\s*\|)/.test(txt)) {
+      // Si contiene saltos de línea, encabezados, listas reales (con espacio tras -, *, •) o tablas, renderizar por bloques
+      if (txt.includes("\n") || isBlockStart(txt)) {
         const blocks = txt.split(/\n{2,}/);
         blocks.forEach((blk, idx) => {
-          const isTrailingInline = idx === blocks.length - 1 && !txt.endsWith("\n") && !/^(\s*[-•*#]|\s*\d+[.)]|\s*\|)/.test(blk.trim());
-          if (idx === 0 && currentInlineHost && !/^(\s*[-•*#]|\s*\d+[.)]|\s*\|)/.test(blk.trim())) {
-            appendInlineMarkdown(currentInlineHost, blk);
-            if (blocks.length > 1) currentInlineHost = null;
+          const isTrailingInline = idx === blocks.length - 1 && !txt.endsWith("\n") && !isBlockStart(blk.trim());
+          if (idx === 0 && currentInlineHost && !isBlockStart(blk.trim())) {
+            appendStyledInline(currentInlineHost, blk);
+            if (blocks.length > 1) {
+              currentInlineHost = null;
+              openItalic = false;
+            }
           } else if (isTrailingInline && !blk.includes("\n")) {
             currentInlineHost = document.createElement("p");
             currentInlineHost.className = "md-para";
-            appendInlineMarkdown(currentInlineHost, blk);
+            openItalic = false;
+            appendStyledInline(currentInlineHost, blk);
             body.append(currentInlineHost);
           } else {
             currentInlineHost = null;
+            openItalic = false;
             renderMarkdownSegment(body, blk);
           }
         });
       } else {
-        appendInlineMarkdown(ensureInlineHost(), txt);
+        appendStyledInline(ensureInlineHost(), txt);
       }
       continue;
     }
@@ -317,6 +378,7 @@ export function renderRichMath(target, result, { onExpandEquation } = {}) {
     // Fórmula matemática (bloque o en línea) con ID estable y scroll horizontal localizado (jamás recortada a 800×480)
     if (part.block) {
       currentInlineHost = null;
+      openItalic = false;
       const eqWrap = document.createElement("div");
       eqWrap.className = "math-display-wrap";
       if (part.eq_id) eqWrap.dataset.eqId = part.eq_id;

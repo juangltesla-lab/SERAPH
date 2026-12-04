@@ -38,7 +38,7 @@ from typing import Any
 from .channel_guard import ChannelEnvelope, MessageChannel, authorize_for_tts, strip_tool_and_raw_artifacts
 from .math_repr import latex_to_speech_via_sre, summarize_complex_equation_natural
 from .phonetic_dict import apply_phonetic_adaptation
-from .scientific_normalizer import normalize_scientific_spanish
+from .scientific_normalizer import decimal_to_spanish, int_to_spanish, normalize_scientific_spanish
 from .verbal import has_forbidden_speech_artifacts, validate_speech_text
 
 
@@ -124,7 +124,6 @@ _UNITS_MAP: tuple[tuple[re.Pattern, str], ...] = (
     (re.compile(r"(?<=\d)\s*Mpc\b"), " megapársecs"),
     (re.compile(r"(?<=\d)\s*kpc\b"), " kilopársecs"),
     (re.compile(r"(?<=\d)\s*pc\b"), " pársecs"),
-    (re.compile(r"(?<=\d)\s*°\s*C\b"), " grados Celsius"),
     (re.compile(r"(?<=\d)\s*K\b(?![\w-])"), " kelvin"),
     (re.compile(r"(?<=\d)\s*M_?[☉⊙]"), " masas solares"),
     (re.compile(r"(?<=\d)\s*L_?[☉⊙]"), " luminosidades solares"),
@@ -372,20 +371,21 @@ def _normalize_astronomy_identifiers(text: str) -> str:
     def _cat_repl(m: re.Match) -> str:
         prefix = m.group(1).upper()
         num = m.group(2)
+        spoken_num = int_to_spanish(int(num)) if num.isdigit() and int(num) < 100000 else num
         if prefix == "NGC":
-            return f"N G C {num}"
+            return f"N G C, {spoken_num}"
         if prefix == "IC":
-            return f"I C {num}"
+            return f"I C, {spoken_num}"
         if prefix == "PSR":
             return f"púlsar {num}"
         if prefix == "HD":
-            return f"H D {num}"
+            return f"H D, {spoken_num}"
         if prefix == "HIP":
-            return f"Hipparcos {num}"
-        return f"{prefix} {num}"
+            return f"Hipparcos {spoken_num}"
+        return f"{prefix} {spoken_num}"
 
     s = _ASTRO_CATALOG_RE.sub(_cat_repl, s)
-    s = _MESSIER_SHORT_RE.sub(r"Messier \1", s)
+    s = _MESSIER_SHORT_RE.sub(lambda m: f"Messier {int_to_spanish(int(m.group(1)))}", s)
     return s
 
 
@@ -394,12 +394,31 @@ def _normalize_universal_spanish_linguistics(text: str, *, lang: str = "es") -> 
     s = unicodedata.normalize("NFC", text or "").strip()
     if not s:
         return ""
-    # Eliminar invisibles y palabras cortadas por guion de salto de línea
+    # Eliminar invisibles, enlaces Markdown, URLs y marcas de formato (#, viñetas, barras de formato)
     s = s.replace("\u00ad", "").replace("\u200b", "").replace("\ufeff", "")
     s = re.sub(r"([A-Za-zÀ-ÖØ-öø-ÿ])-\s*[\r\n]+\s*([a-zà-öø-ÿ])", r"\1\2", s)
+    s = re.sub(r"!?\[([^\]]+)\]\(([^)]+)\)", r"\1", s)
+    s = re.sub(r"https?://\S+", "", s, flags=re.I)
+    s = re.sub(r"(?m)^\s*#{1,6}\s+", "", s)
+    s = re.sub(r"(?m)^\s*[-*•+]\s+", "", s)
+    s = re.sub(r"#", " ", s)
 
     if lang != "es":
         return re.sub(r"\s{2,}", " ", s).strip()
+
+    # 0. Temperaturas con signo («−5 °C» -> «menos cinco grados Celsius», «37.5 °F» -> «treinta y siete coma cinco grados Fahrenheit»)
+    s = re.sub(
+        r"(?:(?<=^)|(?<=[\s(,;:=]))([+−–-]?\s*\d+(?:[.,]\d+)?)\s*°\s*C\b",
+        lambda m: f"{decimal_to_spanish(m.group(1).replace(' ', ''))} grados Celsius",
+        s,
+    )
+    s = re.sub(
+        r"(?:(?<=^)|(?<=[\s(,;:=]))([+−–-]?\s*\d+(?:[.,]\d+)?)\s*°\s*F\b",
+        lambda m: f"{decimal_to_spanish(m.group(1).replace(' ', ''))} grados Fahrenheit",
+        s,
+    )
+    # Porcentajes («95 %» / «95%» -> «95 por ciento»)
+    s = re.sub(r"(?<=\d)\s*%", " por ciento", s)
 
     # 1. Fórmulas químicas frecuentes antes de tocar dígitos
     for pat, rep in _CHEMICAL_FORMULAS:
@@ -413,7 +432,7 @@ def _normalize_universal_spanish_linguistics(text: str, *, lang: str = "es") -> 
     for pat, rep in _ACRONYMS_ES:
         s = pat.sub(rep, s)
 
-    # 4. Catálogos astronómicos
+    # 4. Catálogos astronómicos (p. ej. IC 1805 -> «I C, mil ochocientos cinco»)
     s = _normalize_astronomy_identifiers(s)
 
     # 5. Desambiguación contextual de caracteres (guion vs negativo vs resta vs rango vs prima) + Unicode matemático
@@ -446,6 +465,8 @@ def _normalize_universal_spanish_linguistics(text: str, *, lang: str = "es") -> 
         s,
     )
     s = re.sub(r"(?<!\w)\*+|\*+(?!\w)", " ", s)
+    # Barras de formato entre palabras ("texto/otra cosa" -> "texto o otra cosa") sin tocar unidades ya expandidas
+    s = re.sub(r"(?<=[A-Za-zÀ-ÖØ-öø-ÿ])\s*/\s*(?=[A-Za-zÀ-ÖØ-öø-ÿ])", " o ", s)
     s = re.sub(r"\s+([,.;:!?])", r"\1", s)
     s = re.sub(r"\.{2,}", ".", s)
     s = re.sub(r"\s{2,}", " ", s).strip()

@@ -412,8 +412,16 @@ function updateVoicePill(provider) {
   const pill = el("pill-voice");
   const label = el("pill-voice-text");
   if (!pill || !label || !provider) return;
+  const edgeSel = el("edge-voice-select")?.value || "";
+  const edgeShort = edgeSel.includes("Alvaro") ? "Álvaro"
+    : edgeSel.includes("Gonzalo") ? "Gonzalo"
+    : edgeSel.includes("Alonso") ? "Alonso"
+    : edgeSel.includes("Tomas") ? "Tomás"
+    : "Lorenzo";
   const map = {
+    edge: { status: "gemini", text: edgeShort },
     fish: { status: "fish", text: "Fish" },
+    gemini: { status: "google", text: "Google Charon" },
     google: { status: "google", text: "Google" },
     piper: { status: "piper", text: "Piper" },
     local: { status: "piper", text: "Local" },
@@ -445,6 +453,9 @@ el("pill-ai")?.addEventListener("click", () => {
 el("pill-voice")?.addEventListener("click", () => {
   toggleSheet("settings", true);
   void runTtsDiagnostics(false);
+});
+el("pill-camera")?.addEventListener("click", () => {
+  toggleSheet("camera");
 });
 
 let socket, seq = 0, gen = 0, ready = false, busy = false;
@@ -564,6 +575,9 @@ const output = player({
   },
   drained: () => {
     subtitleDrivenByAudio = false;
+    if (ready && micReady && socket?.readyState === WebSocket.OPEN) {
+      try { socket.send(JSON.stringify({ type: "mic_flush" })); } catch {}
+    }
     if (!busy) {
       idle();
       if (hasAudioInIntervention && !output.isPaused() && !subtitleTextOnlyMode) {
@@ -877,6 +891,11 @@ async function handleUiCommand(cmd) {
     toggleSheet("camera", true);
     const camBtn = el("cam");
     if (camBtn && camBtn.textContent.includes("Encender")) camBtn.click();
+    return;
+  }
+  if (action === "capture_and_analyze") {
+    void runLiveVisionQuery(cmd.question || "¿Qué ves ahora?", { speak: Boolean(el("read")?.checked) });
+    return;
   }
 }
 
@@ -954,6 +973,7 @@ function connect() {
     }
     if (m.seq < seq || m.gen < gen) return;
     if (m.type === "reset") {
+      activeVisionRunId++;
       silence();
       hideSubtitleImmediately();
       activeInterventionId = m.turn || m.request_id || `gen-${m.gen}`;
@@ -1099,7 +1119,107 @@ function connect() {
   };
 }
 
-// ---------- Entrada de texto y micrófono ----------
+// ---------- Entrada de texto, visión en vivo y micrófono ----------
+function isLiveVisionQuestion(text) {
+  const norm = String(text || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+  if (!norm || norm.length > 260) return false;
+  if (/\b(?:explica|como\s+funciona|que\s+es\s+la\s+vision|programa|implementa)\b/.test(norm)) return false;
+  return [
+    /\bque\s+ves(?:\s+ahora|\s+aqui|\s+frente\s+a\s+ti)?\b/,
+    /\bque\s+estas\s+viendo\b/,
+    /\bque\s+(?:tengo|sostengo|llevo)\s+(?:aqui|en\s+la\s+mano|puesto)\b/,
+    /\bque\s+hay\s+(?:aqui|frente\s+a\s+la\s+camara|alrededor|en\s+la\s+camara)\b/,
+    /\b(?:describe|describeme|dime)\s+(?:lo\s+que\s+ves|que\s+ves|que\s+hay\s+aqui|como\s+me\s+veo)\b/,
+    /\b(?:mira|observa)\s+(?:esto|aqui|la\s+camara)\b/,
+    /\bque\s+cambio(?:\s+en\s+la\s+camara|\s+ahora)?\b/,
+  ].some((rx) => rx.test(norm));
+}
+
+let activeVisionRunId = 0;
+
+async function runLiveVisionQuery(question, { speak = true } = {}) {
+  const q = (question || "¿Qué ves ahora?").trim();
+  const runId = ++activeVisionRunId;
+  // Cancelar cualquier audio/turno WebSocket previo para evitar superposición de dos voces
+  output.stop();
+  if (ready) {
+    try { control("interrupt"); } catch {}
+  }
+  if (speak) {
+    try { await unlockAudio(); } catch {}
+  }
+  busy = true;
+  statusText("procesando", { state: "procesando", label: "Observando cámara…" });
+  el("stop").hidden = false;
+  el("stop").disabled = false;
+  setSubtitle("Observando la cámara…", { textOnly: !speak });
+  try {
+    const out = await cameraControl.analyzeLiveQuestion(q, { speak });
+    if (runId !== activeVisionRunId) return;
+    if (!out.ok) {
+      const errMsg = out.fullMessage || `${out.message || "No se pudo usar la cámara."} ${out.action || ""}`.trim();
+      notice(errMsg);
+      setSubtitle(errMsg, { textOnly: !speak });
+      const box = document.createElement("article");
+      box.className = "message assistant";
+      box.innerHTML = `<div class="who">SERAPH · Cámara</div><div class="history-rich-content"></div>`;
+      box.querySelector(".history-rich-content").textContent = errMsg;
+      el("feed")?.prepend(box);
+      if (speak) {
+        try {
+          const resp = await fetch("/api/tts/sample", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ provider: el("tts-provider-select")?.value === "piper" ? "piper" : "edge", text: errMsg.slice(0, 300) }),
+          });
+          if (resp.ok) {
+            const sample = await resp.json();
+            if (sample?.data) await output.playSample(sample);
+          }
+        } catch {}
+      }
+      return;
+    }
+    const res = out.result;
+    const spoken = res.speech_text || res.spoken || res.display_text || "";
+    const disp = res.display_text || res.source || spoken;
+    setSubtitle(spoken, { textOnly: !speak });
+    if (res.card) {
+      book.block({
+        response_id: res.turn,
+        question: q,
+        math: res.card.math,
+        card_type: "conversacion",
+        open_pedagogy: false,
+        step: res.card.steps?.[0],
+      });
+    }
+    const box = document.createElement("article");
+    box.className = "message assistant";
+    const who = document.createElement("div");
+    who.className = "who";
+    who.textContent = "SERAPH · Visión";
+    const body = document.createElement("div");
+    body.className = "history-rich-content";
+    box.append(who, body);
+    el("feed")?.prepend(box);
+    void renderUniversalContent(body, disp);
+    if (speak && res.audio?.data) {
+      updateVoicePill(res.audio.provider || "edge");
+      await output.playSample(res.audio);
+    }
+  } finally {
+    busy = false;
+    idle();
+    el("stop").hidden = !output.pending();
+    el("stop").disabled = !output.pending();
+  }
+}
+
 el("composer").onsubmit = async (e) => {
   e.preventDefault();
   const text = el("question").value.trim();
@@ -1107,6 +1227,13 @@ el("composer").onsubmit = async (e) => {
   const speak = el("read").checked;
   if (speak) {
     try { await unlockAudio(); } catch {}
+  }
+  if (isLiveVisionQuestion(text)) {
+    addUserMessage(text);
+    el("question").value = "";
+    document.body.classList.remove("composer-floating");
+    await runLiveVisionQuery(text, { speak });
+    return;
   }
   if (control("text", { text, speak, visible_equation: book.getVisibleEquationContext(), astro_state: lab.getAstroViewportSnapshot?.() || null, fluid_state: lab.getFluidStateSnapshot?.() || null, calculus_state: lab.getCalculusStateSnapshot?.() || null })) {
     addUserMessage(text);
@@ -1126,6 +1253,7 @@ el("question").onkeydown = (e) => {
 };
 
 el("stop").onclick = () => {
+  activeVisionRunId++;
   control("interrupt");
   setLifecycle("interrupcion");
   hideSubtitleImmediately();
@@ -1146,14 +1274,67 @@ async function openMic() {
     if (inputCtx.sampleRate !== 16000) throw Error("Este navegador no admite entrada a 16 kHz.");
     await inputCtx.audioWorklet.addModule("/static/pcm.js");
     inputNode = new AudioWorkletNode(inputCtx, "pcm-seraph");
+    // Conectar vía GainNode en 0 para evitar cualquier retorno acústico al altavoz
+    const silentGain = inputCtx.createGain();
+    silentGain.gain.value = 0;
     inputCtx.createMediaStreamSource(stream).connect(inputNode);
-    inputNode.connect(inputCtx.destination);
+    inputNode.connect(silentGain);
+    silentGain.connect(inputCtx.destination);
+    // Buffer circular previo en cliente (18 tramas = 576 ms) para no perder la primera sílaba («¿Cómo estás?»)
+    // al salir de la cola anti-eco o al interrumpir hablando con claridad sobre el altavoz.
+    const preRollQueue = [];
+    const MAX_PREROLL_FRAMES = 18;
+    let bargeInRunFrames = 0;
+    let wasGated = false;
+    const frameRms = (buf) => {
+      const pcm = new Int16Array(buf);
+      let s = 0;
+      for (let i = 0; i < pcm.length; i++) {
+        const v = pcm[i] / 32768;
+        s += v * v;
+      }
+      return Math.sqrt(s / Math.max(1, pcm.length));
+    };
     inputNode.port.onmessage = ({ data }) => {
       if (!ready || !micReady) return;
-      // Compuerta anti-eco acústico: mientras SERAPH reproduce audio (más 400 ms de cola acústica),
-      // no enviar la propia voz de los parlantes al VAD del servidor para evitar auto-interrupciones.
-      if (output.recentlyPlayed?.(400) || (output.pending() && !output.isPaused())) {
+      const speakingNow = Boolean(output.pending() && !output.isPaused());
+      const inEchoTail = Boolean(output.recentlyPlayed?.(180));
+      if (speakingNow || inEchoTail) {
+        wasGated = true;
+        preRollQueue.push(data.slice(0));
+        if (preRollQueue.length > MAX_PREROLL_FRAMES) preRollQueue.shift();
+        // Si el usuario habla sostenidamente con claridad por encima del eco cancelado durante ~290 ms (9 tramas),
+        // activar interrupción limpia (barge-in) deteniendo toda reproducción previa antes de enviar el audio.
+        if (speakingNow && frameRms(data) >= 0.095) {
+          bargeInRunFrames++;
+          if (bargeInRunFrames >= 9) {
+            bargeInRunFrames = 0;
+            activeVisionRunId++;
+            output.stop();
+            control("interrupt");
+            wasGated = false;
+            while (preRollQueue.length) {
+              const pkt = preRollQueue.shift();
+              if (socket.bufferedAmount <= 131072) socket.send(pkt);
+            }
+          }
+        } else {
+          bargeInRunFrames = 0;
+        }
         return;
+      }
+      bargeInRunFrames = 0;
+      if (wasGated) {
+        wasGated = false;
+        // Enviar solo los últimos ~192 ms (6 tramas) si contienen voz real del usuario al salir de la cola eco
+        const tailFrames = preRollQueue.splice(-6);
+        preRollQueue.length = 0;
+        const hasVoiceInTail = tailFrames.some((f) => frameRms(f) >= 0.02);
+        if (hasVoiceInTail) {
+          for (const pkt of tailFrames) {
+            if (socket.bufferedAmount <= 131072) socket.send(pkt);
+          }
+        }
       }
       if (socket.bufferedAmount > 131072) {
         control("mic_off"); releaseMic(); showSystemToast("El audio se retrasó. Volvé a activar el micrófono.", "warn"); return;
@@ -1528,6 +1709,9 @@ el("memory-search")?.addEventListener("input", () => {
 const cameraControl = configureCamera({
   render: (panel, result) => renderRichMath(panel, result),
   deviceMetric,
+  onVisionResult: (result) => {
+    if (result?.audio?.provider) updateVoicePill(result.audio.provider);
+  },
 });
 
 // ---------- Configuración de Motor Cognitivo Híbrido (Gemini + Local) ----------
@@ -1647,12 +1831,15 @@ async function runTtsDiagnostics(network = true) {
     };
     const lines = [
       `Archivo .env: ${d?.env_file_exists ? "cargado" : "ausente"} · Activo: ${d?.active_provider || "desconocido"} · Orden: ${(d?.active_order || []).join(" → ")}`,
-      "1. " + fmt("fish", "Fish Audio"),
-      "2. " + fmt("google", "Google Cloud TTS"),
+      "1. " + fmt("edge", "Voz neuronal nativa ES (Lorenzo/Álvaro)"),
+      "2. " + fmt("gemini", "Google Gemini TTS (Charon gratis)"),
       "3. " + fmt("piper", "Piper offline"),
-      "4. " + fmt("local", "Voz local OS"),
+      "4. " + fmt("fish", "Fish Audio"),
+      "5. " + fmt("google", "Google Cloud TTS"),
+      "6. " + fmt("local", "Voz local OS"),
     ];
     diagOut.textContent = lines.join("\n");
+    if (p.edge?.voice && el("edge-voice-select")) el("edge-voice-select").value = p.edge.voice;
     if (d?.active_provider) updateVoicePill(d.active_provider);
   } catch (err) {
     diagOut.textContent = "No se pudo consultar el diagnóstico TTS: " + err.message;
@@ -1664,7 +1851,9 @@ async function auditionProvider(provider) {
   diagOut.textContent = `Sintetizando muestra con ${provider}…`;
   try { await unlockAudio(); } catch {}
   try {
-    const voice = provider === "google" ? el("google-voice-select").value : "";
+    const voice = provider === "edge"
+      ? (el("edge-voice-select")?.value || "")
+      : ((provider === "google" || provider === "gemini") ? (el("google-voice-select")?.value || "") : "");
     const resp = await fetch("/api/tts/sample", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1685,9 +1874,33 @@ async function auditionProvider(provider) {
 }
 
 el("diag-tts").onclick = () => runTtsDiagnostics(true);
-el("sample-fish").onclick = () => auditionProvider("fish");
-el("sample-piper").onclick = () => auditionProvider("piper");
-el("sample-google").onclick = () => auditionProvider("google");
+el("sample-edge")?.addEventListener("click", () => auditionProvider("edge"));
+el("btn-voice-test-flow")?.addEventListener("click", () => {
+  toggleSheet(null, false);
+  setMode("entity");
+  const q = el("question");
+  if (q) {
+    q.value = "Prueba de voz";
+    el("composer")?.requestSubmit();
+  }
+});
+el("sample-gemini")?.addEventListener("click", () => auditionProvider("gemini"));
+el("sample-fish")?.addEventListener("click", () => auditionProvider("fish"));
+el("sample-piper")?.addEventListener("click", () => auditionProvider("piper"));
+el("sample-google")?.addEventListener("click", () => auditionProvider("google"));
+el("edge-voice-select")?.addEventListener("change", async () => {
+  try {
+    const r = await fetch("/api/tts/voice", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ edge_voice: el("edge-voice-select").value }),
+    });
+    if (r.ok) {
+      updateVoicePill("edge");
+      showSystemToast(`Voz en español cambiada a ${el("edge-voice-select").selectedOptions[0]?.textContent?.split(" ")[0] || "seleccionada"}.`, "info");
+    }
+  } catch {}
+});
 el("google-voice-select").onchange = async () => {
   try {
     await fetch("/api/tts/voice", {

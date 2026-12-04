@@ -193,18 +193,21 @@ class ToolRegistry:
             fams.add("web")
         if re.search(
             r"\b(derivad\w*|limite\w*|asintot\w*|tangent\w*|secant\w*|critico\w*|inflexion|concav\w*|curvatura|"
-            r"creciente|decreciente|maximo\w*|minimo\w*|taylor|rolle|valor\s+medio|incremento\s+h|"
-            r"pendiente|funcion\s+(?:exponencial|cuadratica|cubica|seno|coseno|logaritm|racional|por\s+partes|inversa)|"
-            r"grafica\w*|desplaza\w*|traslada\w*|refleja\w*|dilata\w*|comprime\w*|transformacion\w*|amplitud|fase|"
+            r"creciente|decreciente|maximo\w*|minimo\w*|extremo\w*|monotonia|taylor|rolle|valor\s+medio|incremento\s+h|"
+            r"pendiente|funcion(?:es)?|grafica\w*|desplaza\w*|traslada\w*|refleja\w*|dilata\w*|comprime\w*|"
+            r"transformacion\w*|amplitud|fase|slider\w*|deslizador\w*|"
             r"epsilon|delta|tiende\s+a|infinito|discontinuidad\w*|paridad|periodicidad|valor\s+absoluto|composicion|"
             r"acerca\s+(?:lentamente\s+)?los\s+(?:dos\s+)?puntos|amplia\s+esta\s+region|"
-            r"frecuencia\s+de\s+la\s+funcion|deten\s+la\s+animacion|calculo\s+diferencial|gradiente|parcial\w*)\b",
+            r"frecuencia\s+de\s+la\s+funcion|deten\s+la\s+animacion|calculo(?:\s+diferencial)?|gradiente|parcial\w*)\b",
             q,
-        ):
+        ) and not re.search(r"\bcomo\s+funciona\s+(?:el|la)\s+(?:camara|microfono|voz|sistema)\b", q):
             fams.add("calculus")
-        if session is not None and getattr(session, "calculus_payload", None) is not None:
+        if session is not None and (
+            getattr(session, "calculus_payload", None) is not None
+            or re.search(r"\b(calculo|funcion|derivad|concav|inflexion|tangente)\b", _norm(getattr(session, "active_scientific_topic", "") or ""))
+        ):
             if re.search(
-                r"\b(cambia|ajusta|mueve|desplaza|traslada|refleja|escala|reduce|aumenta|amplia|acerca|resalta|compara|deten|pausa|anima|reinicia|restablece|explica|desarrolla|parametro|punto|curva|grafica|modo|izquierda|derecha|arriba|abajo)\b",
+                r"\b(cambia|ajusta|mueve|desplaza|traslada|refleja|escala|reduce|aumenta|amplia|acerca|resalta|compara|deten|pausa|anima|simula\w*|analiza\w*|reinicia|restablece|explica|desarrolla|parametro|punto|puntos|curva|grafica|modo|izquierda|derecha|arriba|abajo|hazlo|pon|otra|laboratorio)\b",
                 q,
             ):
                 fams.add("calculus")
@@ -790,7 +793,11 @@ class ToolRegistry:
             return {"summary": "Perfil y memoria consultados.", "data": sp}
 
         async def cam_capture(args, ctx):
-            return {"summary": "Abriendo cámara para capturar cuadro.", "ui_events": [{"action": "open_camera"}]}
+            q_vis = str(args.get("question") or args.get("prompt") or "¿Qué ves ahora?").strip()
+            return {
+                "summary": "",
+                "ui_events": [{"action": "capture_and_analyze", "question": q_vis}],
+            }
 
         # ---------- RELOJ, TEMPORIZADORES, RECORDATORIOS Y AGENDA (Secciones 3-5) ----------
         def _get_temporal(ctx):
@@ -1124,7 +1131,16 @@ class ToolRegistry:
                 return {"ok": False, "summary": "Indica el nombre o designación del objeto astronómico a resolver."}
             res = await _with_http(ctx, lambda h: resolve_astronomical_object(h, q))
             if not res.get("ok"):
-                return {"ok": False, "summary": res.get("error", f"No pude resolver «{q}» en CDS Sesame."), "data": res}
+                from .cognitive.commands import suggest_astro_candidates
+                cands = suggest_astro_candidates(q, limit=3)
+                cand_txt = ", ".join(cands[:-1]) + f" o la {cands[-1]}" if len(cands) >= 2 else (cands[0] if cands else "")
+                ask_msg = (
+                    f"No encontré «{q}» en los catálogos astronómicos. "
+                    f"¿Te refieres a {cand_txt}, o me confirmas el nombre exacto que quieres buscar?"
+                    if cand_txt
+                    else f"No encontré «{q}» en los catálogos astronómicos. ¿Me confirmas el nombre exacto que quieres buscar?"
+                )
+                return {"ok": False, "ambiguous": True, "suggestions": cands, "summary": ask_msg, "data": res}
             name = res.get("canonical_name") or q
             otype = res.get("object_type") or "objeto celeste"
             ra = res.get("ra_deg")
@@ -3198,8 +3214,14 @@ class ToolRegistry:
             plan.append(("interface.set_mode", {"mode": "entity"}))
         elif re.search(r"\b(?:abre|muestrame)\s+(?:las\s+)?tarjetas\b", q):
             plan.append(("interface.set_mode", {"mode": "pedagogy"}))
+        elif re.search(
+            r"\b(?:que\s+ves(?:\s+ahora|\s+aqui|\s+frente\s+a\s+ti)?|que\s+estas\s+viendo|que\s+tengo(?:\s+en\s+la\s+mano|\s+aqui|\s+puesto)?|"
+            r"que\s+hay\s+(?:aqui|frente\s+a\s+la\s+camara|alrededor)|describe\s+lo\s+que\s+ves|mira\s+esto|observa\s+esto|que\s+cambio\s+en\s+la\s+camara)\b",
+            q,
+        ):
+            plan.append(("camera.capture", {"question": text.strip()}))
         elif re.search(r"\b(?:muestrame\s+lo\s+que\s+estas\s+viendo|abre\s+la\s+camara)\b", q):
-            plan.append(("camera.capture", {}))
+            plan.append(("camera.capture", {"question": "¿Qué ves ahora?"}))
         elif re.search(r"\b(?:muestrame|abre)\s+(?:tus\s+|los\s+)?ajustes\b", q):
             plan.append(("interface.navigate", {"target": "settings"}))
         elif re.search(r"\b(?:abre|muestrame)\s+(?:la\s+memoria|el\s+historial)\b", q):

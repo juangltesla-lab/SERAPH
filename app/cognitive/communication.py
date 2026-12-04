@@ -178,15 +178,55 @@ def _clean_inline_math_for_natural_prose(latex_body: str) -> str:
     return re.sub(r"\s{2,}", " ", simple).strip()
 
 
+_MD_LINK_RE = re.compile(r"!?\[([^\]]+)\]\(([^)]+)\)")
+_BARE_URL_RE = re.compile(r"https?://\S+", re.I)
+_BULLET_CONTINUATION_RE = re.compile(
+    r"^(?:tambi[eé]n|se\s+conoce|es\s+|son\s+|est[aá]n?\s+|tiene[n]?\s+|fue\s+|posee[n]?|"
+    r"contiene[n]?|mide[n]?|presenta[n]?|alcanza[n]?|forma[n]?|corresponde[n]?|se\s+encuentra|"
+    r"se\s+ubica|se\s+caracteriza|pertenece|incluye|permite|sirve|act[uú]a|muestra)\b",
+    re.I,
+)
+_FEM_NOUN_PREFIX_RE = re.compile(
+    r"^(?:nebulosa|galaxia|estrella|derivada|ecuaci[oó]n|f[oó]rmula|constante|temperatura|"
+    r"c[aá]mara|funci[oó]n|integral|curva|regla|ley|teor[ií]a|onda|energ[ií]a|velocidad|aceleraci[oó]n|fuerza|masa)\b",
+    re.I,
+)
+_MASC_NOUN_PREFIX_RE = re.compile(
+    r"^(?:p[uú]lsar|l[ií]mite|planeta|agujero|c[uú]mulo|telescopio|motor|campo|vector|teorema|espectro|sistema|observatorio|sat[eé]lite)\b",
+    re.I,
+)
+
+
+def _strip_markdown_links_and_urls(text: str) -> str:
+    s = _MD_LINK_RE.sub(lambda m: m.group(1).strip(), text or "")
+    s = _BARE_URL_RE.sub("", s)
+    return s
+
+
+def _naturalize_heading_subject(heading: str, *, lang: str = "es") -> str:
+    h = heading.strip(" .:-")
+    if not h or lang != "es":
+        return h
+    low = h.lower()
+    if re.match(r"^(?:el|la|los|las|un|una)\s+", low):
+        return h
+    if _FEM_NOUN_PREFIX_RE.match(h):
+        return "La " + h[0].lower() + h[1:]
+    if _MASC_NOUN_PREFIX_RE.match(h):
+        return "El " + h[0].lower() + h[1:]
+    return h
+
+
 def extract_natural_narration_from_visual(markdown_text: str, *, lang: str = "es") -> str:
-    """Extrae una narración oral natural y coherente a partir de contenido visual Markdown/LaTeX
+    """Extrae una narración oral natural, breve y conversacional a partir de contenido visual Markdown/LaTeX
     cuando el modelo no produjo un bloque `<<<VOZ>>>` explícito.
 
-    REGLA DE ORO (Secciones 7, 8 y 9):
-    - NUNCA alimenta ecuaciones display, tablas Markdown ni bloques de código al TTS.
-    - NUNCA genera cadenas genéricas repetitivas ('la ecuación diferencial desplegada en la pizarra').
-    - Si el documento es casi puramente simbólico ('solo matemáticas'), sintetiza una guía oral
-      concisa nombrando los apartados reales visibles en la pizarra.
+    Garantías:
+    - En pantalla se conservan encabezados, listas, enlaces y LaTeX; en audio NUNCA se pronuncian
+      marcas de formato (`##`, `-`, `*`, `/`, URLs), tablas ni bloques de código.
+    - Integra encabezados con su primer elemento de lista cuando forman una frase continua
+      (p. ej. `## Nebulosa del Corazón` + `- También se conoce como IC 1805`
+      -> `La nebulosa del Corazón también se conoce como IC 1805.`).
     """
     src = (markdown_text or "").strip()
     if not src:
@@ -197,7 +237,8 @@ def extract_natural_narration_from_visual(markdown_text: str, *, lang: str = "es
     for ln in src.splitlines():
         mh = _HEADING_RE.match(ln)
         if mh:
-            h_clean = _INLINE_MATH_RE.sub(lambda m: _clean_inline_math_for_natural_prose(m.group(1) or m.group(2) or ""), mh.group(1))
+            h_clean = _strip_markdown_links_and_urls(mh.group(1))
+            h_clean = _INLINE_MATH_RE.sub(lambda m: _clean_inline_math_for_natural_prose(m.group(1) or m.group(2) or ""), h_clean)
             h_clean = re.sub(r"[*_`#]", "", h_clean)
             h_clean = re.sub(r"^\d+\.\s*", "", h_clean).strip(" .:-")
             if h_clean and len(h_clean) <= 85:
@@ -209,41 +250,68 @@ def extract_natural_narration_from_visual(markdown_text: str, *, lang: str = "es
     work = _DISPLAY_MATH_RE.sub("\n", work)
 
     prose_lines: list[str] = []
+    pending_heading: str | None = None
     for raw_ln in work.splitlines():
         ln = raw_ln.strip()
         if not ln:
             continue
         if _TABLE_LINE_RE.match(ln) or _TABLE_SEP_RE.match(ln):
+            pending_heading = None
             continue
         if re.fullmatch(r"[-_*]{3,}", ln):
+            pending_heading = None
             continue
-        if _HEADING_RE.match(ln):
+        mh = _HEADING_RE.match(ln)
+        if mh:
+            h_clean = _strip_markdown_links_and_urls(mh.group(1))
+            h_clean = _INLINE_MATH_RE.sub(lambda m: _clean_inline_math_for_natural_prose(m.group(1) or m.group(2) or ""), h_clean)
+            h_clean = re.sub(r"[*_`#]", "", h_clean)
+            h_clean = re.sub(r"^\d+\.\s*", "", h_clean).strip(" .:-")
+            pending_heading = h_clean if (h_clean and len(h_clean) <= 85) else None
             continue
+
+        is_bullet = bool(re.match(r"^(?:[-*•+]|\d+[.)])\s+", ln))
+        # Limpiar enlaces Markdown y URLs antes de cualquier análisis
+        ln = _strip_markdown_links_and_urls(ln)
         # Limpiar matemáticas inline sin inyectar sopa simbólica
         ln = _INLINE_MATH_RE.sub(
             lambda m: " " + _clean_inline_math_for_natural_prose(m.group(1) or m.group(2) or "") + " ",
             ln,
         )
         # Limpiar formato Markdown y paréntesis vacíos dejados al omitir ecuaciones largas
-        ln = re.sub(r"^\s*[-*•]\s+", "", ln)
+        ln = re.sub(r"^(?:[-*•+]|\d+[.)])\s+", "", ln)
         ln = re.sub(r"\*\*([^*]+)\*\*", r"\1", ln)
         ln = re.sub(r"(?<!\w)\*([^*\n]+)\*(?!\w)", r"\1", ln)
         ln = re.sub(r"`([^`]+)`", r"\1", ln)
+        ln = re.sub(r"#+", " ", ln)
         ln = re.sub(r"\(\s*[,;:]*\s*\)", "", ln)
         ln = re.sub(r"\[\s*[,;:]*\s*\]", "", ln)
         ln = re.sub(r"\s+([,.;:])", r"\1", ln)
         ln = re.sub(r"\s{2,}", " ", ln).strip()
+
         # Descartar líneas residuales que quedaron como etiquetas vacías ("Ecuación de movimiento:" o "Donde:")
-        if len(ln) < 18 or ln.endswith(":"):
+        if not ln or ln.endswith(":"):
+            continue
+        if len(ln) < 10 and not is_bullet:
             continue
         if classify_content_block(ln) != ContentCategory.PROSE:
             continue
+
+        # Integrar encabezado con el primer punto de lista si forman una oración natural
+        if pending_heading:
+            subj = _naturalize_heading_subject(pending_heading, lang=lang)
+            if is_bullet and _BULLET_CONTINUATION_RE.match(ln):
+                ln = f"{subj} {ln[0].lower()}{ln[1:]}"
+            pending_heading = None
+
+        if ln and ln[-1] not in ".!?":
+            ln += "."
         prose_lines.append(ln)
 
     # 3. Seleccionar hasta 4 oraciones/párrafos explicativos limpios para una narración ágil (sin monólogos eternos)
     if prose_lines:
         combined = " ".join(prose_lines)
-        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", combined) if len(s.strip()) >= 16]
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", combined) if len(s.strip()) >= 8]
         # Evitar que una respuesta visual de 5000 chars genere 3 minutos de lectura monótona
         if len(sentences) > 6:
             chosen = sentences[:4]
@@ -259,7 +327,14 @@ def extract_natural_narration_from_visual(markdown_text: str, *, lang: str = "es
             return " ".join(chosen).strip()
         return " ".join(sentences).strip()
 
-    # 4. Si el documento era estrictamente matemático sin prosa (p. ej. "solo matemáticas")
+    # 4. Si el documento era breve sin bloques matemáticos/código/tablas (p. ej. "Detente." o "Listo.")
+    if not headings and not _DISPLAY_MATH_RE.search(src) and not _FENCED_CODE_RE.search(src):
+        short_clean = _strip_markdown_links_and_urls(src)
+        short_clean = re.sub(r"[*_`#]", "", short_clean).strip()
+        if short_clean and classify_content_block(short_clean) == ContentCategory.PROSE:
+            return short_clean
+
+    # 5. Si el documento era estrictamente matemático sin prosa (p. ej. "solo matemáticas")
     if headings:
         sec_list = ", ".join(headings[:4])
         if lang == "es":

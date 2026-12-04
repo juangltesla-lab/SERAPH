@@ -356,12 +356,12 @@ async def tts_diagnostics(request: Request, network: bool = True):
 
 
 class TTSSampleRequest(BaseModel):
-    provider: Literal["fish", "google", "piper", "local"] = "fish"
+    provider: Literal["edge", "fish", "gemini", "google", "openai", "piper", "local"] = "edge"
     voice: str = Field(default="", max_length=80)
     text: str = Field(
-        default="Hola, soy SERAPH. Sistema de inteligencia científica listo para acompañarte.",
+        default="Hola, soy SERAPH. Esta es mi prueba de voz en español: consonantes claras, volumen estable y pausas breves. La nebulosa del Corazón también se conoce como I C, mil ochocientos cinco, con temperaturas de menos cinco grados Celsius.",
         min_length=1,
-        max_length=260,
+        max_length=320,
     )
 
 
@@ -382,20 +382,30 @@ async def tts_sample(body: TTSSampleRequest, request: Request):
 
 
 class TTSVoicePreference(BaseModel):
-    google_voice: str = Field(min_length=3, max_length=80)
+    google_voice: str | None = Field(default=None, min_length=3, max_length=80)
+    edge_voice: str | None = Field(default=None, min_length=3, max_length=80)
 
 
 @app.put("/api/tts/voice")
 async def set_tts_voice(body: TTSVoicePreference):
-    allowed = {v["id"] for v in config.GOOGLE_TTS_VOICES}
-    if body.google_voice not in allowed:
-        raise HTTPException(422, "Voz de Google Cloud TTS no reconocida.")
-    tts_manager.preferred_google_voice = body.google_voice
-    return {"google_voice": tts_manager.preferred_google_voice}
+    if body.edge_voice:
+        allowed_edge = {v["id"] for v in config.EDGE_TTS_VOICES}
+        if body.edge_voice not in allowed_edge:
+            raise HTTPException(422, "Voz neuronal en español no reconocida.")
+        tts_manager.preferred_edge_voice = body.edge_voice
+    if body.google_voice:
+        allowed = {v["id"] for v in config.GOOGLE_TTS_VOICES}
+        if body.google_voice not in allowed:
+            raise HTTPException(422, "Voz de Google Cloud TTS no reconocida.")
+        tts_manager.preferred_google_voice = body.google_voice
+    return {
+        "edge_voice": tts_manager.preferred_edge_voice,
+        "google_voice": tts_manager.preferred_google_voice,
+    }
 
 
 class TTSProviderPreference(BaseModel):
-    provider: Literal["auto", "fish", "google", "piper", "local"] = "auto"
+    provider: Literal["auto", "edge", "fish", "gemini", "google", "openai", "piper", "local"] = "auto"
 
 
 @app.put("/api/tts/provider")
@@ -878,8 +888,13 @@ def write_profile(update: ProfileUpdate, request: Request):
 # ==============================================================================
 
 @app.post("/api/vision")
-async def vision(request: Request, image: UploadFile = File(), question: str = Form(min_length=1, max_length=1500)):
-    """Captura bajo demanda desde la cámara física: usa Gemini multimodal con respaldo local."""
+async def vision(
+    request: Request,
+    image: UploadFile = File(),
+    question: str = Form(min_length=1, max_length=1500),
+    speak: bool = Form(default=False),
+):
+    """Captura bajo demanda desde la cámara física: valida el fotograma real, consulta Gemini multimodal y separa pantalla/audio."""
     if not config.ENABLE_VISION:
         raise HTTPException(503, "El módulo de visión está desactivado en la configuración actual (SERAPH_ENABLE_VISION=0).")
     turn = uuid4().hex[:12]
@@ -889,6 +904,24 @@ async def vision(request: Request, image: UploadFile = File(), question: str = F
             if len(raw) > 2_000_000 or not question.strip():
                 raise Fault("Envía una pregunta y una captura de cámara de hasta 2 MB.")
             photo_url = await asyncio.to_thread(jpeg_url, raw)
+            # Verificar que la imagen no sea un fotograma completamente negro o uniforme sin contenido
+            def _check_frame_signal(data: bytes) -> dict:
+                import io as _io
+                import numpy as _np
+                from PIL import Image as _Image
+                with _Image.open(_io.BytesIO(data)) as im:
+                    w, h = im.size
+                    gray = _np.asarray(im.convert("L"), dtype=_np.float32)
+                mean_luma = float(gray.mean())
+                std_luma = float(gray.std())
+                if mean_luma < 4.0 and std_luma < 2.0:
+                    raise Fault(
+                        "La cámara envió un fotograma completamente negro o sin señal. "
+                        "Revisa si la cámara tiene cubierta física, mejora la iluminación o selecciona otro dispositivo en «Cámara»."
+                    )
+                return {"width": w, "height": h, "mean_luma": round(mean_luma, 1), "std_luma": round(std_luma, 1)}
+
+            frame_meta = await asyncio.to_thread(_check_frame_signal, raw)
     except Fault as exc:
         raise HTTPException(422, str(exc)) from exc
     finally:
@@ -898,9 +931,11 @@ async def vision(request: Request, image: UploadFile = File(), question: str = F
     plan = classify_pedagogy(q_clean)
     system_prompt = (
         build_persona_prompt(level=plan.level, depth_note=plan.epistemic_note, plan=plan)
-        + "\nInstrucciones de observación por cámara física:\n"
-        "- Describe y analiza únicamente lo que sea realmente visible en la captura (objetos, circuitos, gráficas, texto o ecuaciones).\n"
-        "- Nunca inventes símbolos, valores ni componentes que no se distingan con claridad; si algo está borroso o fuera de foco, dilo abiertamente."
+        + "\nInstrucciones de observación por cámara física en vivo:\n"
+        "- Responde PRIMERO de forma directa, natural y breve a lo que pregunta el usuario basándote ÚNICAMENTE en ESTA captura actual.\n"
+        "- Describe claramente lo que ves en la escena (objetos sostenidos o visibles, colores, ropa, persona, texto, ecuaciones, circuitos o entorno).\n"
+        "- No recicles descripciones anteriores ni inventes detalles borrosos; si algo no se distingue bien, indícalo con claridad y sugiere acercarlo o mejorar la luz.\n"
+        "- Si usas listas o formato en pantalla, entrega primero la explicación oral breve y fluida en `<<<VOZ>>>...<<<FIN_VOZ>>>` (sin Markdown ni URLs) y luego el detalle visual en `<<<PIZARRA>>>...<<<FIN_PIZARRA>>>`."
     )
     tokens: list[str] = []
     llm_meta: dict[str, Any] = {}
@@ -923,9 +958,30 @@ async def vision(request: Request, image: UploadFile = File(), question: str = F
         reply = "".join(tokens).strip()
         if not reply:
             reply = await request.app.state.providers.answer(q_clean, "", [], image=photo_url)
+
+        from .blocks import extract_dual_channels, strip_internal_cues
+        from .cognitive.channel_guard import MessageChannel
+        from .cognitive.communication import extract_natural_narration_from_visual
+        from .cognitive.usse import NarrationMode, usse
+
+        explicit_voz, display_md = extract_dual_channels(reply)
+        display_md, _ = strip_internal_cues(display_md)
+        spoken_raw = explicit_voz if explicit_voz else extract_natural_narration_from_visual(display_md, lang=plan.language)
+        u_vis = usse.process(
+            spoken_raw,
+            channel=MessageChannel.SPEECH_CONTENT,
+            provider=tts_manager.active_provider or "edge",
+            lang=plan.language,
+            mode=NarrationMode.NATURAL,
+            turn_id=turn,
+            segment_id=f"{turn}-vis",
+            record_trace=False,
+        )
+        speech_clean = u_vis.speech_text or spoken_raw
+
         with timing(turn, "matematicas"):
-            rendered = await _safe_represent(reply, turn=turn, lang=plan.language)
-        step = dict(rendered, id=turn + "-1", role="paso", title="Observación visual", brief=rendered["spoken"])
+            rendered = await _safe_represent(display_md, spoken_override=speech_clean, turn=turn, lang=plan.language)
+        step = dict(rendered, id=turn + "-1", role="paso", title="Observación visual", brief=speech_clean)
         card = {
             "id": turn,
             "title": q_clean[:95],
@@ -933,11 +989,33 @@ async def vision(request: Request, image: UploadFile = File(), question: str = F
             "math": any("latex" in p for p in rendered["parts"]),
             "open_pedagogy": False,
             "steps": [step],
+            "display_text": display_md,
+            "speech_text": speech_clean,
             "llm": llm_meta,
+            "frame": frame_meta,
             "status": "pending",
         }
         request.app.state.profile.remember(card)
-        return {"turn": turn, "card": card, "llm": llm_meta, **rendered}
+
+        audio_packet = None
+        if speak and speech_clean:
+            try:
+                async for pkt in tts_manager.stream_sentence(request.app.state.providers, speech_clean, lang=plan.language):
+                    audio_packet = pkt
+                    break
+            except Exception as exc:
+                record(turn, "vision_tts", 0, "warn", str(exc)[:140])
+
+        return {
+            "turn": turn,
+            "card": card,
+            "llm": llm_meta,
+            "frame": frame_meta,
+            "display_text": display_md,
+            "speech_text": speech_clean,
+            "audio": audio_packet,
+            **rendered,
+        }
     except Fault as exc:
         raise HTTPException(502, str(exc)) from exc
 

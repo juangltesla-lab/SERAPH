@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from .providers import Providers
 
 GOOGLE_TTS_ENDPOINT = "https://texttospeech.googleapis.com/v1/text:synthesize"
+GEMINI_TTS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 TRANSIENT_HTTP_CODES = {408, 429, 500, 502, 503, 504}
 
 _piper_lock = threading.Lock()
@@ -156,6 +157,154 @@ async def synthesize_google_tts(
         raise Fault("Google Cloud TTS devolvió una respuesta sin audio utilizable.") from exc
 
 
+def _edge_tts_available() -> tuple[bool, str]:
+    try:
+        import edge_tts  # noqa: F401
+    except ImportError:
+        return False, "Paquete edge-tts no instalado."
+    return True, f"Voz neuronal nativa lista ({config.EDGE_TTS_VOICE}, masculina en español, sin costo ni cuota)."
+
+
+async def synthesize_edge_tts(
+    text: str,
+    voice_name: str | None = None,
+    *,
+    lang: str = "es",
+) -> bytes:
+    """Sintetiza con voz neuronal nativa en español (Edge TTS: consonantes claras, volumen estable, sin alterar el tono)."""
+    try:
+        import edge_tts
+    except ImportError as exc:
+        raise Fault("Paquete edge-tts no instalado en el entorno.") from exc
+
+    if lang == "en":
+        chosen = "en-US-AndrewNeural"
+    elif lang == "fr":
+        chosen = "fr-FR-HenriNeural"
+    else:
+        chosen = (voice_name or config.EDGE_TTS_VOICE or "es-CL-LorenzoNeural").strip()
+
+    try:
+        comm = edge_tts.Communicate(
+            text,
+            voice=chosen,
+            rate=config.EDGE_TTS_RATE,
+            volume=config.EDGE_TTS_VOLUME,
+            pitch="+0Hz",
+        )
+        chunks = bytearray()
+        async with asyncio.timeout(max(config.TTS_TIMEOUT, 20.0)):
+            async for item in comm.stream():
+                if item.get("type") == "audio" and item.get("data"):
+                    chunks.extend(item["data"])
+        if len(chunks) < 256:
+            raise Fault("Edge Neural TTS devolvió un audio vacío.")
+        return bytes(chunks)
+    except TimeoutError as exc:
+        fault = Fault("Edge Neural TTS agotó el tiempo de espera.")
+        fault.provider_status = 504
+        raise fault from exc
+    except Fault:
+        raise
+    except Exception as exc:
+        fault = Fault(f"Error en Edge Neural TTS ({type(exc).__name__}): {str(exc)[:140]}")
+        fault.provider_status = 503
+        raise fault from exc
+
+
+def _resolve_gemini_voice_name(voice_name: str | None = None) -> str:
+    raw = (voice_name or config.GEMINI_TTS_VOICE or "Charon").strip()
+    if "-" in raw:
+        candidate = raw.split("-")[-1].strip()
+        if candidate in {"Charon", "Algenib", "Orus", "Fenrir", "Puck"}:
+            return candidate
+    return raw if raw in {"Charon", "Algenib", "Orus", "Fenrir", "Puck"} else "Charon"
+
+
+async def synthesize_gemini_tts(
+    http: httpx.AsyncClient,
+    text: str,
+    voice_name: str | None = None,
+    *,
+    lang: str = "es",
+) -> bytes:
+    """Sintetiza con Google Gemini Native TTS (voces masculinas Charon/Orus/Fenrir usando GEMINI_API_KEY)."""
+    key = config.GEMINI_API_KEY
+    if not key:
+        raise Fault("Google Gemini TTS requiere GEMINI_API_KEY en .env.")
+    chosen_voice = _resolve_gemini_voice_name(voice_name)
+    style_hint = (
+        "Lee con voz masculina natural, clara y ritmo ágil en español latinoamericano (sin añadir ni quitar palabras):"
+        if lang == "es"
+        else "Read clearly in a natural calm male voice without adding or omitting words:"
+    )
+    payload = {
+        "contents": [{"parts": [{"text": f"{style_hint}\n{text}"}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {"voiceName": chosen_voice}
+                }
+            },
+        },
+    }
+    url = f"{GEMINI_TTS_BASE_URL}/{config.GEMINI_TTS_MODEL}:generateContent"
+    try:
+        response = await http.post(
+            url,
+            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+            json=payload,
+            timeout=max(config.TTS_TIMEOUT, 25.0),
+        )
+    except httpx.TimeoutException as exc:
+        fault = Fault("Google Gemini TTS agotó el tiempo de espera.")
+        fault.provider_status = 504
+        raise fault from exc
+    except httpx.RequestError as exc:
+        fault = Fault("Sin conectividad con Google Gemini TTS.")
+        fault.provider_status = 503
+        raise fault from exc
+
+    if response.status_code != 200:
+        fault = Fault(f"Google Gemini TTS devolvió HTTP {response.status_code}.")
+        fault.provider_status = response.status_code
+        raise fault
+
+    try:
+        data = response.json()
+        part_data = None
+        mime = ""
+        for cand in data.get("candidates") or []:
+            for part in (cand.get("content") or {}).get("parts") or []:
+                inline = part.get("inlineData") or part.get("inline_data")
+                if inline and inline.get("data"):
+                    part_data = base64.b64decode(inline["data"])
+                    mime = str(inline.get("mimeType") or inline.get("mime_type") or "")
+                    break
+            if part_data:
+                break
+        if not part_data:
+            raise ValueError("Respuesta sin bloque de audio")
+        if part_data[:4] == b"RIFF":
+            return part_data
+        sample_rate = 24000
+        if "rate=" in mime:
+            try:
+                sample_rate = int(mime.split("rate=", 1)[1].split(";", 1)[0])
+            except ValueError:
+                sample_rate = 24000
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(part_data)
+        return buf.getvalue()
+    except (ValueError, KeyError, TypeError) as exc:
+        raise Fault("Google Gemini TTS devolvió audio ilegible.") from exc
+
+
 class TTSManager:
     """Orquestador redundante Fish -> Google Cloud TTS -> Piper offline -> OS local."""
 
@@ -163,6 +312,7 @@ class TTSManager:
         self._degraded_until: dict[str, float] = {}
         self._last_errors: dict[str, str] = {}
         self._audio_cache: dict[tuple[str, str, str], dict] = {}
+        self.preferred_edge_voice: str = config.EDGE_TTS_VOICE
         self.preferred_google_voice: str = config.GOOGLE_TTS_VOICE
         self.active_provider: str = config.TTS.kind
         self.manual_provider_override: str | None = None
@@ -172,7 +322,7 @@ class TTSManager:
         return self.manual_provider_override
 
     def set_provider_override(self, provider: str | None) -> str:
-        allowed = {None, "auto", "fish", "openai", "google", "piper", "local", "windows"}
+        allowed = {None, "auto", "edge", "fish", "openai", "google", "gemini", "piper", "local", "windows"}
         if provider not in allowed:
             raise Fault(f"Proveedor TTS no reconocido: {provider}")
         self.manual_provider_override = None if provider in (None, "auto") else provider
@@ -202,27 +352,61 @@ class TTSManager:
     def provider_order(self) -> list[str]:
         if self.manual_provider_override:
             ov = self.manual_provider_override
+            if ov == "edge":
+                return ["edge", "gemini", "piper", "local_os"] if config.TTS_FALLBACK else ["edge"]
             if ov == "fish":
-                return ["fish", "openai", "google", "piper", "local_os"] if config.TTS_FALLBACK else ["fish"]
+                return ["fish", "edge", "openai", "google", "gemini", "piper", "local_os"] if config.TTS_FALLBACK else ["fish"]
             if ov == "openai":
-                return ["openai", "fish", "piper", "local_os"] if config.TTS_FALLBACK else ["openai"]
+                return ["openai", "edge", "fish", "gemini", "piper", "local_os"] if config.TTS_FALLBACK else ["openai"]
             if ov == "google":
-                return ["google", "piper", "local_os"] if config.TTS_FALLBACK else ["google"]
+                return ["google", "edge", "gemini", "piper", "local_os"] if config.TTS_FALLBACK else ["google"]
+            if ov == "gemini":
+                return ["gemini", "edge", "piper", "local_os"] if config.TTS_FALLBACK else ["gemini"]
             if ov == "piper":
                 return ["piper", "local_os"]
             if ov in ("local", "windows"):
                 return ["piper", "local_os"]
+        if config.TTS.kind == "edge":
+            order = ["edge"]
+            if config.TTS_FALLBACK:
+                if config.GEMINI_API_KEY:
+                    order.append("gemini")
+                order.extend(["piper", "local_os"])
+            return order
+        if config.TTS.kind == "gemini":
+            order = ["gemini"]
+            if config.TTS_FALLBACK:
+                if _edge_tts_available()[0]:
+                    order.append("edge")
+                order.extend(["piper", "local_os"])
+            return order
+        if config.TTS.kind == "google":
+            return ["google", "edge", "gemini", "piper", "local_os"] if config.TTS_FALLBACK else ["google"]
+        if config.TTS.kind == "piper":
+            return ["piper", "local_os"]
         if config.TTS.kind == "windows":
-            return ["piper", "windows"]
+            if os.getenv("SERAPH_TTS_PROVIDER", "").strip().lower() == "windows":
+                return ["windows"]
+            order: list[str] = []
+            if _edge_tts_available()[0]:
+                order.append("edge")
+            if config.GOOGLE_TTS_KEY:
+                order.append("google")
+            if config.GEMINI_API_KEY:
+                order.append("gemini")
+            order.extend(["piper", "local_os"])
+            return order
         if config.TTS.kind == "compatible":
             return ["compatible", "piper", "local_os"]
-        # Orden: Fish -> OpenAI TTS (si hay clave) -> Google Cloud TTS (si hay clave) -> Piper offline -> OS local
+        # Orden Fish explícito: preserva compatibilidad con pruebas de redundancia Fish -> Google -> Piper
         order = ["fish"]
         if config.TTS_FALLBACK:
             if config.OPENAI_API_KEY:
                 order.append("openai")
             if config.GOOGLE_TTS_KEY:
                 order.append("google")
+            if config.GEMINI_API_KEY:
+                order.append("gemini")
             order.extend(["piper", "local_os"])
         return order
 
@@ -290,7 +474,7 @@ class TTSManager:
         plain_text, _ = apply_phonetic_adaptation(text, provider="fish", lang=lang)
         plain_text = plain_text or text
 
-        if config.TTS.kind == "windows":
+        if config.TTS.kind == "windows" and not self.manual_provider_override and os.getenv("SERAPH_TTS_PROVIDER", "").strip().lower() == "windows":
             audio = await providers.speech(plain_text)
             yield {"encoding": "file", "provider": "windows", "voice": "os-local", "language": lang, "data": base64.b64encode(audio).decode("ascii")}
             return
@@ -310,8 +494,36 @@ class TTSManager:
                 fallback_used = True
                 continue
 
+            if provider == "edge":
+                edge_ok, _ = _edge_tts_available()
+                if not edge_ok or self._is_degraded("edge"):
+                    continue
+                try:
+                    e_voice = self.preferred_edge_voice
+                    mp3 = await synthesize_edge_tts(plain_text, e_voice, lang=lang)
+                    self._mark_healthy("edge")
+                    self.active_provider = "edge"
+                    pkt = {
+                        "encoding": "file",
+                        "provider": "edge",
+                        "voice": e_voice if lang == "es" else ("en-US-AndrewNeural" if lang == "en" else "fr-FR-HenriNeural"),
+                        "language": lang,
+                        "data": base64.b64encode(mp3).decode("ascii"),
+                    }
+                    if fallback_used:
+                        pkt["fallback_reason"] = first_provider_error
+                    yield pkt
+                    return
+                except Fault as exc:
+                    errors.append(str(exc))
+                    self._mark_degraded("edge", str(exc))
+                    fallback_used = True
+                    first_provider_error = first_provider_error or str(exc)
+                    continue
+
             if provider == "fish":
-                if not config.TTS.key:
+                fish_k = config.TTS.key if config.TTS.kind == "fish" else (os.getenv("FISH_API_KEY") or os.getenv("FISH_AUDIO_API_KEY") or "").strip()
+                if not fish_k:
                     first_provider_error = "Falta FISH_API_KEY en .env."
                     fallback_used = True
                     continue
@@ -389,6 +601,30 @@ class TTSManager:
                 except Fault as exc:
                     errors.append(str(exc))
                     self._mark_degraded("google", str(exc))
+                    continue
+
+            if provider == "gemini":
+                if not config.GEMINI_API_KEY or self._is_degraded("gemini"):
+                    continue
+                try:
+                    gem_voice = _resolve_gemini_voice_name(self.preferred_google_voice)
+                    wav = await synthesize_gemini_tts(providers.http, plain_text, gem_voice, lang=lang)
+                    self._mark_healthy("gemini")
+                    self.active_provider = "gemini"
+                    pkt = {
+                        "encoding": "file",
+                        "provider": "gemini",
+                        "voice": gem_voice,
+                        "language": lang,
+                        "data": base64.b64encode(wav).decode("ascii"),
+                    }
+                    if fallback_used:
+                        pkt["fallback_reason"] = first_provider_error
+                    yield pkt
+                    return
+                except Fault as exc:
+                    errors.append(str(exc))
+                    self._mark_degraded("gemini", str(exc))
                     continue
 
             if provider == "piper":
@@ -483,6 +719,36 @@ class TTSManager:
                 "data": base64.b64encode(wav).decode("ascii"),
             }
 
+        if provider == "edge":
+            chosen = (voice or self.preferred_edge_voice or config.EDGE_TTS_VOICE).strip()
+            mp3 = await synthesize_edge_tts(text, chosen, lang="es")
+            total_ms = round((time.perf_counter() - t0) * 1000, 1)
+            self._mark_healthy("edge")
+            return {
+                "ok": True,
+                "provider": "edge",
+                "voice": chosen,
+                "encoding": "file",
+                "ttfa_ms": total_ms,
+                "total_ms": total_ms,
+                "data": base64.b64encode(mp3).decode("ascii"),
+            }
+
+        if provider == "gemini":
+            chosen = _resolve_gemini_voice_name(voice or self.preferred_google_voice)
+            wav = await synthesize_gemini_tts(providers.http, text, chosen, lang="es")
+            total_ms = round((time.perf_counter() - t0) * 1000, 1)
+            self._mark_healthy("gemini")
+            return {
+                "ok": True,
+                "provider": "gemini",
+                "voice": chosen,
+                "encoding": "file",
+                "ttfa_ms": total_ms,
+                "total_ms": total_ms,
+                "data": base64.b64encode(wav).decode("ascii"),
+            }
+
         if provider == "piper":
             wav = await asyncio.to_thread(_synthesize_piper_wav, text)
             total_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -518,12 +784,13 @@ class TTSManager:
 
         checked_at = datetime.now(timezone.utc).isoformat()
         env_path = config.ROOT / ".env"
+        fish_key = config.TTS.key if config.TTS.kind == "fish" else (os.getenv("FISH_API_KEY") or os.getenv("FISH_AUDIO_API_KEY") or "").strip()
         fish_info = {
             "id": "fish",
             "provider": "fish",
             "priority": 1,
-            "configured": bool(config.TTS.key),
-            "key_configured": bool(config.TTS.key),
+            "configured": bool(fish_key),
+            "key_configured": bool(fish_key),
             "available": False,
             "voice": config.FISH_REFERENCE_ID,
             "reference_id": config.FISH_REFERENCE_ID,
@@ -536,7 +803,7 @@ class TTSManager:
             "status": "unknown",
             "detail": "",
         }
-        if not config.TTS.key:
+        if not fish_key:
             fish_info["status"] = "unconfigured"
             fish_info["detail"] = "Falta FISH_API_KEY en .env."
         elif check_network:
@@ -582,6 +849,54 @@ class TTSManager:
             "detail": google_raw["reason"],
         }
 
+        edge_ok, edge_reason = _edge_tts_available()
+        edge_avail = edge_ok and not self._is_degraded("edge")
+        edge_info = {
+            "id": "edge",
+            "provider": "edge",
+            "priority": 1,
+            "configured": edge_ok,
+            "available": edge_avail,
+            "voice": self.preferred_edge_voice,
+            "voices": list(config.EDGE_TTS_VOICES),
+            "gender": "masculina nativa (es)",
+            "latency_ms": None,
+            "degraded": self._is_degraded("edge"),
+            "last_error": self._last_errors.get("edge", ""),
+            "can_play": edge_avail,
+            "checked_at": checked_at,
+            "status": "ok" if edge_avail else ("degraded" if edge_ok else "unavailable"),
+            "detail": (
+                f"Voz neuronal nativa lista ({self.preferred_edge_voice}, consonantes claras, sin costo ni cuota)."
+                if edge_avail
+                else (self._last_errors.get("edge") or edge_reason)
+            ),
+        }
+
+        gemini_tts_ok = bool(config.GEMINI_API_KEY) and not self._is_degraded("gemini")
+        gemini_voice = _resolve_gemini_voice_name(self.preferred_google_voice)
+        gemini_info = {
+            "id": "gemini",
+            "provider": "gemini",
+            "priority": 2,
+            "configured": bool(config.GEMINI_API_KEY),
+            "available": gemini_tts_ok,
+            "voice": gemini_voice,
+            "model": config.GEMINI_TTS_MODEL,
+            "gender": "masculina (Google Gemini)",
+            "latency_ms": None,
+            "degraded": self._is_degraded("gemini"),
+            "last_error": self._last_errors.get("gemini", ""),
+            "can_play": gemini_tts_ok,
+            "checked_at": checked_at,
+            "status": "ok" if gemini_tts_ok else "unconfigured",
+            "detail": (
+                f"Google Gemini Native TTS listo (voz masculina {gemini_voice}, gratis con GEMINI_API_KEY)."
+                if gemini_tts_ok
+                else "Requiere GEMINI_API_KEY en .env."
+            ),
+        }
+
         piper_ok, piper_reason = _piper_available()
         piper_info = {
             "id": "piper",
@@ -618,8 +933,11 @@ class TTSManager:
         }
 
         active = (
-            "fish" if fish_info["available"]
+            "edge" if (config.TTS.kind == "edge" and edge_info["available"])
+            else "fish" if fish_info["available"]
+            else "edge" if edge_info["available"]
             else "google" if google_info["available"]
+            else "gemini" if gemini_info["available"]
             else "piper" if piper_info["available"]
             else "local" if local_info["available"]
             else "text_only"
@@ -637,8 +955,10 @@ class TTSManager:
             "max_retries": config.TTS_MAX_RETRIES,
             "cooldown_s": config.TTS_COOLDOWN_S,
             "providers": {
+                "edge": edge_info,
                 "fish": fish_info,
                 "google": google_info,
+                "gemini": gemini_info,
                 "piper": piper_info,
                 "local": local_info,
             },

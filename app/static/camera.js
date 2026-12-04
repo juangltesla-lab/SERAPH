@@ -1,125 +1,434 @@
-const el = id => document.getElementById(id);
-const messages = {
-  NotFoundError:"El navegador no encontró una cámara. Conectá una y pulsá Buscar cámaras.",
-  DevicesNotFoundError:"El navegador no encontró una cámara. Conectá una y pulsá Buscar cámaras.",
-  NotAllowedError:"Permiso de cámara denegado. Podés habilitarlo en los permisos del sitio.",
-  SecurityError:"El navegador bloqueó el acceso a la cámara.",
-  NotReadableError:"No se pudo leer la cámara. Revisá si otra aplicación la está usando.",
-  OverconstrainedError:"La cámara elegida ya no está disponible. Elegí otra en la lista.",
-  AbortError:"Se interrumpió la conexión con la cámara."
+const el = (id) => document.getElementById(id);
+
+const ERROR_GUIDANCE = {
+  NotFoundError: {
+    summary: "Sin cámara",
+    message: "No se detectó ninguna cámara conectada en este equipo.",
+    action: "Conecta tu cámara USB o verifica en el Administrador de dispositivos y pulsa «Buscar» en el panel Cámara.",
+  },
+  DevicesNotFoundError: {
+    summary: "Sin cámara",
+    message: "No se encontró ningún dispositivo de vídeo disponible.",
+    action: "Conecta una cámara y pulsa «Buscar» en el panel Cámara.",
+  },
+  NotAllowedError: {
+    summary: "Sin permiso",
+    message: "El navegador denegó el permiso de acceso a la cámara.",
+    action: "Haz clic en el ícono de candado o cámara en la barra de direcciones, elige «Permitir» y pulsa «Encender cámara».",
+  },
+  SecurityError: {
+    summary: "Bloqueada",
+    message: "El navegador bloqueó el acceso a la cámara por política de seguridad.",
+    action: "Abre SERAPH desde http://127.0.0.1:8765 o localhost y autoriza el permiso de cámara.",
+  },
+  NotReadableError: {
+    summary: "Ocupada",
+    message: "La cámara está ocupada por otra aplicación o el controlador no entregó imagen.",
+    action: "Cierra otras apps que usen la cámara (Zoom, Teams, OBS o Cámara de Windows) y pulsa «Encender cámara».",
+  },
+  OverconstrainedError: {
+    summary: "No disponible",
+    message: "La cámara seleccionada ya no está disponible con esa configuración.",
+    action: "Elige «Cámara predeterminada» en el selector de dispositivo y pulsa «Encender cámara».",
+  },
+  AbortError: {
+    summary: "Interrumpida",
+    message: "Se interrumpió la conexión con la cámara.",
+    action: "Vuelve a pulsar «Encender cámara» para reconectarla.",
+  },
 };
 
-export function configureCamera({render,deviceMetric}) {
-  const devices=navigator.mediaDevices, select=el("camera-select"), video=el("video");
-  let stream=null, opening=false, taking=false, edge=448, enumeration=0, access=0;
-  let timer=0, last=null;
-  const sample=document.createElement("canvas");sample.width=48;sample.height=36;
-  const pixels=sample.getContext("2d",{willReadFrequently:true});
-  function summary(text) { if (el("camera-summary")) el("camera-summary").textContent=text; }
+function describeCameraError(err) {
+  const spec = ERROR_GUIDANCE[err?.name];
+  if (spec) return { code: err.name, ...spec };
+  return {
+    code: err?.name || "CameraError",
+    summary: "Error",
+    message: err?.message || "No se pudo abrir la cámara.",
+    action: "Verifica que la cámara esté conectada y libre, y vuelve a pulsar «Encender cámara».",
+  };
+}
+
+export function configureCamera({ render, deviceMetric, onVisionResult }) {
+  const devices = navigator.mediaDevices;
+  const select = el("camera-select");
+  const video = el("video");
+  let stream = null;
+  let opening = false;
+  let taking = false;
+  let edge = 960;
+  let enumeration = 0;
+  let access = 0;
+  let timer = 0;
+  let last = null;
+  let lastError = null;
+  let activeDeviceLabel = "";
+
+  const sample = document.createElement("canvas");
+  sample.width = 48;
+  sample.height = 36;
+  const pixels = sample.getContext("2d", { willReadFrequently: true });
+
+  function updateIndicators(stateKey, summaryLabel, detailText) {
+    if (el("camera-summary")) el("camera-summary").textContent = summaryLabel;
+    const pill = el("pill-camera");
+    const pillTxt = el("pill-camera-text");
+    if (pill && pillTxt) {
+      pill.dataset.status = stateKey;
+      pillTxt.textContent = stateKey === "active" ? "Cámara · Activa" : `Cámara · ${summaryLabel}`;
+      pill.title = detailText || summaryLabel;
+    }
+    const dockBtn = document.querySelector('[data-sheet="camera"]');
+    if (dockBtn) {
+      dockBtn.classList.toggle("cam-active", stateKey === "active");
+      dockBtn.classList.toggle("cam-error", stateKey === "error");
+    }
+  }
 
   function stopTracking() {
-    clearInterval(timer);timer=0;last=null;el("track-marker").hidden=true;
-    el("tracking-status").textContent=el("track").checked?"Seguimiento en espera de vídeo.":"Seguimiento local desactivado.";
+    clearInterval(timer);
+    timer = 0;
+    last = null;
+    if (el("track-marker")) el("track-marker").hidden = true;
+    if (el("tracking-status")) {
+      el("tracking-status").textContent = el("track")?.checked
+        ? "Seguimiento en espera de vídeo."
+        : "Seguimiento local desactivado.";
+    }
   }
+
   function track() {
     const camSheet = el("sheet-camera") || el("panel-camera");
-    if(!stream||video.readyState<2||!video.videoWidth||!pixels||document.hidden||(camSheet && camSheet.hidden)){last=null;el("track-marker").hidden=true;return;}
-    pixels.drawImage(video,0,0,48,36);
-    const rgba=pixels.getImageData(0,0,48,36).data;
-    const gray=new Uint8Array(48*36);
-    let weight=0,xWeighted=0,yWeighted=0,changed=0;
-    for(let i=0;i<gray.length;i++) {
-      gray[i]=(rgba[i*4]+2*rgba[i*4+1]+rgba[i*4+2])>>2;
-      const delta=last?Math.abs(gray[i]-last[i]):0;
-      if(delta>25){weight+=delta;xWeighted+=(i%48+.5)*delta;yWeighted+=(Math.floor(i/48)+.5)*delta;changed++;}
+    if (!stream || video.readyState < 2 || !video.videoWidth || !pixels || document.hidden || (camSheet && camSheet.hidden)) {
+      last = null;
+      if (el("track-marker")) el("track-marker").hidden = true;
+      return;
     }
-    last=gray;
-    const visible=changed>7 && changed<gray.length*.55;
-    const marker=el("track-marker");marker.hidden=!visible;
-    if(!visible)return;
-    const scale=Math.min(video.clientWidth/video.videoWidth,video.clientHeight/video.videoHeight);
-    const w=video.videoWidth*scale,h=video.videoHeight*scale;
-    marker.style.left=((video.clientWidth-w)/2+w*xWeighted/(48*weight))+"px";
-    marker.style.top=((video.clientHeight-h)/2+h*yWeighted/(36*weight))+"px";
-  }
-  function startTracking(){
-    stopTracking();
-    if(stream&&el("track").checked){
-      el("tracking-status").textContent="Movimiento entre fotogramas · cálculo local.";
-      timer=setInterval(track,200);
-    }
-  }
-  function off(message="Apagada") {
-    access++;if(stream){for(const t of stream.getTracks()){t.onended=null;t.stop();}}
-    stream=null;video.srcObject=null;video.hidden=true;el("viewfinder").hidden=false;
-    el("cam-state").textContent=message;el("capture").disabled=true;el("cam").textContent="Encender cámara";stopTracking();
-    summary(message==="Apagada"?"Apagada":message.includes("desconectó")?"Desconectada":message.includes("no encontró")?"Sin cámara":message.includes("denegado")?"Sin permiso":message.includes("Abriendo")?"Abriendo":"Sin vídeo");
-  }
-  async function enumerate(report=false) {
-    if(!devices?.enumerateDevices){el("cam-state").textContent="Este navegador no ofrece acceso a cámaras.";el("cam").disabled=true;return;}
-    const version=++enumeration;
-    try{
-      const found=(await devices.enumerateDevices()).filter(d=>d.kind==="videoinput");
-      if(version!==enumeration)return;
-      const chosen=select.value, trackId=stream?.getVideoTracks()[0]?.getSettings().deviceId;
-      const options=[new Option("Cámara predeterminada","")];
-      found.forEach((device,index)=>{if(device.deviceId)options.push(new Option(device.label||"Cámara "+(index+1),device.deviceId));});
-      select.replaceChildren(...options);
-      if(options.some(o=>o.value===chosen)) select.value=chosen;
-      if(trackId && options.some(o=>o.value===trackId))select.value=trackId;
-      if(stream && trackId && found.some(d=>d.deviceId) && !found.some(d=>d.deviceId===trackId))off("La cámara se desconectó.");
-      else if(report&&!stream&&!opening){
-        el("cam-state").textContent=found.length ? "Cámara disponible · apagada" : "Sin cámaras visibles. Conectá una cámara o revisá los permisos.";
+    pixels.drawImage(video, 0, 0, 48, 36);
+    const rgba = pixels.getImageData(0, 0, 48, 36).data;
+    const gray = new Uint8Array(48 * 36);
+    let weight = 0, xWeighted = 0, yWeighted = 0, changed = 0;
+    for (let i = 0; i < gray.length; i++) {
+      gray[i] = (rgba[i * 4] + 2 * rgba[i * 4 + 1] + rgba[i * 4 + 2]) >> 2;
+      const delta = last ? Math.abs(gray[i] - last[i]) : 0;
+      if (delta > 25) {
+        weight += delta;
+        xWeighted += ((i % 48) + 0.5) * delta;
+        yWeighted += (Math.floor(i / 48) + 0.5) * delta;
+        changed++;
       }
-    } catch {if(report&&!stream)el("cam-state").textContent="No se pudo consultar la lista de cámaras. Revisá los permisos del navegador.";}
+    }
+    last = gray;
+    const visible = changed > 7 && changed < gray.length * 0.55;
+    const marker = el("track-marker");
+    if (!marker) return;
+    marker.hidden = !visible;
+    if (!visible) return;
+    const scale = Math.min(video.clientWidth / video.videoWidth, video.clientHeight / video.videoHeight);
+    const w = video.videoWidth * scale;
+    const h = video.videoHeight * scale;
+    marker.style.left = (video.clientWidth - w) / 2 + (w * xWeighted) / (48 * weight) + "px";
+    marker.style.top = (video.clientHeight - h) / 2 + (h * yWeighted) / (36 * weight) + "px";
   }
+
+  function startTracking() {
+    stopTracking();
+    if (stream && el("track")?.checked) {
+      el("tracking-status").textContent = "Movimiento entre fotogramas · cálculo local.";
+      timer = setInterval(track, 200);
+    }
+  }
+
+  function off(message = "Apagada", errorSpec = null) {
+    access++;
+    if (stream) {
+      for (const t of stream.getTracks()) {
+        t.onended = null;
+        t.stop();
+      }
+    }
+    stream = null;
+    activeDeviceLabel = "";
+    lastError = errorSpec;
+    video.srcObject = null;
+    video.hidden = true;
+    if (el("viewfinder")) el("viewfinder").hidden = false;
+    el("cam-state").textContent = errorSpec ? `${errorSpec.message} ${errorSpec.action}` : message;
+    el("capture").disabled = true;
+    el("cam").textContent = "Encender cámara";
+    stopTracking();
+    if (errorSpec) {
+      updateIndicators("error", errorSpec.summary, `${errorSpec.message} ${errorSpec.action}`);
+    } else if (message.includes("Abriendo")) {
+      updateIndicators("opening", "Abriendo…", message);
+    } else {
+      updateIndicators("off", "Apagada", "Cámara apagada. Pulsa «Cámara» para encenderla.");
+    }
+  }
+
+  async function enumerate(report = false) {
+    if (!devices?.enumerateDevices) {
+      off("Este navegador no ofrece acceso a cámaras.", {
+        code: "Unsupported",
+        summary: "Sin soporte",
+        message: "Este navegador no ofrece acceso a cámaras.",
+        action: "Abre SERAPH en Chrome o Edge en http://127.0.0.1:8765.",
+      });
+      el("cam").disabled = true;
+      return;
+    }
+    const version = ++enumeration;
+    try {
+      const found = (await devices.enumerateDevices()).filter((d) => d.kind === "videoinput");
+      if (version !== enumeration) return;
+      const chosen = select.value;
+      const track = stream?.getVideoTracks()[0];
+      const trackId = track?.getSettings?.().deviceId;
+      if (track?.label) activeDeviceLabel = track.label;
+      const options = [new Option("Cámara predeterminada", "")];
+      found.forEach((device, index) => {
+        if (device.deviceId) options.push(new Option(device.label || "Cámara " + (index + 1), device.deviceId));
+      });
+      select.replaceChildren(...options);
+      if (options.some((o) => o.value === chosen)) select.value = chosen;
+      if (trackId && options.some((o) => o.value === trackId)) select.value = trackId;
+      if (stream && trackId && found.some((d) => d.deviceId) && !found.some((d) => d.deviceId === trackId)) {
+        off("La cámara se desconectó.", {
+          code: "Disconnected",
+          summary: "Desconectada",
+          message: "La cámara se desconectó mientras estaba en uso.",
+          action: "Reconecta el cable USB, pulsa «Buscar» y luego «Encender cámara».",
+        });
+      } else if (report && !stream && !opening) {
+        if (found.length) {
+          el("cam-state").textContent = `${found.length} cámara(s) disponible(s) · apagada`;
+        } else {
+          el("cam-state").textContent = "Sin cámaras visibles. Conecta una cámara o revisa los permisos.";
+        }
+      }
+    } catch {
+      if (report && !stream) el("cam-state").textContent = "No se pudo consultar la lista de cámaras. Revisa los permisos del navegador.";
+    }
+  }
+
   async function open() {
-    if(opening)return;
-    const started=performance.now();opening=true;el("cam").disabled=select.disabled=true;
+    if (opening) return false;
+    const started = performance.now();
+    opening = true;
+    el("cam").disabled = select.disabled = true;
     off("Abriendo cámara…");
-    const version=access;
+    const version = access;
     try {
-      const constraints={width:{ideal:960},height:{ideal:720}};
-      if(select.value)constraints.deviceId={exact:select.value};
-      const acquired=await devices.getUserMedia({audio:false,video:constraints});
-      if(version!==access){acquired.getTracks().forEach(t=>t.stop());return;}
-      stream=acquired;video.srcObject=stream;
-      stream.getVideoTracks()[0].onended=()=>{off("La cámara se desconectó.");enumerate();};
+      const constraints = { width: { ideal: 1280 }, height: { ideal: 720 } };
+      if (select.value) constraints.deviceId = { exact: select.value };
+      const acquired = await devices.getUserMedia({ audio: false, video: constraints });
+      if (version !== access) {
+        acquired.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+      stream = acquired;
+      video.srcObject = stream;
+      const vTrack = stream.getVideoTracks()[0];
+      activeDeviceLabel = vTrack?.label || "Cámara activa";
+      vTrack.onended = () => {
+        off("La cámara se desconectó.", {
+          code: "Disconnected",
+          summary: "Desconectada",
+          message: "La cámara se desconectó.",
+          action: "Reconecta la cámara y pulsa «Encender cámara».",
+        });
+        void enumerate();
+      };
       await video.play();
-      if(version!==access)return;
-      if(!video.videoWidth||!video.videoHeight)throw new DOMException("Sin fotograma","NotReadableError");
-      video.hidden=false;el("viewfinder").hidden=true;el("cam-state").textContent="Vista previa activa";el("cam").textContent="Apagar cámara";
-      summary("Activa");
-      el("capture").disabled=taking;startTracking();deviceMetric("apertura_camara",started);await enumerate();
-    } catch(error) {
-      if(version===access){deviceMetric("apertura_camara",started,error);off(messages[error.name]||"No se pudo abrir la cámara.");await enumerate();}
-    } finally {opening=false;el("cam").disabled=select.disabled=false;}
+      // Esperar brevemente hasta que llegue al menos un fotograma real con dimensiones válidas
+      for (let i = 0; i < 20 && (!video.videoWidth || video.readyState < 2); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (version !== access) return false;
+      if (!video.videoWidth || !video.videoHeight) {
+        throw new DOMException("La cámara se abrió pero no entregó ningún fotograma de vídeo.", "NotReadableError");
+      }
+      lastError = null;
+      video.hidden = false;
+      if (el("viewfinder")) el("viewfinder").hidden = true;
+      el("cam-state").textContent = `Activa · ${activeDeviceLabel} (${video.videoWidth}×${video.videoHeight})`;
+      el("cam").textContent = "Apagar cámara";
+      updateIndicators("active", "Activa", `Cámara activa: ${activeDeviceLabel} (${video.videoWidth}×${video.videoHeight})`);
+      el("capture").disabled = taking;
+      startTracking();
+      deviceMetric("apertura_camara", started);
+      await enumerate();
+      return true;
+    } catch (error) {
+      if (version === access) {
+        deviceMetric("apertura_camara", started, error);
+        const spec = describeCameraError(error);
+        off(spec.message, spec);
+        await enumerate();
+      }
+      return false;
+    } finally {
+      opening = false;
+      el("cam").disabled = select.disabled = false;
+    }
   }
-  el("cam").onclick=()=>{if(stream)off();else open();};
-  select.onchange=()=>{if(stream)open();};
-  el("refresh-cameras").onclick=()=>enumerate(true);
-  devices?.addEventListener("devicechange",()=>enumerate(true));
-  el("track").onchange=startTracking;
-  el("photo-form").onsubmit=async e=>{
-    e.preventDefault();if(!stream||taking||video.readyState<2)return;
-    taking=true;el("capture").disabled=true;const panel=el("vision"),started=performance.now();
-    panel.hidden=false;panel.textContent="Analizando captura…";
+
+  async function captureFreshFrame() {
+    if (!stream || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+      const opened = await open();
+      if (!opened || !stream || video.readyState < 2 || !video.videoWidth) {
+        const err = lastError || {
+          code: "CameraOff",
+          summary: "Apagada",
+          message: "La cámara no está activa en este momento.",
+          action: "Abre el panel «Cámara» en la barra inferior y pulsa «Encender cámara».",
+        };
+        return { ok: false, ...err };
+      }
+      // Dar 150 ms tras apertura para que el auto-exposición estabilice el primer fotograma real
+      await new Promise((r) => setTimeout(r, 150));
+    }
+
+    const started = performance.now();
+    const frame = document.createElement("canvas");
+    const scale = Math.min(1, edge / Math.max(video.videoWidth, video.videoHeight));
+    frame.width = Math.max(1, Math.round(video.videoWidth * scale));
+    frame.height = Math.max(1, Math.round(video.videoHeight * scale));
+    const ctx2d = frame.getContext("2d", { willReadFrequently: true });
+    ctx2d.drawImage(video, 0, 0, frame.width, frame.height);
+
+    // Comprobar que el fotograma no esté completamente negro o sin señal
+    const probeW = 32, probeH = 24;
+    const pCanvas = document.createElement("canvas");
+    pCanvas.width = probeW;
+    pCanvas.height = probeH;
+    const pCtx = pCanvas.getContext("2d", { willReadFrequently: true });
+    pCtx.drawImage(frame, 0, 0, probeW, probeH);
+    const data = pCtx.getImageData(0, 0, probeW, probeH).data;
+    let sum = 0, sumSq = 0;
+    const totalPx = probeW * probeH;
+    for (let i = 0; i < totalPx; i++) {
+      const y = (data[i * 4] + 2 * data[i * 4 + 1] + data[i * 4 + 2]) * 0.25;
+      sum += y;
+      sumSq += y * y;
+    }
+    const mean = sum / totalPx;
+    const std = Math.sqrt(Math.max(0, sumSq / totalPx - mean * mean));
+    if (mean < 4 && std < 2) {
+      return {
+        ok: false,
+        code: "InvalidFrame",
+        summary: "Imagen negra",
+        message: "La cámara está abierta, pero la imagen capturada salió completamente negra.",
+        action: "Revisa si tiene tapa física, mejora la iluminación o selecciona otra cámara en el panel «Cámara».",
+      };
+    }
+
+    const blob = await new Promise((resolve) => frame.toBlob(resolve, "image/jpeg", 0.86));
+    if (!blob || blob.size < 256) {
+      return {
+        ok: false,
+        code: "InvalidFrame",
+        summary: "Sin imagen",
+        message: "No se pudo codificar una captura JPEG válida desde la cámara.",
+        action: "Vuelve a encender la cámara o prueba con otro dispositivo en la lista.",
+      };
+    }
+    deviceMetric("captura_navegador", started);
+    return {
+      ok: true,
+      blob,
+      width: frame.width,
+      height: frame.height,
+      deviceLabel: activeDeviceLabel,
+      capturedAt: Date.now(),
+    };
+  }
+
+  async function analyzeLiveQuestion(question, { speak = true } = {}) {
+    if (taking) {
+      return { ok: false, code: "Busy", message: "Ya estoy analizando una captura.", action: "Espera un segundo y vuelve a preguntar." };
+    }
+    taking = true;
+    el("capture").disabled = true;
+    const panel = el("vision");
+    if (panel) {
+      panel.hidden = false;
+      panel.textContent = "Capturando fotograma actual y analizando…";
+    }
     try {
-      const frame=document.createElement("canvas"), scale=Math.min(1,edge/Math.max(video.videoWidth,video.videoHeight));
-      frame.width=Math.round(video.videoWidth*scale);frame.height=Math.round(video.videoHeight*scale);
-      frame.getContext("2d").drawImage(video,0,0,frame.width,frame.height);
-      const blob=await new Promise(resolve=>frame.toBlob(resolve,"image/jpeg",.84));
-      if(!blob)throw Error("No se pudo obtener un JPEG.");
-      deviceMetric("captura_navegador",started);
-      const form=new FormData();form.set("image",blob,"captura.jpg");form.set("question",el("visual-question").value);
-      const response=await fetch("/api/vision",{method:"POST",body:form}); const result=await response.json();
-      if(!response.ok)throw Error(typeof result.detail==="string"?result.detail:"Falló el análisis visual.");
-      panel.replaceChildren();render(panel,result);
-    }catch(error){panel.textContent="Error de captura. "+error.message;}
-    finally{taking=false;el("capture").disabled=!stream;}
+      const snap = await captureFreshFrame();
+      if (!snap.ok) {
+        const fullErr = `${snap.message} ${snap.action}`;
+        if (panel) panel.textContent = fullErr;
+        return { ok: false, ...snap, fullMessage: fullErr };
+      }
+      const form = new FormData();
+      form.set("image", snap.blob, `captura_${snap.capturedAt}.jpg`);
+      form.set("question", (question || "¿Qué ves ahora?").trim());
+      form.set("speak", speak ? "true" : "false");
+      const response = await fetch("/api/vision", { method: "POST", body: form, cache: "no-store" });
+      const result = await response.json();
+      if (!response.ok) {
+        const detail = typeof result.detail === "string" ? result.detail : "Falló el análisis visual en el servidor.";
+        throw Error(detail);
+      }
+      if (panel) {
+        panel.replaceChildren();
+        render(panel, result);
+      }
+      if (onVisionResult) onVisionResult(result, snap);
+      return { ok: true, result, snap };
+    } catch (error) {
+      const msg = error?.message || "No se pudo completar el análisis visual.";
+      if (panel) panel.textContent = "Error visual: " + msg;
+      return {
+        ok: false,
+        code: "VisionApiError",
+        message: msg,
+        action: "Revisa que el servidor y la clave de Gemini estén activos e inténtalo de nuevo.",
+        fullMessage: `${msg} Revisa que el servidor y la clave de Gemini estén activos e inténtalo de nuevo.`,
+      };
+    } finally {
+      taking = false;
+      el("capture").disabled = !stream;
+    }
+  }
+
+  el("cam").onclick = () => {
+    if (stream) off();
+    else void open();
   };
-  if(devices?.getUserMedia)open();
-  else enumerate(true);
-  window.addEventListener("pagehide",()=>off());
-  return {setEdge(value){if(Number.isInteger(value)&&value>0)edge=value;}};
+  select.onchange = () => {
+    if (stream) void open();
+  };
+  el("refresh-cameras").onclick = () => void enumerate(true);
+  devices?.addEventListener("devicechange", () => void enumerate(true));
+  el("track").onchange = startTracking;
+  el("photo-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const q = el("visual-question").value.trim() || "¿Qué ves ahora?";
+    const speak = Boolean(el("read")?.checked);
+    await analyzeLiveQuestion(q, { speak });
+  };
+
+  if (devices?.getUserMedia) void open();
+  else void enumerate(true);
+  window.addEventListener("pagehide", () => off());
+
+  return {
+    setEdge(value) {
+      if (Number.isInteger(value) && value > 0) edge = value;
+    },
+    isActive: () => Boolean(stream && video.readyState >= 2 && video.videoWidth > 0),
+    getStatus: () => ({
+      active: Boolean(stream && video.readyState >= 2 && video.videoWidth > 0),
+      deviceLabel: activeDeviceLabel,
+      error: lastError,
+    }),
+    open,
+    off,
+    captureFreshFrame,
+    analyzeLiveQuestion,
+  };
 }

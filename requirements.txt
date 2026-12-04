@@ -13,6 +13,7 @@ numpy==2.5.5
 astropy==8.0.3
 pint==0.26.2
 piper-tts==1.8.0
+edge-tts==7.4.2
 google-genai==3.6.1
 mujoco==3.3.7
 pyserial==3.5

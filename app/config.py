@@ -36,9 +36,20 @@ def endpoint(stage: str, default: str, model: str) -> Endpoint:
     kind = os.getenv(prefix + "PROVIDER", default).strip().lower()
     allowed = {default, "compatible"}
     if stage == "TTS":
-        allowed.add("windows")
+        allowed.update({"windows", "edge", "gemini", "google", "piper"})
+    if stage == "STT":
+        allowed.update({"gemini", "auto", "whisper", "vosk"})
     if kind not in allowed:
         raise ValueError(f"Proveedor desconocido en {prefix}PROVIDER")
+    if stage == "TTS" and kind == "edge":
+        return Endpoint("edge", "edge-tts", os.getenv("SERAPH_EDGE_TTS_VOICE", "es-CL-LorenzoNeural").strip() or "es-CL-LorenzoNeural", "")
+    if stage == "TTS" and kind == "gemini":
+        g_key = os.getenv("GEMINI_API_KEY", "").strip()
+        return Endpoint("gemini", "https://generativelanguage.googleapis.com/v1beta", os.getenv("SERAPH_GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts").strip() or "gemini-2.5-flash-preview-tts", g_key)
+    if stage == "TTS" and kind in {"google", "piper"}:
+        return Endpoint(kind, "", "", "")
+    if stage == "STT" and kind in {"gemini", "auto", "whisper", "vosk"}:
+        return Endpoint(kind, "", os.getenv("SERAPH_GEMINI_STT_MODEL", "gemini-3.1-flash-lite").strip() if kind in {"gemini", "auto"} else model, os.getenv("GEMINI_API_KEY", "").strip() if kind in {"gemini", "auto"} else "")
     if stage == "TTS" and kind == "fish":
         key = (os.getenv("FISH_API_KEY") or os.getenv("FISH_AUDIO_API_KEY") or "").strip()
         if not key and os.name == "nt":
@@ -65,7 +76,7 @@ VISION = endpoint("VISION", "local", "gpt-4.1-mini")
 CAMERA_EDGE = int(os.getenv("SERAPH_CAMERA_EDGE") or (448 if VISION.kind == "local" else 960))
 if not 224 <= CAMERA_EDGE <= 1920:
     raise ValueError("SERAPH_CAMERA_EDGE admite valores entre 224 y 1920.")
-STT = endpoint("STT", "vosk", "gpt-transcribe")
+STT = endpoint("STT", "auto", "gemini-3.1-flash-lite")
 FISH_REFERENCE_ID = os.getenv("FISH_REFERENCE_ID", "04d7593e072941f4bae365ab23eb911a").strip()
 FISH_MODEL = os.getenv("FISH_MODEL", "s2.1-pro-free").strip()
 TTS_REQUESTED = os.getenv("SERAPH_TTS_PROVIDER", "fish").strip().lower()
@@ -102,8 +113,41 @@ GOOGLE_TTS_VOICE = os.getenv("SERAPH_GOOGLE_TTS_VOICE", "es-US-Chirp3-HD-Charon"
 if GOOGLE_TTS_VOICE not in {v["id"] for v in GOOGLE_TTS_VOICES}:
     GOOGLE_TTS_VOICE = "es-US-Chirp3-HD-Charon"
 
-# Piper TTS offline (voz masculina latinoamericana para Windows y Raspberry Pi 5)
-PIPER_VOICE_PATH = Path(os.getenv("SERAPH_PIPER_VOICE") or HOME / "models" / "piper" / "es_MX-ald-medium.onnx")
+# Voz neuronal nativa en español (Microsoft Edge Read Aloud: gratuita, sin cuota ni API key, consonantes claras)
+EDGE_TTS_VOICES = (
+    {"id": "es-CL-LorenzoNeural", "label": "Lorenzo (es-CL, masculina profunda, dicción nítida — recomendada)", "language": "es-CL", "recommended": True},
+    {"id": "es-ES-AlvaroNeural", "label": "Álvaro (es-ES, masculina firme, consonantes muy claras)", "language": "es-ES", "recommended": False},
+    {"id": "es-CO-GonzaloNeural", "label": "Gonzalo (es-CO, masculina colombiana)", "language": "es-CO", "recommended": False},
+    {"id": "es-US-AlonsoNeural", "label": "Alonso (es-US, masculina neutra profunda)", "language": "es-US", "recommended": False},
+    {"id": "es-AR-TomasNeural", "label": "Tomás (es-AR, masculina clara)", "language": "es-AR", "recommended": False},
+)
+EDGE_TTS_VOICE = os.getenv("SERAPH_EDGE_TTS_VOICE", "es-CL-LorenzoNeural").strip() or "es-CL-LorenzoNeural"
+if EDGE_TTS_VOICE not in {v["id"] for v in EDGE_TTS_VOICES}:
+    EDGE_TTS_VOICE = "es-CL-LorenzoNeural"
+EDGE_TTS_RATE = os.getenv("SERAPH_EDGE_TTS_RATE", "+0%").strip() or "+0%"
+EDGE_TTS_VOLUME = os.getenv("SERAPH_EDGE_TTS_VOLUME", "+20%").strip() or "+20%"
+
+# Google Gemini Native TTS (voces masculinas gratuitas con tu misma GEMINI_API_KEY: Charon, Orus, Fenrir, Algenib)
+GEMINI_TTS_MODEL = os.getenv("SERAPH_GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts").strip() or "gemini-2.5-flash-preview-tts"
+GEMINI_TTS_VOICE = os.getenv("SERAPH_GEMINI_TTS_VOICE", "Charon").strip() or "Charon"
+
+# Piper TTS offline (prefiere es_ES-davefx-medium por dicción más limpia si está disponible, con respaldo es_MX-ald-medium)
+_default_piper_davefx = HOME / "models" / "piper" / "es_ES-davefx-medium.onnx"
+_default_piper_ald = HOME / "models" / "piper" / "es_MX-ald-medium.onnx"
+PIPER_VOICE_PATH = Path(
+    os.getenv("SERAPH_PIPER_VOICE")
+    or (_default_piper_davefx if _default_piper_davefx.is_file() else _default_piper_ald)
+)
+
+# Whisper local (whisper-server.exe + ggml-base.bin) como respaldo offline cuando no hay red o en modo privado
+WHISPER_DIR = Path(os.getenv("SERAPH_WHISPER_DIR") or HOME / "models" / "whisper")
+WHISPER_SERVER_PORT = int(os.getenv("SERAPH_WHISPER_PORT", "8772"))
+GEMINI_STT_MODEL = os.getenv("SERAPH_GEMINI_STT_MODEL", "gemini-3.1-flash-lite").strip() or "gemini-3.1-flash-lite"
+GEMINI_STT_FALLBACK_MODELS = (
+    GEMINI_STT_MODEL,
+    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+)
 
 ENABLE_VISION = _env_bool("SERAPH_ENABLE_VISION", True)
 ENABLE_VOICE_INPUT = _env_bool("SERAPH_ENABLE_VOICE_INPUT", True)

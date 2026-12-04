@@ -179,7 +179,7 @@ def _clean_sre_spanish(sre_text: str, raw_latex: str = "") -> str:
     # 1. Contexto específico de notaciones mal leídas literalmente por SRE ClearSpeak ES:
     #    - Operador d'Alembertiano (\Box / \dalembert): SRE dice "cuadrado phi"
     if re.search(r"\\(?:Box|square|dalembert|dAlembert)\b", lat):
-        s = re.sub(r"\bcuadrado\b", "operador de Alembert de", s, count=2)
+        s = re.sub(r"(?<!\bal\s)\bcuadrado\b", "operador de Alembert de", s, count=2)
     #    - Equilibrio químico reversible (\rightleftharpoons): SRE dice "arpón derecho arriba de arpón izquierdo"
     s = re.sub(r"\barp[oó]n\s+derecho\s+arriba\s+de\s+arp[oó]n\s+izquierdo\b", "en equilibrio reversible con", s, flags=re.I)
     s = re.sub(r"\bflecha\s+(?:hacia\s+la\s+)?derecha\b", "produce" if re.search(r"\\mathrm\{[A-Z][a-z]?\d", lat) else "tiende a", s, flags=re.I)
@@ -244,6 +244,7 @@ def _clean_sre_spanish(sre_text: str, raw_latex: str = "") -> str:
     s = re.sub(r"\b(?:finalizar\s+)+ra[ií]z\s+cuadrada\b", "", s, flags=re.I)
     s = re.sub(r"\b(?:empezar\s+)+ra[ií]z\b", "la raíz", s, flags=re.I)
     s = re.sub(r"\b(?:finalizar\s+)+ra[ií]z\b", "", s, flags=re.I)
+    s = re.sub(r"\b(?:empezar\s+)+valor\s+absoluto\s+(.+?)\s+(?:finalizar\s+)+valor\s+absoluto\b", r"valor absoluto de \1", s, flags=re.I)
     s = re.sub(r"\bentre\s+entre\b", "entre", s, flags=re.I)
     s = re.sub(r"\bl[ií]nea\s+base\b", ",", s, flags=re.I)
     s = re.sub(r"\bfinalizar\s+[ií]ndices\b", ",", s, flags=re.I)
