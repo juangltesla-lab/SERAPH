@@ -999,11 +999,47 @@ class MathSceneRequest(BaseModel):
 
 @app.post("/api/math-studio/scene")
 async def build_math_studio_scene(req: MathSceneRequest):
+    from .cognitive.math_scene_dsl import (
+        build_dynamic_binomial_square_scene,
+        build_dynamic_cartesian_scene,
+        build_dynamic_number_line_scene,
+        build_dynamic_pythagoras_scene,
+    )
+
     t0 = time.perf_counter()
-    res = await asyncio.to_thread(math_scene_registry.build_scene, req.scene_id, req.parameters, step=req.step)
+    sid = req.scene_id.strip()
+    p = req.parameters or {}
+    if sid == "number_line_integers":
+        res = await asyncio.to_thread(
+            build_dynamic_number_line_scene,
+            start=p.get("a", 0),
+            displacements=[p.get("b", 4)],
+            domain=(-10.0, 10.0),
+            show_distance=True,
+        )
+    elif sid == "binomial_square":
+        res = await asyncio.to_thread(
+            build_dynamic_binomial_square_scene,
+            a=p.get("a", 4),
+            b=p.get("b", 3),
+        )
+    elif sid == "pythagorean_rearrangement":
+        res = await asyncio.to_thread(
+            build_dynamic_pythagoras_scene,
+            a=p.get("a", 3),
+            b=p.get("b", 4),
+        )
+    elif sid == "cartesian_plane":
+        res = await asyncio.to_thread(
+            build_dynamic_cartesian_scene,
+            kind=str(p.get("kind") or "vectors_sum"),
+            params=p or {"ux": 3, "uy": 2, "vx": -1, "vy": 4},
+        )
+    else:
+        res = await asyncio.to_thread(math_scene_registry.build_scene, sid, p, step=req.step)
     ms = round((time.perf_counter() - t0) * 1000.0, 2)
     res["compute_ms"] = ms
-    record("math_studio", "math_studio_scene", ms, "ok" if res.get("ok") else "error", req.scene_id)
+    record("math_studio", "math_studio_scene", ms, "ok" if res.get("ok") else "error", sid)
     return res
 
 
@@ -1039,13 +1075,19 @@ class MathDslMutateRequest(BaseModel):
 
 @app.post("/api/math-studio/mutate")
 async def mutate_math_studio_dsl(req: MathDslMutateRequest):
-    from .cognitive.math_scene_dsl import mutate_active_dsl_scene
+    from .cognitive.math_scene_dsl import apply_direct_dsl_parameters, mutate_active_dsl_scene
 
     t0 = time.perf_counter()
     instr = req.instruction.strip()
-    if not instr and req.param_name:
-        instr = f"cambia {req.param_name} por {req.param_value} sin reiniciar"
-    mut = await asyncio.to_thread(mutate_active_dsl_scene, req.scene, instr)
+    mut = None
+    if not instr and req.parameters and not req.param_name:
+        mut = await asyncio.to_thread(apply_direct_dsl_parameters, req.scene, req.parameters)
+    if mut is None:
+        if not instr and req.param_name:
+            instr = f"cambia {req.param_name} por {req.param_value} sin reiniciar"
+        mut = await asyncio.to_thread(mutate_active_dsl_scene, req.scene, instr)
+    if mut is None and req.parameters:
+        mut = await asyncio.to_thread(apply_direct_dsl_parameters, req.scene, req.parameters)
     ms = round((time.perf_counter() - t0) * 1000.0, 2)
     if mut is None:
         return {"ok": False, "error": "No se pudo mutar la escena activa con esos parámetros.", "compute_ms": ms}

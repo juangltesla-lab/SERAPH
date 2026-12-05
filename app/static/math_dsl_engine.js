@@ -475,20 +475,75 @@ export function createMathDslEngine(canvas, { onTimeUpdate, onMarkerChange, onCo
           ctx.fillText(obj.label, map.toX(mid[0]), map.toY(mid[1] * 0.45));
         }
       } else if (obj.type === "polygon" && Array.isArray(obj.points) && obj.points.length >= 3) {
+        const ptsPx = obj.points.map((p) => [map.toX(p[0]), map.toY(p[1])]);
+        const n = ptsPx.length;
+        const cx = ptsPx.reduce((a, p) => a + p[0], 0) / n;
+        const cy = ptsPx.reduce((a, p) => a + p[1], 0) / n;
+        const k = clamp(prog, 0, 1) * (obj._scale || 1);
+        const scaled = ptsPx.map(([x, y]) => [cx + (x - cx) * k, cy + (y - cy) * k]);
         ctx.fillStyle = obj.fill || "rgba(244,196,107,0.22)";
-        ctx.strokeStyle = obj.stroke || "#f4c46b";
-        ctx.lineWidth = Number(obj.width) || 2.4;
-        const n = obj.points.length;
+        ctx.strokeStyle = hi > 0.05 ? "#ffffff" : (obj.stroke || "#f4c46b");
+        ctx.lineWidth = (Number(obj.width) || 2.4) + hi * 2.2;
         ctx.beginPath();
         for (let i = 0; i < n; i++) {
-          const sx = map.toX(obj.points[i][0]), sy = map.toY(obj.points[i][1]);
-          if (i === 0) ctx.moveTo(sx, sy);
-          else ctx.lineTo(sx, sy);
+          if (i === 0) ctx.moveTo(scaled[i][0], scaled[i][1]);
+          else ctx.lineTo(scaled[i][0], scaled[i][1]);
         }
         ctx.closePath();
-        ctx.globalAlpha *= prog;
         ctx.fill();
+        // Cuadrícula interna opcional para cuadrados de Pitágoras (4 vértices + grid_n)
+        const gn = Math.round(Number(obj.grid_n) || 0);
+        if (n === 4 && gn >= 2 && gn <= 12 && prog > 0.55) {
+          ctx.save();
+          ctx.strokeStyle = obj.stroke || "#4df3e3";
+          ctx.globalAlpha *= 0.24 * clamp((prog - 0.55) / 0.45, 0, 1);
+          ctx.lineWidth = 1.0;
+          const [p0, p1, p2, p3] = scaled;
+          for (let g = 1; g < gn; g++) {
+            const f = g / gn;
+            ctx.beginPath();
+            ctx.moveTo(lerp(p0[0], p1[0], f), lerp(p0[1], p1[1], f));
+            ctx.lineTo(lerp(p3[0], p2[0], f), lerp(p3[1], p2[1], f));
+            ctx.moveTo(lerp(p0[0], p3[0], f), lerp(p0[1], p3[1], f));
+            ctx.lineTo(lerp(p1[0], p2[0], f), lerp(p1[1], p2[1], f));
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
         ctx.stroke();
+        if (hi > 0.05) {
+          ctx.save();
+          ctx.globalAlpha = 0.24 * hi;
+          ctx.strokeStyle = obj.stroke || "#f4c46b";
+          ctx.lineWidth = (Number(obj.width) || 2.4) + 7 * hi;
+          ctx.stroke();
+          ctx.restore();
+        }
+        if (obj.label && prog > 0.45) {
+          const spanPx = Math.hypot(scaled[1][0] - scaled[0][0], scaled[1][1] - scaled[0][1]);
+          const maxTxtW = Math.max(24, spanPx * 0.92);
+          const fontPx = Math.max(11, Math.min(18, Math.round(spanPx * 0.18)));
+          if (gn >= 2) {
+            const pillW = Math.min(spanPx * 0.9, Math.max(44, maxTxtW * 0.86));
+            const pillH = obj.sub_label ? 34 : 20;
+            ctx.save();
+            ctx.fillStyle = "rgba(6, 17, 25, 0.76)";
+            ctx.beginPath();
+            ctx.roundRect(cx - pillW * 0.5, cy - pillH * 0.5, pillW, pillH, 6);
+            ctx.fill();
+            ctx.restore();
+          }
+          ctx.fillStyle = "#f4fdfc";
+          ctx.font = `700 ${fontPx}px 'JetBrains Mono', monospace`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(obj.label, cx, obj.sub_label ? cy - 7 : cy, maxTxtW);
+          if (obj.sub_label) {
+            ctx.fillStyle = "#c5e4e9";
+            ctx.font = "500 11px system-ui, sans-serif";
+            ctx.fillText(obj.sub_label, cx, cy + 9, maxTxtW);
+          }
+        }
       } else if (obj.type === "circle") {
         const cx = map.toX(Number(obj.cx) || 0);
         const cy = map.toY(Number(obj.cy) || 0);

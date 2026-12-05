@@ -929,8 +929,150 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice, onAu
 
   function rebuildParamControls(scene) {
     paramsRow.replaceChildren();
-    const schema = scene?.parameters_schema || scene?.parameter_defs || [];
     const vals = scene?.parameters || {};
+    const sid = String(scene?.scene_id || "");
+
+    // 1. Editor manual directo para Recta Numérica (Inicio, Desplazamientos +4, -6, Rango, |x|)
+    if (scene?.engine === "dsl_continuous" && sid === "dynamic_number_line") {
+      paramsRow.hidden = false;
+      const form = el("form", undefined, "ms-manual-form");
+      form.id = "ms-manual-nl-form";
+      const dom = Array.isArray(vals.domain) && vals.domain.length === 2 ? vals.domain : [-10, 10];
+      const dispsStr = (vals.displacements || []).map((d) => (String(d).startsWith("-") ? String(d) : `+${d}`)).join(", ");
+
+      const makeField = (lbl, id, val, cls = "ms-num-input", placeholder = "") => {
+        const w = el("label", undefined, "ms-manual-field");
+        w.append(el("span", lbl));
+        const inp = document.createElement("input");
+        inp.id = id;
+        inp.type = "text";
+        inp.className = cls;
+        inp.value = String(val ?? "");
+        if (placeholder) inp.placeholder = placeholder;
+        w.append(inp);
+        return { w, inp };
+      };
+
+      const fStart = makeField("Inicio", "ms-nl-start", vals.start ?? "0", "ms-num-input ms-w-sm", "0");
+      const fDisps = makeField("Pasos (+4, -6)", "ms-nl-disps", dispsStr, "ms-num-input ms-w-md", "+4, -6");
+      const fMin = makeField("Min", "ms-nl-min", dom[0], "ms-num-input ms-w-xs");
+      const fMax = makeField("Max", "ms-nl-max", dom[1], "ms-num-input ms-w-xs");
+
+      const distLbl = el("label", undefined, "ms-manual-check");
+      const distChk = document.createElement("input");
+      distChk.id = "ms-nl-dist";
+      distChk.type = "checkbox";
+      distChk.checked = Boolean(vals.show_distance);
+      distLbl.append(distChk, el("span", "|x|"));
+
+      const applyBtn = el("button", "Aplicar", "calc-pill ms-apply-btn");
+      applyBtn.id = "ms-nl-apply";
+      applyBtn.type = "submit";
+
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const rawDisps = fDisps.inp.value
+          .split(/[,;]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const minV = Number(fMin.inp.value);
+        const maxV = Number(fMax.inp.value);
+        const nextDomain = Number.isFinite(minV) && Number.isFinite(maxV) && maxV > minV ? [minV, maxV] : null;
+        await applyDirectDslParams({
+          start: fStart.inp.value.trim() || "0",
+          displacements: rawDisps,
+          domain: nextDomain,
+          show_distance: distChk.checked,
+        }, { preserveTime: false, autoPlay: true });
+      };
+      form.append(fStart.w, fDisps.w, fMin.w, fMax.w, distLbl, applyBtn);
+      paramsRow.append(form);
+      return;
+    }
+
+    // 2. Editor manual directo para Plano Cartesiano 60 FPS (Vectores, Puntos, Circunferencia, Curva + Área)
+    if (scene?.engine === "dsl_continuous" && scene?.domain_kind === "cartesian_2d") {
+      paramsRow.hidden = false;
+      const form = el("form", undefined, "ms-manual-form");
+      form.id = "ms-manual-cart-form";
+      const curKind = String(vals.kind || sid.replace(/^dynamic_/, "") || "vectors_sum");
+
+      const kindSel = document.createElement("select");
+      kindSel.id = "ms-cart-kind";
+      kindSel.className = "calc-select-sm";
+      for (const [kv, kl] of [
+        ["vectors_sum", "Vectores u + v"],
+        ["two_points_distance", "Distancia A↔B"],
+        ["circle_polygon", "Circunferencia + Polígono"],
+        ["curve_area", "Curva + Área"],
+      ]) {
+        const o = new Option(kl, kv);
+        if (kv === curKind) o.selected = true;
+        kindSel.append(o);
+      }
+
+      const fieldsHost = el("div", undefined, "ms-manual-inline");
+      let fieldInputs = {};
+      const renderKindFields = (k) => {
+        fieldsHost.replaceChildren();
+        fieldInputs = {};
+        const addF = (key, lbl, val, wCls = "ms-w-xs") => {
+          const w = el("label", undefined, "ms-manual-field");
+          w.append(el("span", lbl));
+          const inp = document.createElement("input");
+          inp.type = "text";
+          inp.className = `ms-num-input ${wCls}`;
+          inp.value = String(val);
+          fieldInputs[key] = inp;
+          w.append(inp);
+          fieldsHost.append(w);
+        };
+        if (k === "vectors_sum") {
+          addF("ux", "uₓ", vals.ux ?? 3);
+          addF("uy", "uᵧ", vals.uy ?? 2);
+          addF("vx", "vₓ", vals.vx ?? -1);
+          addF("vy", "vᵧ", vals.vy ?? 4);
+        } else if (k === "two_points_distance") {
+          addF("x1", "x₁", vals.x1 ?? 1);
+          addF("y1", "y₁", vals.y1 ?? 2);
+          addF("x2", "x₂", vals.x2 ?? 4);
+          addF("y2", "y₂", vals.y2 ?? 6);
+        } else if (k === "circle_polygon") {
+          addF("radius", "Radio r", vals.radius ?? 4);
+          addF("sides", "Lados", vals.sides ?? 6);
+          addF("angle_deg", "Ángulo°", vals.angle_deg ?? 60);
+        } else {
+          addF("expr", "f(x)", vals.expr ?? "x**2", "ms-w-md");
+          addF("a", "a", vals.a ?? 0);
+          addF("b", "b", vals.b ?? 3);
+        }
+      };
+      renderKindFields(curKind);
+      kindSel.onchange = () => {
+        renderKindFields(kindSel.value);
+        form.requestSubmit();
+      };
+
+      const applyBtn = el("button", "Aplicar", "calc-pill ms-apply-btn");
+      applyBtn.id = "ms-cart-apply";
+      applyBtn.type = "submit";
+
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const k = kindSel.value;
+        const p = { kind: k };
+        for (const [fk, inp] of Object.entries(fieldInputs)) {
+          p[fk] = fk === "expr" ? (inp.value.trim() || "x**2") : (Number(inp.value) || 0);
+        }
+        await applyDirectDslParams(p, { preserveTime: false, autoPlay: true });
+      };
+
+      form.append(kindSel, fieldsHost, applyBtn);
+      paramsRow.append(form);
+      return;
+    }
+
+    const schema = scene?.parameters_schema || scene?.parameter_defs || [];
     if (!schema.length) {
       if (scene?.engine === "dsl_continuous") {
         paramsRow.hidden = true;
@@ -958,8 +1100,14 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice, onAu
         box.append(sel);
       } else {
         const head = el("span", undefined, "ms-param-head");
-        const valOut = el("strong", String(curVal));
-        head.append(el("span", p.label), valOut);
+        const numBox = document.createElement("input");
+        numBox.type = "number";
+        numBox.className = "ms-inline-num";
+        numBox.min = String(p.min);
+        numBox.max = String(p.max);
+        numBox.step = String(p.step);
+        numBox.value = String(curVal);
+        head.append(el("span", p.label), numBox);
         const inp = document.createElement("input");
         inp.type = "range";
         inp.className = "calc-range";
@@ -968,13 +1116,13 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice, onAu
         inp.max = String(p.max);
         inp.step = String(p.step);
         inp.value = String(curVal);
-        inp.oninput = () => {
-          const num = Number(inp.value);
-          valOut.textContent = String(num);
-          // Actualización inmediata local 60 FPS para escenas geométricas clave antes de confirmar con SymPy
+        const commitVal = (num) => {
+          if (!Number.isFinite(num)) return;
+          inp.value = String(num);
+          numBox.value = String(num);
           if (activeScene?.parameters) {
             activeScene.parameters[p.name] = num;
-            if (activeScene.visual_spec?.renderer === "binomial_square") {
+            if (!isDslMode && activeScene.visual_spec?.renderer === "binomial_square") {
               const a = Number(activeScene.parameters.a);
               const b = Number(activeScene.parameters.b);
               Object.assign(activeScene.visual_spec, {
@@ -982,7 +1130,7 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice, onAu
                 b2: Number((b * b).toFixed(3)), total: Number(((a + b) ** 2).toFixed(3)),
               });
               drawSceneSvg(svg, activeScene, currentStep, highlightOverride);
-            } else if (activeScene.visual_spec?.renderer === "pythagoras") {
+            } else if (!isDslMode && activeScene.visual_spec?.renderer === "pythagoras") {
               const a = Number(activeScene.parameters.a);
               const b = Number(activeScene.parameters.b);
               Object.assign(activeScene.visual_spec, {
@@ -993,8 +1141,10 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice, onAu
             }
           }
           clearTimeout(paramDebounce);
-          paramDebounce = setTimeout(() => void applyParameterChange(p.name, num), 90);
+          paramDebounce = setTimeout(() => void applyParameterChange(p.name, num), 85);
         };
+        inp.oninput = () => commitVal(Number(inp.value));
+        numBox.onchange = () => commitVal(Number(numBox.value));
         box.append(head, inp);
       }
       paramsRow.append(box);
@@ -1047,6 +1197,22 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice, onAu
     }
   }
 
+  function syncSceneSelectValue(scene) {
+    if (!scene) return;
+    const dslDropdownMap = {
+      dynamic_number_line: "number_line_integers",
+      dynamic_binomial_square: "binomial_square",
+      dynamic_pythagoras: "pythagorean_rearrangement",
+    };
+    const mappedSel = dslDropdownMap[scene.scene_id]
+      || (scene.domain_kind === "cartesian_2d" ? "cartesian_plane" : scene.scene_id);
+    if (Array.from(sceneSelect.options).some((o) => o.value === mappedSel)) {
+      sceneSelect.value = mappedSel;
+    } else {
+      sceneSelect.value = "";
+    }
+  }
+
   function applyBuiltScene(scene, {
     preserveParamsDom = false,
     preserveTime = false,
@@ -1068,7 +1234,11 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice, onAu
     isDslMode = scene.engine === "dsl_continuous";
 
     if (isDslMode) {
-      svg.hidden = true;
+      // SVGElement NO soporta la propiedad HTML `.hidden` de forma nativa: usar display:none + atributo + limpiar
+      svg.style.display = "none";
+      svg.setAttribute("hidden", "");
+      svg.replaceChildren();
+      dslCanvas.style.display = "block";
       dslCanvas.hidden = false;
       timelineRow.hidden = false;
       btnRewind.hidden = false;
@@ -1114,7 +1284,9 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice, onAu
         camera: engSt.camera,
       });
     } else {
-      svg.hidden = false;
+      svg.style.display = "block";
+      svg.removeAttribute("hidden");
+      dslCanvas.style.display = "none";
       dslCanvas.hidden = true;
       timelineRow.hidden = true;
       btnRewind.hidden = true;
@@ -1129,9 +1301,7 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice, onAu
       });
     }
 
-    if (sceneSelect.value !== scene.scene_id && Array.from(sceneSelect.options).some((o) => o.value === scene.scene_id)) {
-      sceneSelect.value = scene.scene_id;
-    }
+    syncSceneSelectValue(scene);
     if (!preserveParamsDom) rebuildParamControls(scene);
     renderSidePanels(scene);
     if (!isDslMode) renderStepOnly();
@@ -1169,6 +1339,24 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice, onAu
       if (onNotice) onNotice(err?.message || "No se pudo cargar la escena matemática.", "warn");
       return null;
     }
+  }
+
+  async function applyDirectDslParams(nextParams, { preserveTime = false, autoPlay = true } = {}) {
+    if (!activeScene) return;
+    const seq = ++paramSeq;
+    try {
+      const res = await api("/api/math-studio/mutate", "POST", {
+        scene: activeScene,
+        parameters: { ...(activeScene.parameters || {}), ...(nextParams || {}) },
+      });
+      if (seq !== paramSeq || !res?.ok || !res.scene) return;
+      applyBuiltScene(res.scene, {
+        preserveParamsDom: false,
+        preserveTime: Boolean(preserveTime),
+        morph: Boolean(preserveTime),
+        autoPlay: Boolean(autoPlay),
+      });
+    } catch {}
   }
 
   async function applyParameterChange(name, value) {
@@ -1253,6 +1441,7 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice, onAu
       catalog = data;
       sceneSelect.replaceChildren();
       sceneSelect.append(new Option("Biblioteca opcional (manual)…", ""));
+      sceneSelect.append(new Option("★ Plano cartesiano 60 FPS (Vectores / Puntos / Curvas)", "cartesian_plane"));
       for (const s of (data.scenes || []).filter((x) => x.implemented)) {
         sceneSelect.append(new Option(`N${s.level} · ${s.name}`, s.scene_id));
       }
@@ -1260,8 +1449,8 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice, onAu
       // Nunca sobrescribir una escena activa ya restaurada o recibida por voz/cola
       if (!activeScene && !studioStore.activeScene && !studioStore.pendingQueue.length) {
         await loadSceneById(initialSceneId);
-      } else if (activeScene?.scene_id && Array.from(sceneSelect.options).some((o) => o.value === activeScene.scene_id)) {
-        sceneSelect.value = activeScene.scene_id;
+      } else if (activeScene) {
+        syncSceneSelectValue(activeScene);
       }
     } catch (err) {
       if (onNotice) onNotice("No se pudo cargar el catálogo de Math Studio: " + err.message, "warn");

@@ -38,31 +38,37 @@ _WHISPER_HALLUCINATIONS = {
     "thank you for watching",
     "please subscribe",
     "subtitulado por la comunidad de amara org",
+    "silencio",
+    "silence",
+    "sin habla",
+    "no hay voz",
+    "no hay habla",
+    "ninguna voz",
+    "ruido ambiental",
+    "sonido ambiente",
+    "audio vacio",
+    "vacio",
+    "inaudible",
 }
 _WHISPER_FILLERS = {"ah", "eh", "em", "hm", "hmm", "mm", "mmm", "uh", "um"}
 
 _WHISPER_PROMPT_ES = (
-    "SERAPH: conversación en español. ¿Cómo estás? ¿Qué ves ahora? Prueba de voz. "
-    "SERAPH, bro, pon una función interesante, analicemos concavidad, puntos de inflexión, recta tangente, derivada, límite, simulación, laboratorio. "
-    "Busca la nebulosa del Corazón, Orión, Carina, Laguna, Tarántula, Águila, Hélice, Anillo, Cangrejo, Roseta, Velo. "
-    "IC 1805, NGC 2000, cámara, temperatura, grados Celsius."
+    "SERAPH. Transcripción literal en español. Vocabulario científico, matemático y de aula."
 )
 
 _GEMINI_STT_SYSTEM_PROMPT = (
-    "Eres el motor de escucha verbatim en español del asistente científico SERAPH. "
-    "Devuelve ÚNICAMENTE la transcripción exacta de lo que dijo la persona, con excelente ortografía en español, "
-    "tildes correctas y signos de puntuación e interrogación naturales (¿...?, ¡...!).\n"
-    "REGLAS ESTRICTAS:\n"
-    "1) El nombre del asistente es SIEMPRE «SERAPH». Cuando el hablante se dirija al asistente pronunciando "
-    "Seraf, Serap, Seraph, Cera, Zera o Será (por ejemplo «Ok, SERAPH...», «SERAPH, bro...», «Oye SERAPH...»), "
-    "escribe «SERAPH». Conserva «será» normal cuando sea el verbo ser (por ejemplo «¿será que podemos...?»).\n"
-    "2) Transcribe con ortografía exacta términos matemáticos, científicos y de interfaz en español: "
-    "función, concavidad, puntos de inflexión, recta tangente, secante, derivada, límite, asíntota, "
-    "x al cuadrado, x al cubo, x a la 3, simulación, laboratorio, deslizador, nebulosa del Corazón, cámara.\n"
-    "3) Escribe las expresiones matemáticas habladas en español natural SIN delimitadores LaTeX `$` "
-    "(usa «x al cuadrado» o «x^2», jamás «$x^2$»).\n"
-    "4) Jamás respondas al usuario, jamás resumas ni agregues explicaciones ni comillas alrededor. "
-    "Si el audio es solo silencio, ruido ambiental, respiración o sonido sin habla humana clara, devuelve exactamente una cadena vacía."
+    "Eres un transcriptor verbatim estricto en español para el asistente SERAPH. "
+    "Devuelve ÚNICAMENTE las palabras humanas realmente pronunciadas en el audio, con ortografía "
+    "y puntuación natural en español (¿...?, ¡...!).\n"
+    "REGLAS INQUEBRANTABLES:\n"
+    "1) JAMÁS inventes, adivines, completes ni fabriques preguntas, saludos ni ejemplos matemáticos "
+    "que no estén claramente pronunciados por una voz humana en el audio.\n"
+    "2) Si el audio contiene únicamente silencio, ruido de fondo, ventilador, clics, golpes, "
+    "respiración, tos o sonidos ininteligibles sin habla humana clara, responde EXACTAMENTE con una sola palabra: SILENCIO\n"
+    "3) Si el hablante llama al asistente («Seraf», «Serap», «Seraph», «Cera», «Zera»), escribe «SERAPH». "
+    "Conserva «será» normal cuando sea el verbo ser.\n"
+    "4) Escribe las expresiones matemáticas habladas en español natural SIN delimitadores LaTeX `$`.\n"
+    "5) Jamás respondas al usuario ni agregues explicaciones ni comillas."
 )
 
 _gemini_stt_client = None
@@ -75,6 +81,34 @@ def _get_gemini_stt_client():
         from google import genai
         _gemini_stt_client = genai.Client(api_key=config.GEMINI_API_KEY)
     return _gemini_stt_client
+
+
+def _pcm_has_clear_speech(pcm: bytes) -> bool:
+    """Compuerta acústica previa al STT: descarta silencio, clics breves y ruido plano de fondo."""
+    # Mínimo ~220 ms a 16 kHz PCM16 mono (2 bytes por muestra)
+    if not pcm or len(pcm) < int(16000 * 2 * 0.22):
+        return False
+    try:
+        import numpy as np
+
+        n_samples = len(pcm) // 2
+        if n_samples < 3520:
+            return False
+        samples = np.frombuffer(pcm[: n_samples * 2], dtype="<i2").astype(np.float32) / 32768.0
+        peak = float(np.max(np.abs(samples)))
+        rms = float(np.sqrt(np.mean(samples * samples)))
+        if peak < 0.014 or rms < 0.0032:
+            return False
+        frame_len = 512  # 32 ms
+        n_frames = n_samples // frame_len
+        if n_frames < 4:
+            return False
+        framed = samples[: n_frames * frame_len].reshape(n_frames, frame_len)
+        frame_rms = np.sqrt(np.mean(framed * framed, axis=1))
+        voiced_frames = int(np.sum(frame_rms >= 0.0055))
+        return voiced_frames >= 4
+    except Exception:
+        return True
 
 
 def _pcm16_to_compressed_audio(pcm: bytes) -> tuple[bytes, str]:
@@ -131,7 +165,7 @@ async def transcribe_gemini_audio(pcm: bytes) -> str:
                     model=model_name,
                     contents=[
                         types.Part.from_bytes(data=audio_bytes, mime_type=mime),
-                        "Transcribe exactamente lo que dijo la persona en español:",
+                        "Transcribe verbatim las palabras humanas claras en español. Si solo hay silencio o ruido, responde exactamente SILENCIO.",
                     ],
                     config=types.GenerateContentConfig(**cfg_kwargs),
                 ),
@@ -454,6 +488,8 @@ class Providers:
             raise Fault("No se pudo leer el flujo de texto del proveedor.") from exc
 
     async def transcribe(self, pcm: bytes, *, privacy_local_only: bool = False) -> str:
+        if not _pcm_has_clear_speech(pcm):
+            return ""
         service = config.STT
         # 1. Motor principal nivel LLM (Gemini Audio nativo): máxima fidelidad ortográfica, acento natural y vocabulario científico
         if (

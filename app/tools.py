@@ -225,16 +225,22 @@ class ToolRegistry:
             r"acerca\s+(?:lentamente\s+)?los\s+(?:dos\s+)?puntos|amplia\s+esta\s+region|"
             r"frecuencia\s+de\s+la\s+funcion|deten\s+la\s+animacion|calculo(?:\s+diferencial)?|gradiente|parcial\w*|"
             r"binomio|pitagoras|fraccion\w*|denominador|enteros\s+negativos|recta\s+numerica|radical\w*|raiz|"
-            r"exponente\w*|potencia\w*|parentesis|jerarquia|factoriz\w*|balanza|math\s+studio|escena\s+matematica)\b",
+            r"exponente\w*|potencia\w*|parentesis|jerarquia|factoriz\w*|balanza|math\s+studio|escena\s+matematica|"
+            r"plano\s+cartesiano|vector(?:es)?|circunferencia|triangulo\s+rectangulo|teorema\s+de\s+pitagoras|origen)\b",
             q,
         ) and not re.search(r"\bcomo\s+funciona\s+(?:el|la)\s+(?:camara|microfono|voz|sistema)\b", q):
             fams.add("calculus")
         if session is not None and (
             getattr(session, "calculus_payload", None) is not None
-            or re.search(r"\b(calculo|funcion|derivad|concav|inflexion|tangente)\b", _norm(getattr(session, "active_scientific_topic", "") or ""))
+            or getattr(session, "math_studio_scene", None) is not None
+            or re.search(r"\b(calculo|funcion|derivad|concav|inflexion|tangente|recta|binomio|pitagoras|cartesiano)\b", _norm(getattr(session, "active_scientific_topic", "") or ""))
         ):
             if re.search(
-                r"\b(cambia|ajusta|mueve|desplaza|traslada|refleja|escala|reduce|aumenta|amplia|acerca|resalta|compara|deten|pausa|anima|simula\w*|analiza\w*|reinicia|restablece|explica|desarrolla|parametro|punto|puntos|curva|grafica|modo|izquierda|derecha|arriba|abajo|hazlo|pon|otra|laboratorio)\b",
+                r"\b(cambia\w*|ajusta\w*|mueve\w*|desplaz\w*|traslad\w*|refleja\w*|escala\w*|reduce\w*|aumenta\w*|"
+                r"amplia\w*|acerca\w*|resalta\w*|compara\w*|deten\w*|pausa\w*|anima\w*|simula\w*|analiza\w*|"
+                r"reinicia\w*|restablece\w*|explica\w*|desarrolla\w*|corrig\w*|centr\w*|repite\w*|suma\w*|resta\w*|"
+                r"agrega\w*|anade\w*|quita\w*|vamos\s+de\s+nuevo|parametro\w*|punto\w*|curva|grafica|modo|"
+                r"izquierda|derecha|arriba|abajo|hazlo|pon\w*|otra|laboratorio|origen|escena|cuadrado\w*|cateto\w*)\b",
                 q,
             ):
                 fams.add("calculus")

@@ -1119,6 +1119,28 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
 }
 .ms-param-head{display:flex;justify-content:space-between;align-items:center;gap:.3rem}
 .ms-param-head strong{font-family:var(--mono);color:var(--gold)}
+.ms-inline-num{
+  width:56px;padding:.1rem .28rem;border-radius:6px;font:700 .74rem var(--mono);color:var(--gold);
+  background:rgba(4,12,18,.9);border:1px solid rgba(125,197,189,.32);text-align:right;
+}
+.ms-manual-form{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem .5rem;width:100%}
+.ms-manual-inline{display:flex;flex-wrap:wrap;align-items:center;gap:.32rem}
+.ms-manual-field{
+  display:inline-flex;align-items:center;gap:.26rem;
+  background:rgba(6,16,23,.88);border:1px solid rgba(125,197,189,.24);border-radius:8px;
+  padding:.16rem .38rem;font-size:.72rem;color:#b8dbe0;
+}
+.ms-num-input{
+  background:rgba(3,11,16,.92);border:1px solid rgba(125,197,189,.3);border-radius:6px;
+  color:#f0fbfa;font:600 .74rem var(--mono);padding:.14rem .34rem;
+}
+.ms-w-xs{width:48px}
+.ms-w-sm{width:58px}
+.ms-w-md{width:118px}
+.ms-manual-check{
+  display:inline-flex;align-items:center;gap:.22rem;font:700 .74rem var(--mono);color:#7cf0de;cursor:pointer;
+}
+.ms-apply-btn{padding:.22rem .66rem!important;border-color:rgba(77,243,227,.55)!important;color:#7cf0de!important}
 .ms-no-params{font-size:.75rem;color:#8cb0ba}
 
 .ms-catalog-drawer{

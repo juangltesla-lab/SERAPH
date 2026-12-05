@@ -609,12 +609,23 @@ const chronosCtrl = createChronosController({
   },
 });
 
+let micSpeechActive = false;
+let pendingHighFiveVoiceTimer = null;
+
+function cancelPendingHighFiveVoice() {
+  if (pendingHighFiveVoiceTimer) {
+    clearTimeout(pendingHighFiveVoiceTimer);
+    pendingHighFiveVoiceTimer = null;
+  }
+}
+
 async function speakPaisaHighFive(phrase) {
   const txt = String(phrase || "").trim();
   if (!txt) return;
   const readEnabled = el("read")?.checked !== false;
+  if (output.pending() || busy || micSpeechActive) return;
   setSubtitle(txt, { textOnly: !readEnabled });
-  if (!readEnabled || output.pending() || busy) return;
+  if (!readEnabled) return;
   try {
     await unlockAudio();
     const prov = el("tts-provider-select")?.value === "piper" ? "piper" : "edge";
@@ -631,7 +642,7 @@ async function speakPaisaHighFive(phrase) {
         if (sample?.data) _paisaAudioCache.set(key, sample);
       }
     }
-    if (sample?.data && !output.pending() && !busy) {
+    if (sample?.data && !output.pending() && !busy && !micSpeechActive) {
       await output.playSample(sample);
     }
   } catch {}
@@ -797,6 +808,7 @@ el("subtitles-toggle").onchange = () => {
 };
 
 function silence() {
+  cancelPendingHighFiveVoice();
   cancelBrowserFallback();
   output.stop();
 }
@@ -1299,6 +1311,7 @@ async function handleUiCommand(cmd) {
 // ---------- WebSocket principal ----------
 function releaseMic() {
   micReady = false;
+  micSpeechActive = false;
   if (inputNode) { inputNode.port.onmessage = null; inputNode.disconnect(); inputNode = null; }
   stream?.getTracks().forEach((track) => track.stop());
   stream = null;
@@ -1355,6 +1368,11 @@ function connect() {
       updateVoicePill(m.active_provider);
       return;
     }
+    if (m.type === "mic_speech") {
+      micSpeechActive = Boolean(m.active);
+      if (micSpeechActive) cancelPendingHighFiveVoice();
+      return;
+    }
     if (m.type === "system_notice") {
       showSystemToast(m.message || "", m.level || "info");
       return;
@@ -1380,6 +1398,7 @@ function connect() {
     if (m.type === "reset") {
       labLockedForTurn = false;
       activeVisionRunId++;
+      cancelPendingHighFiveVoice();
       silence();
       hideSubtitleImmediately();
       activeInterventionId = m.turn || m.request_id || `gen-${m.gen}`;
@@ -2144,17 +2163,38 @@ function handleLocalReflexGesture(ev) {
   const tStart = performance.now();
   if (ev.type === "high_five") {
     const phrase = nextPaisaHighFivePhrase();
+    const voiceBusy = Boolean(micSpeechActive || busy || output.pending());
     const res = highFiveFx.triggerHighFive({
       handX: ev.x,
       handY: ev.y,
       withAudio: true,
-      label: `✋ ${phrase}`,
+      label: voiceBusy ? "✋ ¡Choca esos cinco!" : `✋ ${phrase}`,
     });
     setExpression({ intent: "entusiasmo", intensity: 0.96, gazeTarget: "front" });
     const st = el("reflex-status");
-    if (st) st.textContent = `✋ ${phrase} (${Math.round(ev.heldMs || 0)} ms)`;
-    void speakPaisaHighFive(phrase);
-    return { ok: true, action: "high_five", phrase, ...res };
+    if (st) {
+      st.textContent = voiceBusy
+        ? `✋ High Five sincronizado con tu voz (${Math.round(ev.heldMs || 0)} ms)`
+        : `✋ ${phrase} (${Math.round(ev.heldMs || 0)} ms)`;
+    }
+    // Notificar siempre al backend para unificar despedida/diálogo + High Five en UNA sola respuesta vocal
+    if (ready && socket?.readyState === WebSocket.OPEN) {
+      try {
+        socket.send(JSON.stringify({ type: "gesture_event", gesture: "high_five", timestamp_ms: Date.now() }));
+      } catch {}
+    }
+    // CERO superposición de voces: si el usuario está hablando o SERAPH respondiendo, el backend unifica la voz.
+    // Si estamos en reposo, un breve margen de 180 ms confirma que no empezó una frase antes de hablar el clip paisa.
+    cancelPendingHighFiveVoice();
+    if (!voiceBusy) {
+      pendingHighFiveVoiceTimer = setTimeout(() => {
+        pendingHighFiveVoiceTimer = null;
+        if (!micSpeechActive && !busy && !output.pending()) {
+          void speakPaisaHighFive(phrase);
+        }
+      }, 180);
+    }
+    return { ok: true, action: "high_five", phrase, synchronizedWithVoice: voiceBusy, ...res };
   }
   if (ev.type === "palm_stop") {
     // Interrupción local inmediata (< 500 ms, CERO llamada al LLM)
@@ -2209,6 +2249,7 @@ let userDisabledReflexManually = false;
 const globalReflexCtrl = createGestureController({
   cameraControl,
   isBusyForStop: () => Boolean(output.pending() > 0 || busy),
+  isVoiceActive: () => Boolean(micSpeechActive || busy || output.pending() > 0),
   onHandPose: (pose) => {
     if (pose?.detected && highFiveFx.isActive()) {
       highFiveFx.updateHandTarget(pose.x, pose.y);

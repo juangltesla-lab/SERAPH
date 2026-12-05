@@ -395,7 +395,18 @@ class FastCommandRouter:
 
         # A2. Gesto interactivo High Five ("high five", "choca las cinco", "dame esos cinco") con expresión paisa
         if HIGH_FIVE_PATTERNS.search(q):
-            paisa_reply = "" if silent_only else next_paisa_high_five_phrase()
+            has_farewell = bool(re.search(
+                r"\b(?:chao|chau|adios|hasta\s+luego|nos\s+vemos|nos\s+pillamos|terminamos(?:\s+la\s+clase)?|"
+                r"cerramos\s+la\s+clase|buen\s+trabajo|gracias\s+por\s+la\s+clase|descansa|me\s+voy)\b",
+                q,
+            ))
+            base_paisa = next_paisa_high_five_phrase()
+            if silent_only:
+                paisa_reply = ""
+            elif has_farewell:
+                paisa_reply = f"¡Excelente clase! {base_paisa}"
+            else:
+                paisa_reply = base_paisa
             return {
                 "action": "high_five",
                 "intent_class": "ACTION",
@@ -406,8 +417,9 @@ class FastCommandRouter:
 
         # A3. Narración audiovisual sincronizada de la escena activa ("Explícalo", "Nárralo")
         if active_scene and active_scene.get("engine") == "dsl_continuous" and re.fullmatch(
-            r"(?:explicalo|explicamelo|explicala|explicamela|narralo|narra\s+la\s+escena|"
-            r"explica\s+(?:esta\s+escena|lo\s+que\s+vemos|esto|la\s+animacion|la\s+demostracion))(?:\s+paso\s+a\s+paso)?",
+            r"(?:ahora\s+)?(?:explicalo|explicamelo|explicala|explicamela|narralo|narra\s+la\s+escena|"
+            r"explica(?:me)?\s+(?:esta\s+escena|lo\s+que\s+vemos|esto|esta\s+demostracion|la\s+animacion|"
+            r"la\s+demostracion|pitagoras|el\s+teorema\s+de\s+pitagoras|el\s+binomio|la\s+recta|el\s+plano))(?:\s+paso\s+a\s+paso)?",
             q,
         ):
             return {
@@ -532,6 +544,11 @@ class FastCommandRouter:
             vm = dsl_scene.get("verified_math") or {}
             if silent_only or wants_narrate:
                 short_reply = ""
+            elif dsl_scene.get("scene_id") == "dynamic_pythagoras" and {"a2", "b2", "c2"}.issubset(vm.keys()):
+                a2_v = int(vm["a2"]) if float(vm["a2"]).is_integer() else vm["a2"]
+                b2_v = int(vm["b2"]) if float(vm["b2"]).is_integer() else vm["b2"]
+                c2_v = int(vm["c2"]) if float(vm["c2"]).is_integer() else vm["c2"]
+                short_reply = f"Aquí está el teorema de Pitágoras: {a2_v} más {b2_v} igual a {c2_v}."
             elif "final_position" in vm:
                 dist = vm.get("distance_to_origin")
                 short_reply = f"Aquí está. Llegamos a {vm['final_position']}." if not dist else f"Aquí está. Llegamos a {vm['final_position']}; distancia al origen: {dist}."
@@ -540,6 +557,8 @@ class FastCommandRouter:
                 short_reply = f"Aquí está. Área total: {tot}."
             elif "with_parentheses" in vm and "without_parentheses" in vm:
                 short_reply = "Aquí está la comparación con y sin paréntesis."
+            elif dsl_scene.get("scene_id") == "cartesian_2d":
+                short_reply = "Plano cartesiano listo."
             else:
                 short_reply = "Aquí está."
             return {

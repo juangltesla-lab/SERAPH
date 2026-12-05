@@ -101,6 +101,7 @@ export function createGestureController({
   onReflex,
   onHandPose,
   isBusyForStop,
+  isVoiceActive,
   onStateChange,
   onLandmarks,
   onTelemetry,
@@ -817,10 +818,10 @@ export function createGestureController({
       const tsMs = performance.now();
 
       if (executionMode === "worker" && worker) {
-        // Escalar a máximo 480x360 para inferencia liviana y transferencia ImageBitmap cero-copia
+        // Escalar a máximo 320x240 (MediaPipe usa 192x192 internamente): 2.25x menos carga en hilo principal
         const vw = video.videoWidth;
         const vh = video.videoHeight;
-        const targetW = Math.min(vw, 480);
+        const targetW = Math.min(vw, 320);
         const targetH = Math.max(1, Math.round((vh / vw) * targetW));
         if (captureCanvas.width !== targetW || captureCanvas.height !== targetH) {
           captureCanvas.width = targetW;
@@ -863,17 +864,36 @@ export function createGestureController({
     }
   }
 
+  function getAdaptiveIntervalMs() {
+    const now = performance.now();
+    const armed = now <= highFiveArmedUntilMs;
+    const voiceNow = typeof isVoiceActive === "function" ? Boolean(isVoiceActive()) : false;
+    const baseMs = Math.max(45, Math.round(1000 / clamp(config.targetHz, 10, 20)));
+    if (hadHandRecently || armed) {
+      return voiceNow ? Math.max(80, baseMs) : Math.max(55, baseMs);
+    }
+    return voiceNow ? 165 : 120;
+  }
+
+  function scheduleNextTick() {
+    if (!config.enabled || !config.visible) return;
+    loopTimer = setTimeout(async () => {
+      loopTimer = 0;
+      await runSingleInferenceTick();
+      if (config.enabled && config.visible) {
+        scheduleNextTick();
+      }
+    }, getAdaptiveIntervalMs());
+  }
+
   function startLoop() {
     stopLoop();
-    const intervalMs = Math.max(45, Math.round(1000 / clamp(config.targetHz, 10, 20)));
-    loopTimer = setInterval(() => {
-      void runSingleInferenceTick();
-    }, intervalMs);
+    scheduleNextTick();
   }
 
   function stopLoop() {
     if (loopTimer) {
-      clearInterval(loopTimer);
+      clearTimeout(loopTimer);
       loopTimer = 0;
     }
   }
@@ -1097,6 +1117,7 @@ export function createGestureController({
     processLandmarks,
     benchmarkDelegates,
     getConfig: () => ({ ...config }),
+    getAdaptiveIntervalMs,
     getState: snapshotState,
     getLastLandmarks: () => lastLandmarks,
     getLastHandPose: () => lastHandPose,

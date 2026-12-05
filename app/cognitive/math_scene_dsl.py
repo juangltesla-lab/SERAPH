@@ -1367,9 +1367,266 @@ def validate_and_compile_dsl(raw_spec: dict[str, Any], *, request_id: str = "") 
 # 6. Compositor directo desde lenguaje natural español (Pruebas A–F, I)
 # ---------------------------------------------------------------------------
 
+def build_dynamic_pythagoras_scene(
+    *,
+    a: float | Fraction = 3,
+    b: float | Fraction = 4,
+    show_grid: bool = False,
+    request_id: str = "",
+) -> dict[str, Any]:
+    """Construye la demostración geométrica 60 FPS del Teorema de Pitágoras con cuadrados sobre los 3 lados."""
+    fa = a if isinstance(a, Fraction) else Fraction(str(a)).limit_denominator(50)
+    fb = b if isinstance(b, Fraction) else Fraction(str(b)).limit_denominator(50)
+    if fa <= 0:
+        fa = Fraction(3, 1)
+    if fb <= 0:
+        fb = Fraction(4, 1)
+
+    af, bf = float(fa), float(fb)
+    a2 = fa * fa
+    b2 = fb * fb
+    c2 = a2 + b2
+    cf = math.hypot(af, bf)
+    c_exact = sp.simplify(sp.sqrt(sp.Rational(c2.numerator, c2.denominator)))
+    c_is_int = abs(cf - round(cf)) < 1e-6 and round(cf) >= 2
+    a_is_int = abs(af - round(af)) < 1e-6 and round(af) >= 2
+    b_is_int = abs(bf - round(bf)) < 1e-6 and round(bf) >= 2
+
+    a_s, b_s = _fmt_frac(fa), _fmt_frac(fb)
+    a2_s, b2_s, c2_s = _fmt_frac(a2), _fmt_frac(b2), _fmt_frac(c2)
+    c_s = str(int(round(cf))) if c_is_int else f"{cf:.2f}"
+    c_latex = sp.latex(c_exact)
+
+    # Triángulo rectángulo: O=(0,0), A=(b,0), B=(0,a)
+    # Cuadrado sobre cateto vertical a (izquierda): (0,0)-(0,a)-(-a,a)-(-a,0)
+    # Cuadrado sobre cateto horizontal b (abajo): (0,0)-(b,0)-(b,-b)-(0,-b)
+    # Cuadrado inclinado sobre hipotenusa c (arriba-derecha): (0,a)-(b,0)-(b+a,b)-(a,a+b)
+    side_span = af + bf
+    pad = max(0.6, side_span * 0.085)
+    xmin = -af - pad * 0.65
+    xmax = af + bf + pad * 0.65
+    ymin = -bf - pad * 0.55
+    ymax = af + bf + pad * 1.65
+    corner = min(af, bf) * 0.18
+
+    objects: list[dict[str, Any]] = []
+    if show_grid:
+        objects.append({"id": "bg_grid", "type": "grid", "spacing_x": 1.0, "spacing_y": 1.0, "opacity": 0.2})
+
+    objects.extend([
+        {
+            "id": "tri_main",
+            "type": "polygon",
+            "points": [[0.0, 0.0], [bf, 0.0], [0.0, af]],
+            "fill": "rgba(16, 46, 62, 0.72)",
+            "stroke": "#e8faf8",
+            "width": 3.0,
+            "label": "90°",
+        },
+        {
+            "id": "right_corner_1",
+            "type": "segment",
+            "x1": corner, "y1": 0.0, "x2": corner, "y2": corner,
+            "color": "#f4c46b", "width": 2.2,
+        },
+        {
+            "id": "right_corner_2",
+            "type": "segment",
+            "x1": 0.0, "y1": corner, "x2": corner, "y2": corner,
+            "color": "#f4c46b", "width": 2.2,
+        },
+        {
+            "id": "sq_a",
+            "type": "polygon",
+            "points": [[0.0, 0.0], [-af, 0.0], [-af, af], [0.0, af]],
+            "fill": "rgba(77, 243, 227, 0.26)",
+            "stroke": "#4df3e3",
+            "width": 2.6,
+            "grid_n": int(round(af)) if a_is_int and round(af) <= 10 else 0,
+            "label": f"a² = {a2_s}",
+            "sub_label": f"a = {a_s}",
+        },
+        {
+            "id": "sq_b",
+            "type": "polygon",
+            "points": [[0.0, 0.0], [bf, 0.0], [bf, -bf], [0.0, -bf]],
+            "fill": "rgba(167, 139, 250, 0.28)",
+            "stroke": "#a78bfa",
+            "width": 2.6,
+            "grid_n": int(round(bf)) if b_is_int and round(bf) <= 10 else 0,
+            "label": f"b² = {b2_s}",
+            "sub_label": f"b = {b_s}",
+        },
+        {
+            "id": "sq_c",
+            "type": "polygon",
+            "points": [[0.0, af], [bf, 0.0], [bf + af, bf], [af, af + bf]],
+            "fill": "rgba(244, 196, 107, 0.28)",
+            "stroke": "#f4c46b",
+            "width": 2.8,
+            "grid_n": int(round(cf)) if c_is_int and round(cf) <= 10 else 0,
+            "label": f"c² = {c2_s}",
+            "sub_label": f"c = {c_s}",
+        },
+        {
+            "id": "pyth_banner",
+            "type": "label",
+            "x": (xmin + xmax) * 0.5,
+            "y": ymax - pad * 0.55,
+            "text": f"a² + b² = {a2_s} + {b2_s} = {c2_s} = c²",
+            "color": "#f4c46b",
+            "font_size": 15,
+            "box": True,
+        },
+    ])
+
+    timeline = [
+        {"id": "tl_tri", "action": "create", "target": "tri_main", "t_start": 0.0, "t_end": 1.0, "easing": "ease_out_back"},
+        {"id": "tl_rc1", "action": "draw_path", "target": "right_corner_1", "t_start": 0.7, "t_end": 1.2, "easing": "smoothstep"},
+        {"id": "tl_rc2", "action": "draw_path", "target": "right_corner_2", "t_start": 0.8, "t_end": 1.3, "easing": "smoothstep"},
+        {"id": "tl_sqa", "action": "create", "target": "sq_a", "t_start": 1.3, "t_end": 2.4, "easing": "ease_out_back"},
+        {"id": "tl_sqa_hi", "action": "highlight", "target": "sq_a", "t_start": 1.8, "t_end": 2.6, "easing": "smoothstep"},
+        {"id": "tl_sqb", "action": "create", "target": "sq_b", "t_start": 2.5, "t_end": 3.6, "easing": "ease_out_back"},
+        {"id": "tl_sqb_hi", "action": "highlight", "target": "sq_b", "t_start": 3.0, "t_end": 3.8, "easing": "smoothstep"},
+        {"id": "tl_sqc", "action": "create", "target": "sq_c", "t_start": 3.7, "t_end": 4.9, "easing": "ease_out_back"},
+        {"id": "tl_sqc_hi", "action": "highlight", "target": "sq_c", "t_start": 4.5, "t_end": 5.6, "easing": "smoothstep"},
+        {"id": "tl_ban", "action": "fade_in", "target": "pyth_banner", "t_start": 4.7, "t_end": 5.5, "easing": "smoothstep"},
+    ]
+    if show_grid:
+        timeline.insert(0, {"id": "tl_grid", "action": "fade_in", "target": "bg_grid", "t_start": 0.0, "t_end": 0.45, "easing": "smoothstep"})
+
+    full_latex = f"a^2 + b^2 = {a_s}^2 + {b_s}^2 = {a2_s} + {b2_s} = {c2_s} = \\left({c_latex}\\right)^2 = c^2"
+    markers = [
+        {"id": "mp_tri", "t": 1.2, "title": f"Triángulo rectángulo (a = {a_s}, b = {b_s})", "latex": f"a = {a_s},\\; b = {b_s},\\; \\angle = 90^\\circ", "narration": f"Partimos de un triángulo rectángulo con catetos {a_s} y {b_s}."},
+        {"id": "mp_a2", "t": 2.4, "title": f"Cuadrado sobre cateto a: a² = {a2_s}", "latex": f"a^2 = {a_s}^2 = {a2_s}", "narration": f"Sobre el cateto vertical construimos un cuadrado de área a al cuadrado, igual a {a2_s}."},
+        {"id": "mp_b2", "t": 3.6, "title": f"Cuadrado sobre cateto b: b² = {b2_s}", "latex": f"b^2 = {b_s}^2 = {b2_s}", "narration": f"Sobre el cateto horizontal construimos el segundo cuadrado, con área {b2_s}."},
+        {"id": "mp_c2", "t": 5.5, "title": f"Cuadrado sobre hipotenusa c: c² = {c2_s}", "latex": full_latex, "narration": f"Al sumar las dos áreas, {a2_s} más {b2_s} da exactamente {c2_s}, que es el área del cuadrado construido sobre la hipotenusa c igual a {c_s}."},
+    ]
+    narration = [
+        {"id": "np_1", "t_start": 0.0, "t_end": 1.3, "text": markers[0]["narration"], "target": "tri_main"},
+        {"id": "np_2", "t_start": 1.3, "t_end": 2.5, "text": markers[1]["narration"], "target": "sq_a"},
+        {"id": "np_3", "t_start": 2.5, "t_end": 3.7, "text": markers[2]["narration"], "target": "sq_b"},
+        {"id": "np_4", "t_start": 3.7, "t_end": 5.8, "text": markers[3]["narration"], "target": "sq_c"},
+    ]
+
+    return {
+        "ok": True,
+        "version": "2.0",
+        "engine": "dsl_continuous",
+        "scene_id": "dynamic_pythagoras",
+        "request_id": request_id or f"dsl-{uuid4().hex[:10]}",
+        "title": f"Teorema de Pitágoras · {a_s}² + {b_s}² = {c2_s} (c = {c_s})",
+        "name": f"Pitágoras (a={a_s}, b={b_s})",
+        "domain_kind": "geometry_2d",
+        "viewport": {"xmin": xmin, "xmax": xmax, "ymin": ymin, "ymax": ymax, "grid": show_grid, "show_axes": False, "zoom": 1.0, "panX": 0.0, "panY": 0.0},
+        "parameters": {"a": float(fa), "b": float(fb), "show_grid": show_grid},
+        "parameter_defs": [
+            {"name": "a", "label": "Cateto a", "min": 1, "max": 12, "step": 0.5, "value": float(fa)},
+            {"name": "b", "label": "Cateto b", "min": 1, "max": 12, "step": 0.5, "value": float(fb)},
+        ],
+        "duration": 5.8,
+        "objects": objects,
+        "timeline": timeline,
+        "markers": markers,
+        "narration_segments": narration,
+        "latex": full_latex,
+        "verified_math": {
+            "sympy_verified": True,
+            "a": float(fa),
+            "b": float(fb),
+            "c": round(cf, 4),
+            "a2": float(a2),
+            "b2": float(b2),
+            "c2": float(c2),
+            "latex": full_latex,
+        },
+    }
+
+
 def is_silent_only_request(text: str) -> bool:
     q = _norm_es(text)
-    return bool(re.search(r"\b(?:no\s+expliques|sin\s+explicar|solamente\s+muestralo|solo\s+muestralo|en\s+silencio)\b", q))
+    return bool(
+        re.search(
+            r"\b(?:no\s+expliques|sin\s+explicar|solamente\s+muestralo|solo\s+muestralo|"
+            r"muestralo\s+y\s+ya|muestramelo\s+y\s+ya|ponlo\s+y\s+ya|hazlo\s+y\s+ya|"
+            r"solo\s+hazlo|sin\s+hablar|en\s+silencio)\b",
+            q,
+        )
+    )
+
+
+def _extract_sequential_number_line_spec(q_raw: str) -> tuple[Fraction | None, list[Fraction], tuple[float, float] | None, bool]:
+    """Extrae de forma precisa (inicio, desplazamientos, dominio, mostrar_distancia) para la recta numérica."""
+    q = q_raw
+    domain: tuple[float, float] | None = None
+    m_dom = re.search(
+        r"(?:desde|de)\s+([a-z0-9.,/\s-]+?)\s+(?:hasta|a)\s+([a-z0-9.,/\s-]+?)(?=,|\.|;|\s+(?:ubica|y|coloca|pon|situa|centra|centre|empieza|empezar)|$)",
+        q,
+    )
+    if m_dom and not re.search(r"\borigen\b", m_dom.group(1)):
+        d_lo = parse_spanish_number(m_dom.group(1))
+        d_hi = parse_spanish_number(m_dom.group(2))
+        if d_lo is not None and d_hi is not None and float(d_hi) > float(d_lo):
+            domain = (float(d_lo), float(d_hi))
+            q = q[:m_dom.start()] + " " + q[m_dom.end():]
+
+    show_dist = bool(re.search(r"\b(?:distancia\s+al\s+origen|valor\s+absoluto)\b", q))
+    start_val: Fraction | None = None
+    disps: list[Fraction] = []
+    q_ops = q
+
+    # 1. Inicio explícito en el origen ("empieza en el origen", "centre el punto en el origen", "desde el origen", "en cero")
+    m_orig = re.search(
+        r"(?:empieza|empezar|parte|partiendo|inicia|centra|centre|pon(?:lo)?|coloca(?:lo)?|ubica(?:lo)?|situa(?:lo)?|desde)\s+"
+        r"(?:el\s+punto\s+)?(?:en\s+)?(?:el\s+)?origen\b",
+        q_ops,
+    )
+    if m_orig:
+        start_val = Fraction(0, 1)
+        q_ops = q_ops[m_orig.end():]
+    else:
+        # 2. Caso «ubica X y réstale/súmale Y» (PRUEBA B)
+        m_op = re.search(
+            r"(?:ubica(?:r)?|coloca|situa|pon(?:lo)?|centra|centre|empieza\s+en|empezar\s+en)\s+"
+            r"(?:el\s+punto\s+en\s+|el\s+|en\s+)?([a-z0-9.,/\s-]+?)(?=,|\s+(?:y\s+(?:luego|despues|le|rest|sum|avanz|retroced|desplaz|muev)|desplaza|mueve|avanza|retrocede|suma|sumar|sumale|resta|restar|restale)|$)",
+            q_ops,
+        )
+        if m_op:
+            cand = parse_spanish_number(m_op.group(1))
+            if cand is not None:
+                start_val = cand
+                q_ops = q_ops[m_op.end():]
+
+    # 3. Extraer desplazamientos secuenciales con verbos explícitos (sin doble conteo)
+    if start_val is not None:
+        op_pat = re.compile(
+            r"\b(sumale|suma(?:r|s)?|avanza(?:r)?|desplaza(?:lo|rlo)?|mueve(?:lo)?|"
+            r"restale|resta(?:r|s)?|retrocede(?:r)?)\s+(?:le\s+|el\s+)?"
+            r"([a-z0-9.,/\s-]+?)(?=(?:,|\.|;|\s+y\s+(?:luego|despues|le|muestra|calcula|suma|resta|restale|sumale|avanza|retrocede|desplaza|mueve)|\s+(?:luego|despues)\s+(?:le\s+)?(?:suma|resta|avanza|retrocede|desplaza|mueve)|$))"
+        )
+        for md in op_pat.finditer(q_ops):
+            verb = md.group(1)
+            seg = md.group(2)
+            # Evitar capturar la palabra "origen" o frases de "distancia al origen"
+            if re.search(r"\b(?:distancia\s+al\s+origen|valor\s+absoluto)\b", seg):
+                continue
+            amt = parse_spanish_number(seg)
+            if amt is not None:
+                is_neg = (
+                    verb.startswith(("rest", "retroced"))
+                    or bool(re.search(r"\b(?:izquierda|atras|negativ)\b", seg))
+                )
+                disps.append(-abs(amt) if is_neg else abs(amt))
+
+    # 4. Respaldo para cadenas aritméticas puras «menos cuatro más siete menos seis» (PRUEBA C)
+    if start_val is None:
+        nums = extract_all_numbers(q)
+        if nums:
+            start_val = nums[0][0]
+            for fval, _, _, _ in nums[1:]:
+                disps.append(fval)
+
+    return start_val, disps, domain, show_dist
 
 
 def compose_dsl_from_prompt(text: str, *, request_id: str = "") -> dict[str, Any] | None:
@@ -1378,6 +1635,28 @@ def compose_dsl_from_prompt(text: str, *, request_id: str = "") -> dict[str, Any
     if not q:
         return None
     req = request_id or f"dsl-{uuid4().hex[:10]}"
+
+    # 0. Teorema de Pitágoras geométrico 60 FPS con cuadrados sobre los 3 lados
+    if re.search(r"\b(?:pitagoras|teorema\s+de\s+pitagoras|cuadrados\s+sobre\s+los\s+(?:catetos|lados))\b", q):
+        a_val = Fraction(3, 1)
+        b_val = Fraction(4, 1)
+        ma = re.search(r"\ba\s*(?:igual\s+a|=|:|\s+vale)\s*([a-z0-9.,/\s-]+?)(?=\s+y\b|\s*,|$)", q)
+        mb = re.search(r"\bb\s*(?:igual\s+a|=|:|\s+vale)\s*([a-z0-9.,/\s-]+?)(?=\s*,|\s+sin\b|\s+y\b|$)", q)
+        if ma:
+            pa = parse_spanish_number(ma.group(1))
+            if pa is not None and pa > 0:
+                a_val = pa
+        if mb:
+            pb = parse_spanish_number(mb.group(1))
+            if pb is not None and pb > 0:
+                b_val = pb
+        if not ma and not mb:
+            m_cat = re.search(r"catetos?\s+(?:de\s+)?([a-z0-9.,/]+)\s+y\s+([a-z0-9.,/]+)", q)
+            if m_cat:
+                pa, pb = parse_spanish_number(m_cat.group(1)), parse_spanish_number(m_cat.group(2))
+                if pa and pb and pa > 0 and pb > 0:
+                    a_val, b_val = pa, pb
+        return build_dynamic_pythagoras_scene(a=a_val, b=b_val, request_id=req)
 
     # 1. Comparación explícita de paréntesis y potencias: (-b)^n vs -(b^n) (PRUEBA F)
     if (
@@ -1410,65 +1689,15 @@ def compose_dsl_from_prompt(text: str, *, request_id: str = "") -> dict[str, Any
                 b_val = pb
         return build_dynamic_binomial_square_scene(a=a_val, b=b_val, request_id=req)
 
-    # 3. Recta numérica / Ubicación + desplazamientos / Fracciones / Distancia al origen (PRUEBAS A, B, C)
+    # 3. Recta numérica / Origen + sumas/restas consecutivas / Fracciones / Distancia al origen (PRUEBAS A, B, C)
     is_number_line_intent = bool(
         re.search(r"\b(?:recta\s+numerica|desplaza(?:lo|miento|mientos)?|distancia\s+al\s+origen|valor\s+absoluto)\b", q)
+        or (re.search(r"\b(?:origen)\b", q) and re.search(r"\b(?:suma|sumar|sumale|resta|restar|restas|restale|avanza|retrocede|desplaza|mueve|centra|centre|empieza|empezar)\b", q) and not re.search(r"\b(?:plano\s+cartesiano|vector|circunferencia)\b", q))
         or (re.search(r"\bubica(?:r)?\b", q) and not re.search(r"\bpuntos?\s*\(", q))
         or (re.search(r"\b(?:representa|calcula|muestra|ilustra|haz)\b", q) and re.search(r"\b(?:desplazamiento|consecutivo|restale|sumale)\b", q))
     )
     if is_number_line_intent:
-        domain: tuple[float, float] | None = None
-        q_work = q
-        # Extraer dominio explícito («desde menos veinte hasta veinte» / «de -20 a 20»)
-        m_dom = re.search(r"(?:desde|de)\s+(.+?)\s+(?:hasta|a)\s+([a-z0-9.,/\s-]+?)(?=,|\.|;|\s+(?:ubica|y|coloca|pon|situa)|$)", q_work)
-        if m_dom:
-            d_lo = parse_spanish_number(m_dom.group(1))
-            d_hi = parse_spanish_number(m_dom.group(2))
-            if d_lo is not None and d_hi is not None and float(d_hi) > float(d_lo):
-                domain = (float(d_lo), float(d_hi))
-                q_work = q_work[:m_dom.start()] + " " + q_work[m_dom.end():]
-
-        show_dist = bool(re.search(r"\b(?:distancia\s+al\s+origen|valor\s+absoluto)\b", q))
-        disps: list[Fraction] = []
-        start_val: Fraction | None = None
-
-        # Caso 3a: «ubica X y réstale/súmale Y» (PRUEBA B: «Ubica tres cuartos y réstale cinco medios»)
-        m_op = re.search(
-            r"ubica(?:r)?\s+(?:el\s+)?(.+?)\s+y\s+(restale|resta|sumale|suma)\s+(?:el\s+)?(.+?)(?=$|,|\.)",
-            q_work,
-        )
-        if m_op:
-            start_val = parse_spanish_number(m_op.group(1))
-            delta_v = parse_spanish_number(m_op.group(3))
-            if start_val is not None and delta_v is not None:
-                op_w = m_op.group(2)
-                disps.append(-abs(delta_v) if op_w.startswith("rest") else abs(delta_v))
-
-        # Caso 3b: «ubica X, desplázalo N unidades hacia la derecha/izquierda» (PRUEBA A)
-        if start_val is None:
-            m_ub = re.search(r"(?:ubica(?:r)?|coloca|situa|pon)\s+(?:el\s+|en\s+)?(.+?)(?=,|\s+(?:desplaza|mueve|avanza|retrocede|y\s+)|$)", q_work)
-            if m_ub:
-                start_val = parse_spanish_number(m_ub.group(1))
-            for md in re.finditer(
-                r"(?:desplaza(?:lo|rlo)?|mueve(?:lo)?|avanza|retrocede|sumale|restale)\s+(.+?)(?=(?:,|y\s+(?:muestra|calcula|desplaza|mueve|luego|ahora)|$))",
-                q_work,
-            ):
-                seg = md.group(1)
-                amt = parse_spanish_number(seg)
-                if amt is not None:
-                    if re.search(r"\b(?:izquierda|atras|retrocede|negativ)\b", seg) or md.group(0).startswith(("retrocede", "restale")):
-                        disps.append(-abs(amt))
-                    else:
-                        disps.append(abs(amt))
-
-        # Caso 3c: cadena aritmética «menos cuatro más siete menos seis» (PRUEBA C)
-        if start_val is None:
-            nums = extract_all_numbers(q_work)
-            if nums:
-                start_val = nums[0][0]
-                for fval, _, _, _ in nums[1:]:
-                    disps.append(fval)
-
+        start_val, disps, domain, show_dist = _extract_sequential_number_line_spec(q)
         if start_val is not None:
             return build_dynamic_number_line_scene(
                 start=start_val,
@@ -1541,6 +1770,91 @@ def compose_dsl_from_prompt(text: str, *, request_id: str = "") -> dict[str, Any
                 a_l, b_l = float(fa), float(fb)
         return build_dynamic_cartesian_scene(kind="curve_area", params={"expr": expr, "a": a_l, "b": b_l}, request_id=req)
 
+    # 4e. Apertura directa del plano cartesiano 60 FPS ("abre el plano cartesiano", "muestra el plano cartesiano")
+    if re.search(r"\bplano\s+cartesiano\b", q):
+        return build_dynamic_cartesian_scene(kind="vectors_sum", params={"ux": 3, "uy": 2, "vx": -1, "vy": 4}, request_id=req)
+
+    return None
+
+
+def apply_direct_dsl_parameters(
+    active_scene: dict[str, Any] | None,
+    params: dict[str, Any],
+    *,
+    request_id: str = "",
+) -> dict[str, Any] | None:
+    """Reconstruye limpiamente una escena MathSceneDSL cuando el usuario edita valores manualmente en UI."""
+    if not active_scene or active_scene.get("engine") != "dsl_continuous" or not isinstance(params, dict):
+        return None
+    sid = str(active_scene.get("scene_id") or "")
+    cur = dict(active_scene.get("parameters") or {})
+    merged = {**cur, **params}
+    req = request_id or f"man-{uuid4().hex[:10]}"
+
+    if sid == "dynamic_number_line":
+        start_f = parse_spanish_number(str(merged.get("start", "0")))
+        if start_f is None:
+            try:
+                start_f = Fraction(str(merged.get("start_num", 0))).limit_denominator(100)
+            except Exception:
+                start_f = Fraction(0, 1)
+        raw_disps = merged.get("displacements") or []
+        disps_f: list[Fraction] = []
+        for item in raw_disps:
+            d = parse_spanish_number(str(item))
+            if d is not None:
+                disps_f.append(d)
+        dom_raw = merged.get("domain")
+        if dom_raw is None and "min_x" in merged and "max_x" in merged:
+            dom_raw = [merged["min_x"], merged["max_x"]]
+        dom = (float(dom_raw[0]), float(dom_raw[1])) if isinstance(dom_raw, (list, tuple)) and len(dom_raw) == 2 and float(dom_raw[1]) > float(dom_raw[0]) else None
+        show_dist = bool(merged.get("show_distance", merged.get("show_abs", False)))
+        rebuilt = build_dynamic_number_line_scene(
+            start=start_f,
+            displacements=disps_f,
+            domain=dom,
+            show_distance=show_dist,
+            show_grid=bool(merged.get("show_grid", False)),
+            request_id=req,
+        )
+        return {"kind": "scene_morph", "scene": rebuilt, "preserve_time": False, "reply": "Recta actualizada.", "request_id": req}
+
+    if sid == "dynamic_binomial_square":
+        a_v = Fraction(str(merged.get("a", 4))).limit_denominator(50)
+        b_v = Fraction(str(merged.get("b", 3))).limit_denominator(50)
+        rebuilt = build_dynamic_binomial_square_scene(a=a_v, b=b_v, show_grid=bool(merged.get("show_grid")), request_id=req)
+        return {"kind": "scene_morph", "scene": rebuilt, "preserve_time": True, "reply": "Binomio actualizado.", "request_id": req}
+
+    if sid == "dynamic_pythagoras":
+        a_v = Fraction(str(merged.get("a", 3))).limit_denominator(50)
+        b_v = Fraction(str(merged.get("b", 4))).limit_denominator(50)
+        rebuilt = build_dynamic_pythagoras_scene(a=a_v, b=b_v, show_grid=bool(merged.get("show_grid")), request_id=req)
+        return {"kind": "scene_morph", "scene": rebuilt, "preserve_time": True, "reply": "Pitágoras actualizado.", "request_id": req}
+
+    if sid == "dynamic_parentheses_power":
+        base_v = abs(Fraction(str(merged.get("base", 3))).limit_denominator(50))
+        exp_n = int(merged.get("exponent", 2))
+        rebuilt = build_parentheses_power_comparison_scene(base=base_v, exponent=exp_n, request_id=req)
+        return {"kind": "scene_morph", "scene": rebuilt, "preserve_time": True, "reply": "Base actualizada.", "request_id": req}
+
+    if active_scene.get("domain_kind") == "cartesian_2d":
+        mode_map = {
+            "vectors": "vectors_sum",
+            "vectors_sum": "vectors_sum",
+            "distance": "two_points_distance",
+            "two_points_distance": "two_points_distance",
+            "circle": "circle_polygon",
+            "circle_polygon": "circle_polygon",
+            "curve": "curve_area",
+            "curve_area": "curve_area",
+        }
+        raw_kind = str(merged.get("kind") or merged.get("mode") or sid.replace("dynamic_", "") or "vectors_sum")
+        kind = mode_map.get(raw_kind, raw_kind)
+        if "polygon_sides" in merged and "sides" not in merged:
+            merged["sides"] = merged["polygon_sides"]
+        rebuilt = build_dynamic_cartesian_scene(kind=kind, params=merged, show_grid=bool(merged.get("show_grid", True)), request_id=req)
+        return {"kind": "scene_morph", "scene": rebuilt, "preserve_time": False, "reply": "Plano cartesiano actualizado.", "request_id": req}
+
     return None
 
 
@@ -1555,10 +1869,11 @@ def mutate_active_dsl_scene(active_scene: dict[str, Any] | None, text: str, *, r
         return None
 
     # Si la instrucción formula un problema NUEVO explícito (p.ej. «Ubica tres cuartos y réstale cinco medios»,
-    # «Construye...», «Representa...», «Dibuja los vectores...»), NO mutar la escena anterior.
+    # «Construye...», «Representa...», «Dibuja los vectores...», «Pitágoras...», «Vamos de nuevo... en el origen»), NO mutar la escena anterior.
     if re.search(
         r"\b(?:ubica(?:r)?|construye|representa|dibuja|crea\s+una?|binomio\s+al\s+cuadrado|"
-        r"circunferencia|diferencia\s+entre|vectores?)\b",
+        r"pitagoras|circunferencia|diferencia\s+entre|vectores?|plano\s+cartesiano|"
+        r"vamos\s+de\s+nuevo|otra\s+vez.*origen|centre\s+el\s+punto|centra\s+el\s+punto|empieza\s+en\s+el\s+origen)\b",
         q,
     ):
         return None
@@ -1589,26 +1904,62 @@ def mutate_active_dsl_scene(active_scene: dict[str, Any] | None, text: str, *, r
             updated["timeline"].insert(0, {"id": f"tl_g_{req[-4:]}", "action": "fade_in", "target": "bg_grid", "t_start": 0.0, "t_end": 0.35, "easing": "smoothstep"})
         return {"kind": "scene_morph", "scene": updated, "preserve_time": True, "reply": "" if silent else "Cuadrícula añadida.", "request_id": req}
 
-    # B. Mutación de Binomio al cuadrado (PRUEBA E: «Ahora cambia a por cinco sin reiniciar toda la demostración»)
+    # B. Mutación de Binomio al cuadrado (PRUEBA E: «Ahora cambia a por cinco sin reiniciar toda la demostración» o «cambia a a 5 y b a 2»)
     if scene_id == "dynamic_binomial_square":
-        m_var = re.search(r"\b(?:cambia|pon|ajusta|actualiza)\s+(?:el\s+valor\s+de\s+)?(a|b)\s+(?:por|a|=|en)\s+([a-z0-9.,/\s-]+?)(?=\s+sin\b|\s+y\b|$)", q)
-        if m_var:
-            vname = m_var.group(1).lower()
-            vnum = parse_spanish_number(m_var.group(2))
-            if vnum is not None and vnum > 0:
-                a_now = Fraction(str(params.get("a", 4)))
-                b_now = Fraction(str(params.get("b", 3)))
-                if vname == "a":
-                    a_now = vnum
-                else:
-                    b_now = vnum
+        if re.search(r"\b(?:cambia|pon|ajusta|actualiza|haz)\b", q):
+            a_now = Fraction(str(params.get("a", 4)))
+            b_now = Fraction(str(params.get("b", 3)))
+            changed_parts: list[str] = []
+            for vname in ("a", "b"):
+                mv = re.search(
+                    rf"\b(?:el\s+valor\s+de\s+)?{vname}\s+(?:por|a|=|en|igual\s+a)\s+([a-z0-9.,/\s-]+?)(?=\s+sin\b|\s+y\b|\s*,|$)",
+                    q,
+                )
+                if mv:
+                    vnum = parse_spanish_number(mv.group(1))
+                    if vnum is not None and vnum > 0:
+                        if vname == "a":
+                            a_now = vnum
+                        else:
+                            b_now = vnum
+                        changed_parts.append(f"{vname} = {_fmt_frac(vnum)}")
+            if changed_parts:
                 rebuilt = build_dynamic_binomial_square_scene(a=a_now, b=b_now, show_grid=bool(params.get("show_grid")), request_id=req)
                 tot_s = _fmt_frac(Fraction(str(rebuilt["verified_math"]["total_area"])))
                 return {
                     "kind": "scene_morph",
                     "scene": rebuilt,
                     "preserve_time": True,
-                    "reply": "" if silent else f"Actualizado: {vname} = {_fmt_frac(vnum)}, área total {tot_s}.",
+                    "reply": "" if silent else f"Actualizado: {', '.join(changed_parts)}, área total {tot_s}.",
+                    "request_id": req,
+                }
+
+    # B2. Mutación de Teorema de Pitágoras (cambiar cateto a, b o ambos sin reiniciar)
+    if scene_id == "dynamic_pythagoras":
+        if re.search(r"\b(?:cambia|pon|ajusta|actualiza|haz)\b", q):
+            a_now = Fraction(str(params.get("a", 3)))
+            b_now = Fraction(str(params.get("b", 4)))
+            changed_parts = []
+            for vname in ("a", "b"):
+                mv = re.search(
+                    rf"\b(?:el\s+valor\s+de\s+|el\s+cateto\s+|cateto\s+)?{vname}\s+(?:por|a|=|en|igual\s+a)\s+([a-z0-9.,/\s-]+?)(?=\s+sin\b|\s+y\b|\s*,|$)",
+                    q,
+                )
+                if mv:
+                    vnum = parse_spanish_number(mv.group(1))
+                    if vnum is not None and vnum > 0:
+                        if vname == "a":
+                            a_now = vnum
+                        else:
+                            b_now = vnum
+                        changed_parts.append(f"{vname} = {_fmt_frac(vnum)}")
+            if changed_parts:
+                rebuilt = build_dynamic_pythagoras_scene(a=a_now, b=b_now, show_grid=bool(params.get("show_grid")), request_id=req)
+                return {
+                    "kind": "scene_morph",
+                    "scene": rebuilt,
+                    "preserve_time": True,
+                    "reply": "" if silent else f"Actualizado {', '.join(changed_parts)}; hipotenusa {rebuilt['verified_math']['c']}.",
                     "request_id": req,
                 }
 

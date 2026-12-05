@@ -255,6 +255,8 @@ class Session:
         self.chronos = ChronosTimer()
         self._pending_chronos_announcement: str | None = None
         self._client_speaking: bool = False
+        self._user_mic_speaking: bool = False
+        self.recent_high_five_mono: float = 0.0
         self._chronos_announce_task: asyncio.Task | None = None
         self.teaching_mode: bool = False
         self.silence_timeout_secs: float = DEFAULT_SILENCE_SECS
@@ -464,6 +466,25 @@ class Session:
             return ""
         from .cognitive.calculus_engine import summarize_calculus_state_for_prompt
         return summarize_calculus_state_for_prompt(self.calculus_payload)
+
+    def build_math_studio_prompt_context(self) -> str:
+        sc = self.math_studio_scene
+        if not isinstance(sc, dict) or not sc.get("scene_id"):
+            return ""
+        params = sc.get("parameters") or {}
+        return (
+            f"[MATH_STUDIO_ACTIVO: scene_id={sc.get('scene_id')}; título={sc.get('title', '')}; "
+            f"parámetros={params}. Si el usuario pide modificar, corregir, ajustar, repetir con otros números "
+            f"o construir una escena matemática, ejecuta math_studio.mutate_scene o math_studio.compose_scene "
+            f"directamente; no te limites a responder solo con una tarjeta de texto.]"
+        )
+
+    def consume_recent_high_five(self, window_s: float = 6.5) -> bool:
+        if self.recent_high_five_mono <= 0.0:
+            return False
+        age = time.monotonic() - self.recent_high_five_mono
+        self.recent_high_five_mono = 0.0
+        return age <= window_s
 
     async def handle_proactive_event(self, event):
         """Despacha un acontecimiento autónomo (temporizador, recordatorio, agenda o gesto) hacia el cliente."""
@@ -1697,8 +1718,13 @@ class Session:
                     text = await self.providers.transcribe(pcm, privacy_local_only=self.privacy_local_only)
                 turn_marks["stt_final_ms"] = (time.perf_counter() - t_stt0) * 1000.0
                 if not text:
-                    raise Fault("No entendí ese turno. Prueba de nuevo más cerca del micrófono.")
+                    record(self.turn, "stt_ignored_silence", turn_marks["stt_final_ms"], "ok", f"bytes={len(pcm)}")
+                    await self.emit_state("escuchando" if self.microphone else "listo")
+                    await self.send("done")
+                    return
                 await self.send("transcript", text=text)
+
+            recent_high_five = self.consume_recent_high_five(window_s=6.5)
 
             t_int0 = time.perf_counter()
             fast_cmd = fast_command_router.route(
@@ -1713,6 +1739,15 @@ class Session:
             record(self.turn, "intent_classified", turn_marks["intent_classified_ms"], "ok", intent_class)
 
             if fast_cmd is not None:
+                if (
+                    recent_high_five
+                    and fast_cmd.get("action") not in {"high_five", "hard_stop"}
+                    and not fast_cmd.get("silent")
+                ):
+                    fast_cmd = dict(fast_cmd)
+                    base_r = str(fast_cmd.get("reply") or "").strip()
+                    paisa_r = next_paisa_high_five_phrase()
+                    fast_cmd["reply"] = f"{base_r} {paisa_r}".strip()
                 handled = await self.execute_fast_command(fast_cmd, text, speak=speak, marks=turn_marks)
                 if handled:
                     return
@@ -1959,6 +1994,18 @@ class Session:
                 calc_ctx_block = self.build_calculus_prompt_context(text)
                 if calc_ctx_block:
                     llm_question = f"{llm_question}\n\n{calc_ctx_block}"
+                ms_ctx_block = self.build_math_studio_prompt_context()
+                if ms_ctx_block:
+                    llm_question = f"{llm_question}\n\n{ms_ctx_block}"
+                if recent_high_five:
+                    llm_question = (
+                        f"{llm_question}\n\n"
+                        "[GESTO SINCRONIZADO EN CÁMARA: El usuario acaba de chocar los cinco (High Five) "
+                        "contigo hace un instante mientras hablaba. Responde en UNA sola intervención natural, "
+                        "breve y cálida que atienda lo que dijo (por ejemplo despedida o cierre de clase) y "
+                        "corresponda el High Five con cercanía paisa natural (como «¡La buena mi socio, nos pillamos!»), "
+                        "sin sonar robótico ni generar dos respuestas separadas.]"
+                    )
                 if teaching_active or intent_class in {"ACTION", "SHORT_ANSWER"}:
                     if intent_class == "EXPLANATION":
                         policy_note = (
@@ -2994,6 +3041,18 @@ class Session:
                 else:
                     self._chronos_announce_task = asyncio.create_task(self._announce_chronos_completion(prompt_msg))
             return
+        if op == "gesture_event":
+            gesture = str(msg.get("gesture") or "").strip().lower()
+            if gesture == "high_five":
+                self.recent_high_five_mono = time.monotonic()
+                record(
+                    self.turn or "gesture",
+                    "gesture_high_five",
+                    0.0,
+                    "ok",
+                    f"mic_speaking={self._user_mic_speaking} job_busy={bool(self.job and not self.job.done())}",
+                )
+            return
         if op == "sensor_status":
             payload = msg.get("sensors") if isinstance(msg.get("sensors"), dict) else {k: v for k, v in msg.items() if k != "type"}
             self.sensor_state.update(payload)
@@ -3101,6 +3160,8 @@ class Session:
                 self.microphone.set_silence_timeout(self.silence_timeout_secs)
             await self.send("mic_ready", silence_timeout_secs=self.silence_timeout_secs)
         elif op == "mic_off" and self.microphone:
+            self._user_mic_speaking = False
+            await self.send("mic_speech", active=False)
             await self.microphone.vad.cleanup()
             self.microphone = None
         if op not in {"text", "replay"}:
@@ -3127,6 +3188,8 @@ class Session:
             return
         event, pcm = await self.microphone.feed(data)
         if event == "start":
+            self._user_mic_speaking = True
+            await self.send("mic_speech", active=True)
             # Caso 1: el usuario retomó la frase dentro del margen de gracia (400 ms) -> unir al audio pendiente
             if self._pending_voice_task is not None and not self._pending_voice_task.done():
                 self._cancel_pending_voice_timer(clear_buffer=False)
@@ -3167,6 +3230,8 @@ class Session:
                     chronos_state=self.chronos.status(),
                 )
                 if fast_match is not None:
+                    self._user_mic_speaking = False
+                    await self.send("mic_speech", active=False)
                     self.microphone.flush()
                     self._cancel_pending_voice_timer(clear_buffer=True)
                     self._inflight_voice_pcm = b""
@@ -3184,6 +3249,8 @@ class Session:
                     )
                     return
         elif event == "end":
+            self._user_mic_speaking = False
+            await self.send("mic_speech", active=False)
             record(self.turn, "vad_analisis", self.microphone.elapsed_vad)
             self.microphone.elapsed_vad = 0
             record(self.turn, "audio_entrada", len(pcm) / 32)
@@ -3197,6 +3264,8 @@ class Session:
             self._cancel_pending_voice_timer(clear_buffer=False)
             self._pending_voice_task = asyncio.create_task(self._dispatch_coalesced_voice())
         elif event == "limit":
+            self._user_mic_speaking = False
+            await self.send("mic_speech", active=False)
             self._cancel_pending_voice_timer(clear_buffer=True)
             self._inflight_voice_pcm = b""
             await self.emit_system_notice(
