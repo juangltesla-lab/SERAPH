@@ -1223,3 +1223,224 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
   border-color:#62f7e8;
   box-shadow:0 0 42px rgba(255,213,132,.62), 0 0 22px rgba(98,247,232,.55);
 }
+
+/* =========================================================================
+   SERAPH CHRONOS — Temporizador Holográfico Inteligente (3 modos persistentes)
+   ========================================================================= */
+.chronos-host{
+  position:fixed;
+  inset:0;
+  z-index:9200;
+  pointer-events:none;
+}
+.chronos-host[hidden]{display:none!important}
+.chronos-backdrop{
+  display:none;
+  position:fixed;
+  inset:0;
+  background:radial-gradient(circle at 50% 45%, rgba(8,29,40,.84), rgba(3,10,16,.94) 72%);
+  backdrop-filter:blur(12px);
+  pointer-events:auto;
+}
+.chronos-host[data-mode="fullscreen"] .chronos-backdrop{display:block}
+.chronos-host[data-mode="fullscreen"]{
+  display:flex;
+  align-items:center;
+  justify-content:center;
+}
+
+.chronos-card{
+  pointer-events:auto;
+  position:fixed;
+  top:72px;
+  right:20px;
+  width:328px;
+  background:linear-gradient(155deg, rgba(7,22,32,.93), rgba(4,14,22,.96));
+  border:1.5px solid rgba(77,243,227,.42);
+  border-radius:18px;
+  box-shadow:0 18px 46px rgba(0,0,0,.62), 0 0 28px rgba(77,243,227,.16), inset 0 0 24px rgba(77,243,227,.05);
+  backdrop-filter:blur(14px);
+  color:#e8f8f7;
+  overflow:hidden;
+  transition:border-color .35s ease, box-shadow .35s ease, transform .25s ease;
+  user-select:none;
+}
+.chronos-host[data-mode="fullscreen"] .chronos-card{
+  position:relative;
+  top:auto;right:auto;left:auto;
+  width:min(520px, 92vw);
+  border-radius:26px;
+  border-color:rgba(244,196,107,.58);
+  box-shadow:0 26px 80px rgba(0,0,0,.78), 0 0 60px rgba(77,243,227,.24), 0 0 36px rgba(244,196,107,.18);
+}
+.chronos-host[data-mode="minimized"] .chronos-card{
+  top:64px;
+  right:18px;
+  width:auto;
+  min-width:214px;
+  max-width:320px;
+  border-radius:999px;
+  border-color:rgba(77,243,227,.5);
+}
+
+.chronos-card[data-phase="warning"]{
+  border-color:rgba(244,196,107,.75);
+  box-shadow:0 18px 46px rgba(0,0,0,.64), 0 0 34px rgba(244,196,107,.28);
+}
+.chronos-card[data-phase="critical"]{
+  border-color:rgba(255,138,91,.88);
+  animation:chronosCriticalPulse 1.15s ease-in-out infinite;
+}
+.chronos-card[data-phase="completed"]{
+  border-color:rgba(244,196,107,.95);
+  box-shadow:0 20px 54px rgba(0,0,0,.72), 0 0 44px rgba(244,196,107,.42), 0 0 24px rgba(77,243,227,.28);
+}
+@keyframes chronosCriticalPulse{
+  0%,100%{box-shadow:0 16px 42px rgba(0,0,0,.65), 0 0 22px rgba(255,138,91,.30)}
+  50%{box-shadow:0 16px 48px rgba(0,0,0,.72), 0 0 42px rgba(255,168,91,.62)}
+}
+
+.chronos-head{
+  display:flex;align-items:center;justify-content:space-between;gap:.45rem;
+  padding:.48rem .68rem;
+  background:rgba(10,30,42,.72);
+  border-bottom:1px solid rgba(77,243,227,.18);
+  cursor:grab;
+}
+.chronos-head:active{cursor:grabbing}
+.chronos-host[data-mode="fullscreen"] .chronos-head{cursor:default;padding:.72rem 1rem}
+.chronos-brand{display:flex;align-items:center;gap:.34rem;min-width:0;flex:1 1 auto;overflow:hidden}
+.chronos-dot{
+  width:8px;height:8px;border-radius:50%;
+  background:#4df3e3;
+  box-shadow:0 0 10px #4df3e3;
+  flex-shrink:0;
+}
+.chronos-card[data-state="paused"] .chronos-dot{background:#f4c46b;box-shadow:0 0 8px #f4c46b}
+.chronos-card[data-phase="completed"] .chronos-dot{background:#34d399;box-shadow:0 0 12px #34d399}
+.chronos-tag{font:700 .63rem var(--mono);letter-spacing:.08em;color:#f4c46b;white-space:nowrap}
+.chronos-state-pill{
+  font:700 .56rem var(--mono);letter-spacing:.05em;
+  padding:.08rem .36rem;border-radius:999px;white-space:nowrap;
+  background:rgba(77,243,227,.14);border:1px solid rgba(77,243,227,.35);color:#8df8ee;
+}
+.chronos-card[data-phase="warning"] .chronos-state-pill,
+.chronos-card[data-phase="critical"] .chronos-state-pill{
+  background:rgba(244,196,107,.18);border-color:rgba(244,196,107,.55);color:#ffe4a8;
+}
+.chronos-mode-btns{display:flex;align-items:center;gap:.2rem;flex-shrink:0}
+.chr-icon-btn{
+  background:rgba(8,26,36,.85);border:1px solid rgba(125,197,189,.25);color:#cdeae8;
+  border-radius:7px;width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;
+  font-size:.74rem;cursor:pointer;transition:all .16s ease;padding:0;
+}
+.chr-icon-btn:hover,.chr-icon-btn.is-active{border-color:#4df3e3;color:#4df3e3;background:rgba(77,243,227,.14)}
+.chr-icon-btn.chr-close:hover{border-color:#f87171;color:#fca5a5;background:rgba(239,68,68,.16)}
+
+.chronos-body{
+  display:flex;flex-direction:column;align-items:center;gap:.48rem;
+  padding:.58rem .75rem .72rem;
+}
+.chronos-host[data-mode="fullscreen"] .chronos-body{padding:1.1rem 1.4rem 1.35rem;gap:.82rem}
+
+.chronos-dial-wrap{
+  position:relative;
+  width:min(210px, 72%);
+  aspect-ratio:1/1;
+  display:flex;align-items:center;justify-content:center;
+}
+.chronos-host[data-mode="fullscreen"] .chronos-dial-wrap{width:min(310px, 74vw)}
+.chronos-svg{width:100%;height:100%;overflow:visible}
+.chr-tick-major{stroke:rgba(244,196,107,.65);stroke-width:1.8}
+.chr-tick-minor{stroke:rgba(77,243,227,.26);stroke-width:1.0}
+.chr-ring-gold-dashed{
+  fill:none;stroke:rgba(244,196,107,.52);stroke-width:1.6;stroke-dasharray:8 7;
+}
+.chr-ring-cyan-thin{
+  fill:none;stroke:rgba(77,243,227,.38);stroke-width:1.25;stroke-dasharray:18 10;
+}
+.chr-node-gold{fill:#f4c46b;filter:drop-shadow(0 0 4px #f4c46b)}
+.chr-node-cyan{fill:#4df3e3;filter:drop-shadow(0 0 4px #4df3e3)}
+.chr-orbit-outer{transform-origin:130px 130px;animation:chronosOrbitCCW 26s linear infinite}
+.chr-orbit-inner{transform-origin:130px 130px;animation:chronosOrbitCW 16s linear infinite}
+.chronos-card[data-state="paused"] .chr-orbit-outer,
+.chronos-card[data-state="paused"] .chr-orbit-inner{animation-play-state:paused}
+@keyframes chronosOrbitCW{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+@keyframes chronosOrbitCCW{from{transform:rotate(360deg)}to{transform:rotate(0deg)}}
+
+.chr-progress-track{fill:none;stroke:rgba(77,243,227,.14);stroke-width:7}
+.chr-progress-arc{
+  fill:none;stroke:url(#chronosArcGrad);stroke-width:7.2;stroke-linecap:round;
+  transition:stroke-dashoffset .12s linear;
+  filter:drop-shadow(0 0 6px rgba(77,243,227,.55));
+}
+.chr-core-halo{fill:rgba(6,22,32,.68);stroke:rgba(244,196,107,.24);stroke-width:1.1}
+
+.chronos-center-readout{
+  position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  text-align:center;pointer-events:none;
+}
+.chronos-clock{
+  font:800 1.95rem/1.05 var(--mono);
+  font-variant-numeric:tabular-nums;
+  color:#f4fdfc;
+  text-shadow:0 0 18px rgba(77,243,227,.45);
+  letter-spacing:.03em;
+}
+.chronos-host[data-mode="fullscreen"] .chronos-clock{font-size:3.1rem}
+.chronos-pct{
+  margin-top:.22rem;
+  font:700 .78rem var(--mono);
+  color:#f4c46b;
+}
+.chronos-elapsed{
+  margin-top:.12rem;
+  font:500 .66rem var(--mono);
+  color:#8fb8c2;
+}
+
+.chronos-info{text-align:center;max-width:100%;padding:0 .25rem}
+.chronos-activity{margin:0;font:700 .95rem var(--sans, system-ui, sans-serif);color:#eefaf9}
+.chronos-host[data-mode="fullscreen"] .chronos-activity{font-size:1.25rem}
+.chronos-purpose{margin:.16rem 0 0;font-size:.76rem;color:#99c2cb;line-height:1.3}
+.chronos-complete-banner{
+  margin:.35rem 0 0;padding:.42rem .62rem;border-radius:10px;
+  background:rgba(244,196,107,.14);border:1px solid rgba(244,196,107,.5);
+  color:#fff3d1;font-size:.8rem;line-height:1.35;
+}
+
+.chronos-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:.35rem;width:100%}
+.chronos-actions[hidden]{display:none!important}
+.chr-btn{
+  padding:.28rem .66rem;border-radius:999px;font:600 .76rem var(--sans, system-ui, sans-serif);
+  background:rgba(10,32,44,.9);border:1px solid rgba(77,243,227,.36);color:#e2f8f6;
+  cursor:pointer;transition:all .16s ease;
+}
+.chr-btn:hover{border-color:#4df3e3;background:rgba(77,243,227,.18)}
+.chr-btn-gold{border-color:rgba(244,196,107,.75);color:#ffe8b5;background:rgba(244,196,107,.16)}
+.chr-btn-gold:hover{background:rgba(244,196,107,.28)}
+.chr-btn-danger{border-color:rgba(248,113,113,.65);color:#fecaca;background:rgba(127,29,29,.35)}
+.chr-btn-danger:hover{background:rgba(239,68,68,.32)}
+
+/* Indicador minimizado */
+.chronos-mini-bar{
+  display:flex;align-items:center;gap:.5rem;padding:.32rem .52rem .32rem .42rem;
+}
+.chronos-mini-bar[hidden]{display:none!important}
+.chronos-mini-svg{width:30px;height:30px;flex-shrink:0}
+.chr-mini-track{fill:none;stroke:rgba(77,243,227,.18);stroke-width:3.2}
+.chr-mini-arc{fill:none;stroke:#4df3e3;stroke-width:3.2;stroke-linecap:round;transition:stroke-dashoffset .12s linear}
+.chronos-card[data-phase="warning"] .chr-mini-arc,
+.chronos-card[data-phase="critical"] .chr-mini-arc{stroke:#f4c46b}
+.chronos-mini-meta{display:flex;flex-direction:column;min-width:0;flex:1 1 auto}
+.chronos-mini-clock{font:800 .92rem/1 var(--mono);font-variant-numeric:tabular-nums;color:#f4fdfc}
+.chronos-mini-name{font-size:.68rem;color:#9cc4cd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:130px}
+
+/* Esquina redimensionable en modo flotante */
+.chronos-resize-grip{
+  position:absolute;right:4px;bottom:4px;width:14px;height:14px;cursor:nwse-resize;
+  background:linear-gradient(135deg, transparent 50%, rgba(77,243,227,.55) 50%);
+  border-radius:0 0 10px 0;opacity:.7;
+}
+.chronos-resize-grip[hidden]{display:none!important}
+.chronos-resize-grip:hover{opacity:1}

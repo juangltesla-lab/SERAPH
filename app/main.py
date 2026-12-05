@@ -1068,6 +1068,15 @@ async def get_math_studio_lifecycle(limit: int = 80):
     }
 
 
+@app.get("/api/chronos/status")
+async def get_chronos_status():
+    snap = getattr(app.state, "last_chronos_status", None)
+    return {
+        "ok": True,
+        "chronos": snap or {"state": "idle", "remaining_s": 0.0, "remaining_clock": "00:00", "view_mode": "floating"},
+    }
+
+
 @app.get("/api/observability/metrics")
 async def get_observability_metrics():
     """Métricas estructuradas de observabilidad (SERAPH V3 · Sec. 31)."""

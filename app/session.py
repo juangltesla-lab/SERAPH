@@ -48,10 +48,12 @@ from .cognitive.channel_guard import (
     strip_tool_and_raw_artifacts,
 )
 from .cognitive.communication import build_dual_turn_response, extract_natural_narration_from_visual
+from .cognitive.chronos import ChronosTimer
 from .cognitive.fast_router import (
     classify_teaching_intent,
     detect_math_studio_scene,
     fast_command_router,
+    next_paisa_high_five_phrase,
     spot_fast_command_vosk,
 )
 from .cognitive.math_repr import represent
@@ -250,6 +252,10 @@ class Session:
         self.math_studio_scene: dict | None = None
         self.studio_lifecycle_log: list[dict] = []
         self._pending_visible_events: dict[str, asyncio.Future] = {}
+        self.chronos = ChronosTimer()
+        self._pending_chronos_announcement: str | None = None
+        self._client_speaking: bool = False
+        self._chronos_announce_task: asyncio.Task | None = None
         self.teaching_mode: bool = False
         self.silence_timeout_secs: float = DEFAULT_SILENCE_SECS
         self._pending_acks: dict[str, asyncio.Future] = {}
@@ -858,6 +864,40 @@ class Session:
         queue.put_nowait(None)
         await self.speak_steps(queue, self.turn, False)
 
+    def _sync_chronos_app_state(self, snap: dict) -> None:
+        app_st = getattr(self, "app_state", None)
+        if app_st is not None:
+            app_st.last_chronos_status = snap
+
+    async def _announce_chronos_completion(self, message: str) -> None:
+        """Anuncia el fin de SERAPH Chronos sin solaparse con voz activa."""
+        msg = (message or "").strip()
+        if not msg:
+            return
+        try:
+            await self.send("subtitle", text=msg)
+            await self.send("system_notice", message=msg, level="info")
+            queue: asyncio.Queue = asyncio.Queue()
+            queue.put_nowait({"id": f"chronos-{uuid4().hex[:6]}", "spoken": msg, "brief": msg, "warning": ""})
+            queue.put_nowait(None)
+            await self.speak_steps(queue, f"chronos-{uuid4().hex[:6]}", False)
+            await self.send("turn_audio_complete", played_segments=list(self.played_segments))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            record(self.turn or "chronos", "chronos_announce", 0, "error", str(exc)[:120])
+
+    def _schedule_pending_chronos_announcement(self) -> None:
+        if not self._pending_chronos_announcement:
+            return
+        if self._client_speaking or (self.job and not self.job.done()):
+            return
+        msg = self._pending_chronos_announcement
+        self._pending_chronos_announcement = None
+        if self._chronos_announce_task and not self._chronos_announce_task.done():
+            return
+        self._chronos_announce_task = asyncio.create_task(self._announce_chronos_completion(msg))
+
     async def execute_fast_command(self, cmd: dict, text: str, speak: bool, marks: dict[str, float]) -> bool:
         """Ejecuta comandos deterministas del FastCommandRouter sin LLM y confirma solo tras ACK del frontend."""
         action = str(cmd.get("action") or "")
@@ -1028,11 +1068,70 @@ class Session:
             }
 
         elif action == "high_five":
+            phrase = str(cmd.get("phrase") or reply or next_paisa_high_five_phrase())
+            if not cmd.get("silent"):
+                reply = phrase
             ui_payload = {
                 "action": "high_five",
                 "request_id": f"hf-{uuid4().hex[:10]}",
+                "phrase": phrase,
                 "source": "voice_or_text",
             }
+
+        elif action == "chronos_start":
+            snap = self.chronos.start(
+                float(cmd.get("duration_s") or 300.0),
+                purpose=str(cmd.get("purpose") or ""),
+                activity_name=str(cmd.get("activity_name") or ""),
+                mode=str(cmd.get("mode") or "floating"),
+            )
+            self._sync_chronos_app_state(snap)
+            ui_payload = {"action": "chronos_update", "chronos": snap}
+
+        elif action == "chronos_pause":
+            snap = self.chronos.pause()
+            self._sync_chronos_app_state(snap)
+            if snap["state"] == "idle":
+                reply = "No hay ningún contador activo."
+            ui_payload = {"action": "chronos_update", "chronos": snap}
+
+        elif action == "chronos_resume":
+            snap = self.chronos.resume()
+            self._sync_chronos_app_state(snap)
+            if snap["state"] == "idle":
+                reply = "No hay ningún contador pausado."
+            ui_payload = {"action": "chronos_update", "chronos": snap}
+
+        elif action == "chronos_extend":
+            snap = self.chronos.extend(float(cmd.get("duration_s") or 300.0))
+            self._sync_chronos_app_state(snap)
+            self._pending_chronos_announcement = None
+            ui_payload = {"action": "chronos_update", "chronos": snap}
+
+        elif action == "chronos_restart":
+            snap = self.chronos.restart()
+            self._sync_chronos_app_state(snap)
+            self._pending_chronos_announcement = None
+            ui_payload = {"action": "chronos_update", "chronos": snap}
+
+        elif action == "chronos_mode":
+            snap = self.chronos.set_mode(str(cmd.get("mode") or "minimized"))
+            self._sync_chronos_app_state(snap)
+            if snap["state"] == "idle":
+                reply = "No hay ningún contador activo."
+            ui_payload = {"action": "chronos_update", "chronos": snap}
+
+        elif action == "chronos_stop":
+            snap = self.chronos.stop()
+            self._sync_chronos_app_state(snap)
+            self._pending_chronos_announcement = None
+            ui_payload = {"action": "chronos_update", "chronos": snap}
+
+        elif action == "chronos_status":
+            snap = self.chronos.status()
+            self._sync_chronos_app_state(snap)
+            reply = self.chronos.spoken_status()
+            ui_payload = {"action": "chronos_update", "chronos": snap} if snap["state"] != "idle" else None
 
         elif action in {"pause_all", "resume_all", "calculus_toggle", "calculus_zoom", "reset_view", "volume_step", "rotate_3d"}:
             if action == "calculus_zoom":
@@ -1060,7 +1159,7 @@ class Session:
                 elif action == "astro_fast_goto" and ack_ok and ack_detail:
                     reply = f"Centrado en {ui_payload.get('target', 'el objetivo')} ({ack_detail})."
                 elif action == "high_five" and ack_ok and ack_detail == "waiting_hand":
-                    reply = "¡Choca esos cinco! Muestra tu mano a la cámara."
+                    reply = f"{reply} ¡Acerca la mano!" if reply else "¡Hágale mi socio, acerca la mano!"
             else:
                 await self.send("ui_command", **ui_payload)
 
@@ -1092,6 +1191,7 @@ class Session:
         )
         await self.emit_state("listo")
         await self.send("done")
+        self._schedule_pending_chronos_announcement()
         return True
 
     async def execute_voice_command(self, cmd: dict, speak: bool) -> bool:
@@ -1601,7 +1701,11 @@ class Session:
                 await self.send("transcript", text=text)
 
             t_int0 = time.perf_counter()
-            fast_cmd = fast_command_router.route(text, active_scene=self.math_studio_scene)
+            fast_cmd = fast_command_router.route(
+                text,
+                active_scene=self.math_studio_scene,
+                chronos_state=self.chronos.status(),
+            )
             edu_mode_now = getattr(education_manager.mode, "value", "") if hasattr(education_manager, "mode") else ""
             teaching_active = bool(self.teaching_mode or edu_mode_now == "docente_asistente")
             intent_class = classify_teaching_intent(text, fast_match=fast_cmd, teaching_mode=teaching_active)
@@ -2713,6 +2817,7 @@ class Session:
                 with suppress(asyncio.CancelledError):
                     await audio_job
             record(self.turn, "turno_servidor", (time.perf_counter() - self.started) * 1000, outcome)
+            self._schedule_pending_chronos_announcement()
 
     async def replay(self, card, steps, detailed):
         await self.emit_state("procesando", math_active=card.get("math", False), layer="sintesis_voz")
@@ -2727,16 +2832,23 @@ class Session:
     async def control(self, msg: dict):
         op = msg.get("type")
         if op == "playback":
-            if msg.get("event") in {"inicio", "fin", "error", "cancelado"}:
+            ev_name = msg.get("event")
+            if ev_name == "inicio":
+                self._client_speaking = True
+            elif ev_name in {"fin", "cancelado", "error"}:
+                self._client_speaking = False
+            if ev_name in {"inicio", "fin", "error", "cancelado"}:
                 for generation, turn, started in reversed(self.recent_turns):
                     if msg.get("gen") == generation:
                         record(
                             turn,
-                            "reproduccion_" + msg["event"],
+                            "reproduccion_" + ev_name,
                             (time.perf_counter() - started) * 1000,
-                            "error" if msg["event"] == "error" else "ok",
+                            "error" if ev_name == "error" else "ok",
                         )
                         break
+            if not self._client_speaking:
+                self._schedule_pending_chronos_announcement()
             return
         if op == "mic_flush":
             if self.microphone:
@@ -2832,6 +2944,55 @@ class Session:
                 vis_fut = self._pending_visible_events.get(req_id)
                 if vis_fut and not vis_fut.done():
                     vis_fut.set_result(ev)
+            return
+        if op == "chronos_action":
+            act = str(msg.get("action") or "").strip().lower()
+            snap = None
+            if act == "pause":
+                snap = self.chronos.pause()
+            elif act == "resume":
+                snap = self.chronos.resume()
+            elif act == "extend":
+                snap = self.chronos.extend(float(msg.get("duration_s") or 300.0))
+                self._pending_chronos_announcement = None
+            elif act == "restart":
+                snap = self.chronos.restart()
+                self._pending_chronos_announcement = None
+            elif act == "stop":
+                snap = self.chronos.stop()
+                self._pending_chronos_announcement = None
+            elif act == "set_mode":
+                snap = self.chronos.set_mode(str(msg.get("mode") or "floating"))
+            elif act == "sync" and isinstance(msg.get("snapshot"), dict):
+                s = msg["snapshot"]
+                st_in = str(s.get("state") or "idle")
+                if st_in in {"running", "paused", "completed"} and self.chronos.state == "idle":
+                    dur = max(1.0, float(s.get("remaining_s") or s.get("total_duration_s") or 60.0))
+                    self.chronos.start(
+                        dur,
+                        purpose=str(s.get("purpose") or ""),
+                        activity_name=str(s.get("activity_name") or ""),
+                        mode=str(s.get("view_mode") or "floating"),
+                    )
+                    if st_in == "paused":
+                        self.chronos.pause()
+                    elif st_in == "completed":
+                        self.chronos.mark_completed()
+                snap = self.chronos.status()
+            if snap is not None:
+                self._sync_chronos_app_state(snap)
+            return
+        if op == "chronos_completed":
+            snap = self.chronos.mark_completed()
+            self._sync_chronos_app_state(snap)
+            prompt_msg = self.chronos.completion_prompt()
+            if not self.chronos.completion_announced:
+                self.chronos.completion_announced = True
+                await self.send("ui_command", action="chronos_update", chronos=snap)
+                if self._client_speaking or (self.job and not self.job.done()):
+                    self._pending_chronos_announcement = prompt_msg
+                else:
+                    self._chronos_announce_task = asyncio.create_task(self._announce_chronos_completion(prompt_msg))
             return
         if op == "sensor_status":
             payload = msg.get("sensors") if isinstance(msg.get("sensors"), dict) else {k: v for k, v in msg.items() if k != "type"}
@@ -3000,7 +3161,11 @@ class Session:
             spotted = await asyncio.to_thread(spot_fast_command_vosk, pcm, extended=is_ext)
             spot_ms = (time.perf_counter() - t_spot0) * 1000.0
             if spotted:
-                fast_match = fast_command_router.route(spotted, active_scene=self.math_studio_scene)
+                fast_match = fast_command_router.route(
+                    spotted,
+                    active_scene=self.math_studio_scene,
+                    chronos_state=self.chronos.status(),
+                )
                 if fast_match is not None:
                     self.microphone.flush()
                     self._cancel_pending_voice_timer(clear_buffer=True)

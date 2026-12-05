@@ -17,11 +17,29 @@ import unicodedata
 from typing import Any
 
 from .. import config
+from .chronos import parse_chronos_command
 from .math_scene_dsl import (
     compose_dsl_from_prompt,
     is_silent_only_request,
     mutate_active_dsl_scene,
 )
+
+PAISA_HIGH_FIVE_PHRASES: tuple[str, ...] = (
+    "¡La buena mi socio, nos pillamos!",
+    "¡Esa es, parcero! ¡Choca esos cinco, qué nota!",
+    "¡Hágale pues mi hermano, la buena!",
+    "¡Qué chimba, socio! ¡Todo bien, todo bonito!",
+    "¡Con toda, parce! ¡Ahí estamos firmes!",
+    "¡Epa, mi socio! ¡Así es que se trabaja, pues!",
+)
+_PAISA_HF_IDX = 0
+
+
+def next_paisa_high_five_phrase() -> str:
+    global _PAISA_HF_IDX
+    phrase = PAISA_HIGH_FIVE_PHRASES[_PAISA_HF_IDX % len(PAISA_HIGH_FIVE_PHRASES)]
+    _PAISA_HF_IDX += 1
+    return phrase
 
 # ---------------------------------------------------------------------------
 # 1. Normalización y clasificación de intención docente (Sección 3)
@@ -346,7 +364,13 @@ def spoken_spanish_to_expr(raw: str) -> str:
 class FastCommandRouter:
     """Enrutador determinista de baja latencia para instrucciones frecuentes de aula."""
 
-    def route(self, text: str, *, active_scene: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    def route(
+        self,
+        text: str,
+        *,
+        active_scene: dict[str, Any] | None = None,
+        chronos_state: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         q = _norm(text)
         if not q or len(q) > 420:
             return None
@@ -362,13 +386,22 @@ class FastCommandRouter:
                 "reply": "",
             }
 
-        # A2. Gesto interactivo High Five ("high five", "choca las cinco", "dame esos cinco")
+        # A1. SERAPH Chronos — Temporizador holográfico por lenguaje natural (prioridad directa local)
+        chronos_cmd = parse_chronos_command(text, chronos_state=chronos_state)
+        if chronos_cmd is not None:
+            if silent_only:
+                chronos_cmd = dict(chronos_cmd, reply="", silent=True)
+            return chronos_cmd
+
+        # A2. Gesto interactivo High Five ("high five", "choca las cinco", "dame esos cinco") con expresión paisa
         if HIGH_FIVE_PATTERNS.search(q):
+            paisa_reply = "" if silent_only else next_paisa_high_five_phrase()
             return {
                 "action": "high_five",
                 "intent_class": "ACTION",
                 "requires_ack": True,
-                "reply": "" if silent_only else "¡Choca esos cinco!",
+                "phrase": paisa_reply,
+                "reply": paisa_reply,
             }
 
         # A3. Narración audiovisual sincronizada de la escena activa ("Explícalo", "Nárralo")

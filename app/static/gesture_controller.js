@@ -110,9 +110,9 @@ export function createGestureController({
     enabled: false,
     visible: true,
     manipulationEnabled: true, // Pinza 3D
-    reflexEnabled: true,       // SERAPH Reflex: palma abierta (stop < 500 ms) + bajar mano (volumen)
-    targetHz: 15,              // 10–20 Hz desacoplado del bucle de render 3D
-    delegate: "GPU",           // "GPU" (43 ms en Intel UHD) | "CPU" con respaldo automático
+    reflexEnabled: true,       // SERAPH Reflex: High Five veloz + palma abierta (stop < 500 ms) + bajar mano (volumen)
+    targetHz: 24,              // ~24 Hz (~41 ms ciclo) para respuesta orgánica inmediata en High Five
+    delegate: "GPU",           // "GPU" (Intel UHD) | "CPU" con respaldo automático
     preferWorker: true,
     mirrorX: true,
     sensitivity: 1.0,          // [0.3, 2.5]
@@ -183,10 +183,10 @@ export function createGestureController({
   let lastInitMs = 0;
   let lastErrorText = "";
 
-  // Offscreen canvas de captura compacta para transferirlo al worker a 320x240 o 640x480
+  // Offscreen canvas de captura compacta (320x240 -> 2.25x más rápido en inferencia MediaPipe)
   const captureCanvas = document.createElement("canvas");
-  captureCanvas.width = 480;
-  captureCanvas.height = 360;
+  captureCanvas.width = 320;
+  captureCanvas.height = 240;
   const captureCtx = captureCanvas.getContext("2d", { willReadFrequently: false });
 
   function applySmoothingToFilters() {
@@ -262,25 +262,41 @@ export function createGestureController({
   }
 
   /**
-   * Clasifica postura anatómica de palma abierta, High Five y descenso deliberado normalizados por tamaño de mano.
-   * Estrictamente disjunto de la pinza (exige pinchRatio > 0.58 para palma/High Five y > 0.55 para descenso).
+   * Clasifica postura anatómica de mano abierta acercándose (High Five veloz), palma fija (stop) y descenso (volumen).
+   * Estrictamente disjunto de la pinza 3D (exige rawPinchRatio > 0.44 para High Five y pinchRatio > 0.58 para stop).
    */
-  function evaluateReflexGestures(landmarks, handScale, pinchRatio, nowMs) {
+  function evaluateReflexGestures(landmarks, handScale, pinchRatio, rawPinchRatio, nowMs) {
     if (!config.reflexEnabled) return null;
     const wrist = landmarks[0];
+    const indexMcp = landmarks[5];
     const middleMcp = landmarks[9];
+    const middleTip = landmarks[12];
+    const pinkyMcp = landmarks[17];
     const distW = (idx) => Math.hypot(landmarks[idx].x - wrist.x, landmarks[idx].y - wrist.y);
+
+    // Tamaño aparente robusto de la mano (altura de palma + ancho + envergadura):
+    // mantiene precisión incluso si la mano entra rápido, inclinada o muy cerca de la cámara.
+    const palmWidth = Math.hypot(indexMcp.x - pinkyMcp.x, indexMcp.y - pinkyMcp.y);
+    const handSpan = Math.hypot(wrist.x - middleTip.x, wrist.y - middleTip.y);
+    const apparentSize = Math.max(handScale, palmWidth * 1.18, handSpan * 0.56);
+
     const extendedCount = [
       [8, 6],   // índice
       [12, 10], // medio
       [16, 14], // anular
       [20, 18], // meñique
-    ].filter(([tip, pip]) => distW(tip) - distW(pip) >= 0.22 * handScale).length;
-    const thumbSpread = Math.hypot(landmarks[4].x - landmarks[5].x, landmarks[4].y - landmarks[5].y) / handScale;
+    ].filter(([tip, pip]) =>
+      (distW(tip) - distW(pip)) >= 0.11 * handScale ||
+      (landmarks[tip].y < landmarks[pip].y - 0.014 * Math.max(0.08, handScale))
+    ).length;
+    const strictExtended = [
+      [8, 6], [12, 10], [16, 14], [20, 18],
+    ].filter(([tip, pip]) => (distW(tip) - distW(pip)) >= 0.20 * handScale).length;
+    const thumbSpread = Math.hypot(landmarks[4].x - landmarks[5].x, landmarks[4].y - landmarks[5].y) / Math.max(0.04, handScale);
 
     const cx = (landmarks[0].x + landmarks[5].x + landmarks[9].x + landmarks[17].x) * 0.25;
     const cy = (landmarks[0].y + landmarks[5].y + landmarks[9].y + landmarks[17].y) * 0.25;
-    const isUpright = middleMcp.y < wrist.y - 0.03 * Math.max(0.1, handScale);
+    const isUpright = (middleTip.y < wrist.y + 0.05 * Math.max(0.08, handScale)) || (middleMcp.y < wrist.y);
     let speedNorm = 0;
     if (lastCentroid && nowMs > lastCentroid.tsMs) {
       const dtS = Math.max(0.01, (nowMs - lastCentroid.tsMs) / 1000.0);
@@ -288,54 +304,76 @@ export function createGestureController({
     }
     lastCentroid = { x: cx, y: cy, tsMs: nowMs };
 
-    const isOpenPalm = extendedCount === 4 && thumbSpread > 0.36 && pinchRatio > 0.58;
+    // Mano abierta natural y orgánica para High Five (tolera perspectiva y meñique relajado; disjunta de pinza < 0.36)
+    const isOpenHandFast = extendedCount >= 3 && rawPinchRatio > 0.44 && (thumbSpread > 0.22 || extendedCount === 4);
+    const isOpenPalmStrict = strictExtended === 4 && thumbSpread > 0.34 && pinchRatio > 0.58;
+
+    // Rastrear acercamiento rápido de la mano hacia la cámara (crecimiento de tamaño + velocidad radial)
+    let scaleVel = 0;
+    if (scaleTrail.length > 0) {
+      const prevS = scaleTrail[scaleTrail.length - 1];
+      const dtS = Math.max(0.015, (nowMs - prevS.tsMs) / 1000.0);
+      scaleVel = (apparentSize - prevS.scale) / dtS;
+    }
+    scaleTrail.push({ scale: apparentSize, tsMs: nowMs });
+    while (scaleTrail.length > 0 && (nowMs - scaleTrail[0].tsMs) > 460) {
+      scaleTrail.shift();
+    }
+    const minRecentScale = scaleTrail.reduce((acc, s) => Math.min(acc, s.scale), apparentSize);
+    const scaleGrowth = minRecentScale > 0.035 ? apparentSize / minRecentScale : 1.0;
+
+    const isApproaching = (scaleGrowth >= 1.08 && apparentSize >= 0.105) || (scaleVel >= 0.16 && apparentSize >= 0.12);
+
     const poseObj = {
       detected: true,
-      isOpenPalm,
+      isOpenPalm: isOpenHandFast,
+      approaching: isApproaching,
       upright: isUpright,
       x: Number(cx.toFixed(4)),
       y: Number(cy.toFixed(4)),
-      handScale: Number(handScale.toFixed(4)),
+      handScale: Number(apparentSize.toFixed(4)),
+      scaleGrowth: Number(scaleGrowth.toFixed(3)),
       tsMs: nowMs,
     };
     lastHandPose = poseObj;
     try { onHandPose?.(poseObj); } catch {}
 
-    // Rastrear crecimiento de tamaño de mano (acercamiento hacia la cámara para High Five)
-    scaleTrail.push({ scale: handScale, tsMs: nowMs });
-    while (scaleTrail.length > 0 && (nowMs - scaleTrail[0].tsMs) > 600) {
-      scaleTrail.shift();
-    }
-    const minRecentScale = scaleTrail.reduce((acc, s) => Math.min(acc, s.scale), handScale);
-    const scaleGrowth = minRecentScale > 0.04 ? handScale / minRecentScale : 1.0;
-
     const isArmed = nowMs <= highFiveArmedUntilMs;
     const busyNow = typeof isBusyForStop === "function" ? Boolean(isBusyForStop()) : true;
 
-    // A0. Gesto HIGH FIVE:
-    // - Si el usuario dijo «high five / choca las cinco» (armado): cualquier palma abierta vertical dispara rápido (>= 110 ms o acercamiento).
-    // - Si SERAPH está en reposo (!busyNow): palma abierta vertical prominente que se acerca (>= 1.13x) o se sostiene (>= 340 ms) dispara High Five.
-    if (isOpenPalm && isUpright && (isArmed || !busyNow)) {
+    // A0. Gesto HIGH FIVE optimizado (baja latencia < 100 ms, mano abierta + acercamiento a cámara):
+    // - Armado por voz: dispara casi instantáneamente (>= 35 ms o acercamiento).
+    // - Acercamiento claro hacia la lente (`isApproaching`): dispara en 1–2 cuadros (incluso si SERAPH hablaba si es un empuje decidido >= 1.16x).
+    // - Palma prominente ya cerca de cámara (`apparentSize >= 0.21`): dispara tras 75 ms.
+    // - En reposo (!busyNow), palma abierta estable a distancia media: dispara tras 200 ms.
+    const canHighFiveNow = isOpenHandFast && isUpright && (
+      isArmed || !busyNow || (scaleGrowth >= 1.16 && apparentSize >= 0.15)
+    );
+    if (canHighFiveNow) {
       if (!highFivePalmStartMs) highFivePalmStartMs = nowMs;
       const hfHeldMs = nowMs - highFivePalmStartMs;
-      const cooldownOk = (nowMs - lastHighFiveFiredMs) >= 2200;
+      const cooldownOk = (nowMs - lastHighFiveFiredMs) >= 1450;
+      const isClosePush = apparentSize >= 0.21 && hfHeldMs >= 75;
       const shouldClap = isArmed
-        ? (hfHeldMs >= 110 || scaleGrowth >= 1.08)
-        : ((scaleGrowth >= 1.13 && handScale >= 0.13) || (hfHeldMs >= 340 && handScale >= 0.14 && speedNorm < 0.7));
+        ? (hfHeldMs >= 35 || isApproaching || apparentSize >= 0.12)
+        : (isApproaching || isClosePush || (!busyNow && hfHeldMs >= 200 && apparentSize >= 0.145));
       if (shouldClap && cooldownOk) {
         lastHighFiveFiredMs = nowMs;
         highFiveArmedUntilMs = 0;
         highFivePalmStartMs = 0;
         palmStartMs = 0;
         palmTrail.length = 0;
+        scaleTrail.length = 0;
         const ev = {
           type: "high_five",
           armed: isArmed,
+          approaching: isApproaching,
           heldMs: Math.round(hfHeldMs),
           x: cx,
           y: cy,
-          handScale: Number(handScale.toFixed(4)),
+          handScale: Number(apparentSize.toFixed(4)),
           scaleGrowth: Number(scaleGrowth.toFixed(3)),
+          scaleVel: Number(scaleVel.toFixed(3)),
           timestampMs: nowMs,
         };
         lastReflexEvent = ev;
@@ -346,9 +384,8 @@ export function createGestureController({
       highFivePalmStartMs = 0;
     }
 
-    // A. Gesto de interrupción: PALMA ABIERTA orientada a la cámara (5 dedos extendidos, no pinza, mano estable)
-    // Solo dispara `palm_stop` cuando SERAPH está ocupado/hablando (y no está armado High Five)
-    const isStableOpenPalm = isOpenPalm && pinchRatio > 0.62 && speedNorm < 0.65;
+    // A. Gesto de interrupción: PALMA ABIERTA fija orientada a la cámara (solo si NO se está acercando para High Five)
+    const isStableOpenPalm = isOpenPalmStrict && pinchRatio > 0.62 && speedNorm < 0.65 && !isApproaching;
     if (isStableOpenPalm && busyNow && !isArmed) {
       if (!palmStartMs) palmStartMs = nowMs;
       const heldMs = nowMs - palmStartMs;
@@ -671,7 +708,7 @@ export function createGestureController({
     let hadJumpGuard = false;
 
     // 2.5 SERAPH REFLEX & HIGH FIVE (disjuntos de pinza 3D)
-    const reflexEvent = evaluateReflexGestures(landmarks, handScale, pinchRatio, nowMs);
+    const reflexEvent = evaluateReflexGestures(landmarks, handScale, pinchRatio, rawPinchRatio, nowMs);
     if (reflexEvent?.type === "palm_stop" || reflexEvent?.type === "high_five") {
       grabAnchor = null;
       prevFiltered = null;
@@ -909,7 +946,7 @@ export function createGestureController({
     if (partial.manipulationEnabled !== undefined) config.manipulationEnabled = Boolean(partial.manipulationEnabled);
     if (partial.reflexEnabled !== undefined) config.reflexEnabled = Boolean(partial.reflexEnabled);
     if (partial.targetHz !== undefined) {
-      config.targetHz = clamp(Math.round(Number(partial.targetHz) || 15), 10, 20);
+      config.targetHz = clamp(Math.round(Number(partial.targetHz) || 24), 10, 30);
       if (config.enabled && config.visible) startLoop();
     }
     if (partial.delegate !== undefined) {

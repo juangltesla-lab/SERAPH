@@ -77,6 +77,7 @@ def _infer_family(name: str) -> str:
     mapping = {
         "time": "temporal",
         "timer": "temporal",
+        "chronos": "temporal",
         "reminder": "temporal",
         "agenda": "temporal",
         "simulation": "simulation",
@@ -122,10 +123,12 @@ class ToolRegistry:
         self._executed_ids: set[str] = set()
         self._register_builtin_tools()
         from .cognitive.calculus_tools import register_calculus_tools
+        from .cognitive.chronos_tools import register_chronos_tools
         from .cognitive.math_studio_tools import register_math_studio_tools
         from .cognitive.perception_tools import register_perception_tools
         from .cognitive.observatory_tools import register_observatory_tools
         register_calculus_tools(self, ToolSpec)
+        register_chronos_tools(self, ToolSpec)
         register_math_studio_tools(self, ToolSpec)
         register_perception_tools(self, ToolSpec)
         register_observatory_tools(self, ToolSpec)
@@ -156,7 +159,7 @@ class ToolRegistry:
         q = _norm(text)
         fams: set[str] = set()
         if re.search(
-            r"\b(hora|fecha|reloj|zona\s+horaria|temporizador|alarma|recuerdame|avisame|"
+            r"\b(hora|fecha|reloj|zona\s+horaria|temporizador|contador|chronos|sesion|alarma|recuerdame|avisame|"
             r"recordatorio|agenda|pendiente|minuto|minutos|segundo|segundos|manana|cronometro)\b",
             q,
         ):

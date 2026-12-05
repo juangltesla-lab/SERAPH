@@ -11,11 +11,19 @@
  */
 import * as THREE from "./vendor/three/three.module.js";
 
+let _sharedClapCtx = null;
+
 function playHighFiveClapAudio() {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!_sharedClapCtx || _sharedClapCtx.state === "closed") {
+      _sharedClapCtx = new AudioCtx();
+    }
+    const ctx = _sharedClapCtx;
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
     const now = ctx.currentTime;
 
     // 1. Palm slap crisp burst (bandpass white noise)
@@ -71,10 +79,6 @@ function playHighFiveClapAudio() {
       osc.start(now + delay);
       osc.stop(now + delay + 0.38);
     }
-
-    setTimeout(() => {
-      try { ctx.close(); } catch {}
-    }, 650);
   } catch {}
 }
 
@@ -434,9 +438,9 @@ export function createHighFiveOverlay() {
       // 0.24 s:      IMPACTO ¡CHOCA ESOS CINCO! (sonido + ondas de choque + chispas + rebote elástico)
       // 0.24–0.92 s: Sostiene contacto brillante con pequeño saludo amigable
       // 0.92–1.45 s: Se retrae suavemente hacia el portal dimensional
-      const IMPACT_T = 0.24;
-      const HOLD_END_T = 0.92;
-      const TOTAL_T = 1.46;
+      const IMPACT_T = 0.14;
+      const HOLD_END_T = 0.86;
+      const TOTAL_T = 1.38;
 
       if (elapsedS < IMPACT_T) {
         const p = elapsedS / IMPACT_T;
@@ -581,7 +585,15 @@ export function createHighFiveOverlay() {
     };
   }
 
+  function prewarm() {
+    ensureMounted();
+    if (renderer && scene && camera && mode === "idle") {
+      try { renderer.render(scene, camera); } catch {}
+    }
+  }
+
   return {
+    prewarm,
     enterWaitingPose,
     triggerHighFive,
     updateHandTarget,

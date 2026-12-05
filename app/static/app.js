@@ -5,11 +5,27 @@ import { applyAppearance, configureGraphics, getMode, setBootProgress, setExpres
 import { configureCamera } from "./camera.js";
 import { createGestureController } from "./gesture_controller.js";
 import { createHighFiveOverlay } from "./high_five_fx.js";
+import { createChronosController } from "./chronos_ui.js";
 import { mountSim3DStage } from "./sim3d_stage.js";
 import { renderRichMath, renderUniversalContent } from "./markdown_math.js";
 import { studioStore } from "./studio_store.js";
 
 const highFiveFx = createHighFiveOverlay();
+const PAISA_HIGH_FIVE_PHRASES = [
+  "¡La buena mi socio, nos pillamos!",
+  "¡Esa es, parcero! ¡Choca esos cinco, qué nota!",
+  "¡Hágale pues mi hermano, la buena!",
+  "¡Qué chimba, socio! ¡Todo bien, todo bonito!",
+  "¡Con toda, parce! ¡Ahí estamos firmes!",
+  "¡Epa, mi socio! ¡Así es que se trabaja, pues!",
+];
+let _paisaHfCursor = 0;
+const _paisaAudioCache = new Map();
+function nextPaisaHighFivePhrase() {
+  const p = PAISA_HIGH_FIVE_PHRASES[_paisaHfCursor % PAISA_HIGH_FIVE_PHRASES.length];
+  _paisaHfCursor += 1;
+  return p;
+}
 let labLockedForTurn = false;
 
 const el = (id) => document.getElementById(id);
@@ -575,6 +591,52 @@ studioStore.setWsEmitter((ev) => {
   }
 });
 
+const chronosCtrl = createChronosController({
+  onAction: (ev) => {
+    if (ready && socket?.readyState === WebSocket.OPEN) {
+      try {
+        socket.send(JSON.stringify({ type: "chronos_action", ...ev }));
+      } catch {}
+    }
+  },
+  onComplete: (snap) => {
+    setExpression({ intent: "curiosidad", intensity: 0.72, gazeTarget: "front" });
+    if (ready && socket?.readyState === WebSocket.OPEN) {
+      try {
+        socket.send(JSON.stringify({ type: "chronos_completed", timer_id: snap.timer_id, snapshot: snap }));
+      } catch {}
+    }
+  },
+});
+
+async function speakPaisaHighFive(phrase) {
+  const txt = String(phrase || "").trim();
+  if (!txt) return;
+  const readEnabled = el("read")?.checked !== false;
+  setSubtitle(txt, { textOnly: !readEnabled });
+  if (!readEnabled || output.pending() || busy) return;
+  try {
+    await unlockAudio();
+    const prov = el("tts-provider-select")?.value === "piper" ? "piper" : "edge";
+    const key = `${prov}:${txt}`;
+    let sample = _paisaAudioCache.get(key);
+    if (!sample) {
+      const resp = await fetch("/api/tts/sample", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: prov, text: txt }),
+      });
+      if (resp.ok) {
+        sample = await resp.json();
+        if (sample?.data) _paisaAudioCache.set(key, sample);
+      }
+    }
+    if (sample?.data && !output.pending() && !busy) {
+      await output.playSample(sample);
+    }
+  } catch {}
+}
+
 const output = player({
   gainValue: () => (el("mute").checked ? 0 : Number(el("volume").value)),
   start: (packet) => {
@@ -879,9 +941,16 @@ async function handleUiCommand(cmd) {
     ackDetail = cmd.phase || "narrate_sync";
     return;
   }
+  if (action === "chronos_update" && cmd.chronos) {
+    chronosCtrl.applyServerState(cmd.chronos);
+    ackOk = true;
+    ackDetail = `${cmd.chronos.state}:${cmd.chronos.view_mode}`;
+    return;
+  }
   if (action === "high_five") {
     const camOn = cameraControl.isActive();
-    setExpression({ intent: "entusiasmo", intensity: 0.92, gazeTarget: "front" });
+    const phrase = String(cmd.phrase || nextPaisaHighFivePhrase());
+    setExpression({ intent: "entusiasmo", intensity: 0.94, gazeTarget: "front" });
     if (camOn) {
       if (!globalReflexCtrl.getState().enabled) {
         void globalReflexCtrl.setEnabled(true, { openCameraIfNeeded: false });
@@ -889,17 +958,17 @@ async function handleUiCommand(cmd) {
       }
       const pose = globalReflexCtrl.getLastHandPose?.();
       if (pose?.detected && (performance.now() - (pose.tsMs || 0)) < 1400) {
-        highFiveFx.triggerHighFive({ handX: pose.x, handY: pose.y, withAudio: true });
+        highFiveFx.triggerHighFive({ handX: pose.x, handY: pose.y, withAudio: true, label: `✋ ${phrase}` });
         ackDetail = "clapped_live";
       } else {
         globalReflexCtrl.armHighFive(7500);
-        highFiveFx.enterWaitingPose({ timeoutMs: 7500 });
+        highFiveFx.enterWaitingPose({ timeoutMs: 7500, label: `✋ ${phrase} Acerca tu mano…` });
         ackDetail = "waiting_hand";
       }
     } else {
       highFiveFx.triggerHighFive({
         withAudio: true,
-        label: "✋ ¡CHOCA ESOS CINCO! · Enciende la cámara para chocar con tu mano",
+        label: `✋ ${phrase}`,
       });
       ackDetail = "clapped_visual";
     }
@@ -1267,6 +1336,9 @@ function connect() {
       if (fsnap) socket.send(JSON.stringify({ type: "fluid_state_sync", state: fsnap }));
       const csnap = lab.getCalculusStateSnapshot?.();
       if (csnap) socket.send(JSON.stringify({ type: "calculus_state_sync", state: csnap }));
+      if (chronosCtrl.isActive()) {
+        socket.send(JSON.stringify({ type: "chronos_action", action: "sync", snapshot: chronosCtrl.getSnapshot() }));
+      }
       const savedSil = Number(localStorage.getItem("seraph.silenceSecs") || el("silence-timeout")?.value || 4.0);
       if (Number.isFinite(savedSil)) {
         socket.send(JSON.stringify({ type: "set_silence_timeout", seconds: savedSil }));
@@ -2071,17 +2143,18 @@ function handleLocalReflexGesture(ev) {
   if (!ev) return;
   const tStart = performance.now();
   if (ev.type === "high_five") {
+    const phrase = nextPaisaHighFivePhrase();
     const res = highFiveFx.triggerHighFive({
       handX: ev.x,
       handY: ev.y,
       withAudio: true,
-      label: "✋ ¡CHOCA ESOS CINCO!",
+      label: `✋ ${phrase}`,
     });
     setExpression({ intent: "entusiasmo", intensity: 0.96, gazeTarget: "front" });
     const st = el("reflex-status");
-    if (st) st.textContent = "✋ ¡High Five detectado en cámara! Mano 3D sincronizada.";
-    showSystemToast("✋ ¡Choca esos cinco! Gesto High Five reconocido en vivo.", "info");
-    return { ok: true, action: "high_five", ...res };
+    if (st) st.textContent = `✋ ${phrase} (${Math.round(ev.heldMs || 0)} ms)`;
+    void speakPaisaHighFive(phrase);
+    return { ok: true, action: "high_five", phrase, ...res };
   }
   if (ev.type === "palm_stop") {
     // Interrupción local inmediata (< 500 ms, CERO llamada al LLM)
@@ -2179,6 +2252,7 @@ cameraControl.onStateChange((cam) => {
   // Privacidad intacta (inicia apagada); una vez el usuario enciende la cámara explícitamente,
   // SERAPH Vision + High Five + Reflex quedan automáticamente activos ("en onda") sin pasos manuales extra.
   if (cam.active) {
+    highFiveFx.prewarm?.();
     if (!userDisabledReflexManually && !globalReflexCtrl.getState().enabled) {
       if (el("reflex-toggle")) el("reflex-toggle").checked = true;
       void globalReflexCtrl.setEnabled(true, { openCameraIfNeeded: false });
@@ -2201,8 +2275,10 @@ const testHighFiveBtn = el("btn-test-high-five");
 if (testHighFiveBtn) {
   testHighFiveBtn.onclick = () => {
     toggleSheet(null, false);
-    highFiveFx.triggerHighFive({ withAudio: true, label: "✋ ¡CHOCA ESOS CINCO!" });
+    const phrase = nextPaisaHighFivePhrase();
+    highFiveFx.triggerHighFive({ withAudio: true, label: `✋ ${phrase}` });
     setExpression({ intent: "entusiasmo", intensity: 0.96, gazeTarget: "front" });
+    void speakPaisaHighFive(phrase);
   };
 }
 window.__SERAPH_REFLEX__ = {
