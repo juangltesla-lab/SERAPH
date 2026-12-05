@@ -135,13 +135,20 @@ class GestureEngine:
     def hardware_status(self) -> dict[str, Any]:
         has_cv2 = importlib.util.find_spec("cv2") is not None
         has_mp = importlib.util.find_spec("mediapipe") is not None
+        from .capabilities import capability_registry
+        s = capability_registry.sensor_snapshot()
         return {
-            "status": "hardware_pending",
-            "physical_camera_verified": False,
+            "status": "active" if s.get("gestures_enabled") or s.get("reflex_enabled") else "ready_browser_local",
+            "physical_camera_verified": bool(s.get("camera_active")),
+            "camera_active": bool(s.get("camera_active")),
             "opencv_available": has_cv2,
-            "mediapipe_available": has_mp,
-            "processing_mode": "local_only",
-            "note": "Infraestructura gestual preparada y probada con eventos simulados; validación anatómica real pendiente de cámara física.",
+            "mediapipe_python_available": has_mp,
+            "mediapipe_browser_available": True,
+            "gestures_enabled": bool(s.get("gestures_enabled")),
+            "reflex_enabled": bool(s.get("reflex_enabled")),
+            "fsm_state": s.get("gesture_fsm_state") or "DISABLED",
+            "processing_mode": "local_browser_webworker_gpu",
+            "note": "MediaPipe Hand Landmarker 1.3.0 operativo localmente en Web Worker GPU/CPU (reutiliza flujo único de cámara; cero vídeo enviado a servidores externos).",
         }
 
     def list_gestures(self) -> list[dict[str, Any]]:

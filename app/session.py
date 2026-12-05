@@ -38,7 +38,7 @@ from .cognitive import (
     reformulate_speech_segment,
 )
 from .cognitive.adaptive_pedagogy import education_manager
-from .cognitive.capabilities import build_capability_prompt_block
+from .cognitive.capabilities import build_capability_prompt_block, capability_registry
 from .cognitive.channel_guard import (
     ChannelEnvelope,
     MessageChannel,
@@ -245,6 +245,7 @@ class Session:
         self.teaching_mode: bool = False
         self.silence_timeout_secs: float = DEFAULT_SILENCE_SECS
         self._pending_acks: dict[str, asyncio.Future] = {}
+        self.sensor_state: dict = {}
         self.privacy_local_only: bool = False
         self.played_segments: list[str] = []
         self._audio_emitted_in_turn: bool = False
@@ -2556,6 +2557,11 @@ class Session:
             fut = self._pending_acks.get(ack_id)
             if fut and not fut.done():
                 fut.set_result({"ok": msg.get("ok") is not False, "detail": str(msg.get("detail") or "")})
+            return
+        if op == "sensor_status":
+            payload = msg.get("sensors") if isinstance(msg.get("sensors"), dict) else {k: v for k, v in msg.items() if k != "type"}
+            self.sensor_state.update(payload)
+            capability_registry.update_sensor_state(payload)
             return
         if op == "astro_layer_confirmed":
             # Confirmación visual de bucle cerrado desde el navegador (Aladin Lite FITS/WCS renderizado)

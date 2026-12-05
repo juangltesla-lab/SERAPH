@@ -98,6 +98,7 @@ function clamp(v, lo, hi) {
 export function createGestureController({
   cameraControl,
   onRotate,
+  onReflex,
   onStateChange,
   onLandmarks,
   onTelemetry,
@@ -106,18 +107,23 @@ export function createGestureController({
   const config = {
     enabled: false,
     visible: true,
-    targetHz: 15,            // 10–20 Hz desacoplado del bucle de render 3D
-    delegate: "GPU",         // "GPU" (43 ms en Intel UHD) | "CPU" con respaldo automático
+    manipulationEnabled: true, // Pinza 3D
+    reflexEnabled: true,       // SERAPH Reflex: palma abierta (stop < 500 ms) + bajar mano (volumen)
+    targetHz: 15,              // 10–20 Hz desacoplado del bucle de render 3D
+    delegate: "GPU",           // "GPU" (43 ms en Intel UHD) | "CPU" con respaldo automático
     preferWorker: true,
     mirrorX: true,
-    sensitivity: 1.0,        // [0.3, 2.5]
-    smoothing: 0.55,         // [0.1, 1.0] -> mapea a minCutoff del One Euro Filter
-    deadzone: 0.012,         // radio en coords normalizadas [0.005, 0.04]
-    pinchEnterRatio: 0.36,   // umbral entrada pinza normalizada por tamaño de mano
-    pinchExitRatio: 0.48,    // histéresis de salida para evitar rebote
-    baseGainRad: 4.4,        // rad por unidad normalizada de recorrido
-    maxStepRad: 0.16,        // tope angular por paso (protección contra saltos)
-    maxAngularVel: 3.0,      // rad/s máximo
+    sensitivity: 1.0,          // [0.3, 2.5]
+    smoothing: 0.55,           // [0.1, 1.0] -> mapea a minCutoff del One Euro Filter
+    deadzone: 0.012,           // radio en coords normalizadas [0.005, 0.04]
+    pinchEnterRatio: 0.36,     // umbral entrada pinza normalizada por tamaño de mano
+    pinchExitRatio: 0.48,      // histéresis de salida para evitar rebote
+    palmHoldMs: 240,           // confirmación temporal de palma abierta (< 500 ms total)
+    palmCooldownMs: 1800,      // enfriamiento anti-doble disparo
+    swipeCooldownMs: 1500,     // enfriamiento para gesto descendente de volumen
+    baseGainRad: 4.4,          // rad por unidad normalizada de recorrido
+    maxStepRad: 0.16,          // tope angular por paso (protección contra saltos)
+    maxAngularVel: 3.0,        // rad/s máximo
   };
 
   let fsmState = GESTURE_FSM.DISABLED;
@@ -136,6 +142,14 @@ export function createGestureController({
   let lastPinchRatio = 1.0;
   let lastLandmarks = null;
   let lastHandedness = null;
+
+  // Estado SERAPH Reflex (palma abierta = STOP local < 500 ms · descenso deliberado = bajar volumen)
+  let palmStartMs = 0;
+  let lastPalmFiredMs = -1e9;
+  let lastSwipeFiredMs = -1e9;
+  let lastCentroid = null;   // { x, y, tsMs }
+  const palmTrail = [];      // historial corto { x, y, tsMs } para descenso deliberado
+  let lastReflexEvent = null;
 
   // Backend de inferencia (Worker o Hilo principal)
   let worker = null;
@@ -222,11 +236,84 @@ export function createGestureController({
   function resetManipulationState({ resetFilters = true } = {}) {
     grabAnchor = null;
     prevFiltered = null;
+    palmStartMs = 0;
+    lastCentroid = null;
+    palmTrail.length = 0;
     if (resetFilters) {
       filterX.reset();
       filterY.reset();
       filterPinch.reset();
     }
+  }
+
+  /**
+   * Clasifica postura anatómica de palma abierta y descenso deliberado normalizados por tamaño de mano.
+   * Estrictamente disjunto de la pinza (exige pinchRatio > 0.62 para palma y > 0.55 para descenso).
+   */
+  function evaluateReflexGestures(landmarks, handScale, pinchRatio, nowMs) {
+    if (!config.reflexEnabled) return null;
+    const wrist = landmarks[0];
+    const distW = (idx) => Math.hypot(landmarks[idx].x - wrist.x, landmarks[idx].y - wrist.y);
+    const extendedCount = [
+      [8, 6],   // índice
+      [12, 10], // medio
+      [16, 14], // anular
+      [20, 18], // meñique
+    ].filter(([tip, pip]) => distW(tip) - distW(pip) >= 0.22 * handScale).length;
+    const thumbSpread = Math.hypot(landmarks[4].x - landmarks[5].x, landmarks[4].y - landmarks[5].y) / handScale;
+
+    const cx = (landmarks[0].x + landmarks[5].x + landmarks[9].x + landmarks[17].x) * 0.25;
+    const cy = (landmarks[0].y + landmarks[5].y + landmarks[9].y + landmarks[17].y) * 0.25;
+    let speedNorm = 0;
+    if (lastCentroid && nowMs > lastCentroid.tsMs) {
+      const dtS = Math.max(0.01, (nowMs - lastCentroid.tsMs) / 1000.0);
+      speedNorm = Math.hypot(cx - lastCentroid.x, cy - lastCentroid.y) / dtS;
+    }
+    lastCentroid = { x: cx, y: cy, tsMs: nowMs };
+
+    // A. Gesto de interrupción: PALMA ABIERTA orientada a la cámara (5 dedos extendidos, no pinza, mano estable)
+    const isOpenPalm = extendedCount === 4 && thumbSpread > 0.38 && pinchRatio > 0.62 && speedNorm < 0.65;
+    if (isOpenPalm) {
+      if (!palmStartMs) palmStartMs = nowMs;
+      const heldMs = nowMs - palmStartMs;
+      if (heldMs >= config.palmHoldMs && (nowMs - lastPalmFiredMs) >= config.palmCooldownMs) {
+        lastPalmFiredMs = nowMs;
+        palmStartMs = 0;
+        palmTrail.length = 0;
+        const ev = { type: "palm_stop", heldMs: Math.round(heldMs), timestampMs: nowMs };
+        lastReflexEvent = ev;
+        try { onReflex?.(ev); } catch {}
+        return ev;
+      }
+    } else {
+      palmStartMs = 0;
+    }
+
+    // B. Gesto descendente deliberado: mano abierta (>= 3 dedos, no pinza) desplazándose verticalmente hacia abajo
+    if (extendedCount >= 3 && pinchRatio > 0.55) {
+      palmTrail.push({ x: cx, y: cy, tsMs: nowMs });
+      while (palmTrail.length > 0 && (nowMs - palmTrail[0].tsMs) > 650) {
+        palmTrail.shift();
+      }
+      if (palmTrail.length >= 3 && (nowMs - lastSwipeFiredMs) >= config.swipeCooldownMs) {
+        const first = palmTrail[0];
+        const dtSpan = nowMs - first.tsMs;
+        const dy = cy - first.y;          // en coords imagen, bajar la mano aumenta y (+dy)
+        const dx = Math.abs(cx - first.x);
+        if (dtSpan >= 160 && dy >= 0.16 && dy >= 2.2 * Math.max(0.01, dx)) {
+          lastSwipeFiredMs = nowMs;
+          palmTrail.length = 0;
+          palmStartMs = 0;
+          const ev = { type: "volume_down", dy: Number(dy.toFixed(3)), spanMs: Math.round(dtSpan), timestampMs: nowMs };
+          lastReflexEvent = ev;
+          try { onReflex?.(ev); } catch {}
+          return ev;
+        }
+      }
+    } else {
+      palmTrail.length = 0;
+    }
+    return null;
   }
 
   function setFsm(nextFsm, nextUi) {
@@ -402,11 +489,18 @@ export function createGestureController({
           return true;
         } catch (err) {
           if (wantDelegate === "GPU") {
-            config.delegate = "CPU";
-            await initMainThread("CPU");
-            lastErrorText = `GPU no disponible (${err.message}); usando CPU.`;
-            emitState(true);
-            return true;
+            try {
+              config.delegate = "CPU";
+              await initMainThread("CPU");
+              lastErrorText = `GPU no disponible (${err.message}); usando CPU.`;
+              emitState(true);
+              return true;
+            } catch (cpuErr) {
+              lastErrorText = cpuErr?.message || err?.message || "No se pudo iniciar Hand Landmarker";
+              try { onError?.(lastErrorText); } catch {}
+              emitState(true);
+              return false;
+            }
           }
           lastErrorText = err?.message || "No se pudo iniciar Hand Landmarker";
           try { onError?.(lastErrorText); } catch {}
@@ -491,7 +585,22 @@ export function createGestureController({
     let dPitch = 0;
     let hadJumpGuard = false;
 
-    // 3. MÁQUINA DE ESTADOS EXPLÍCITA CON HISTÉRESIS DE PINZA
+    // 2.5 SERAPH REFLEX (interrupción palma abierta y volumen descendente — disjunto de pinza 3D)
+    const reflexEvent = evaluateReflexGestures(landmarks, handScale, pinchRatio, nowMs);
+    if (reflexEvent?.type === "palm_stop") {
+      grabAnchor = null;
+      prevFiltered = null;
+      setFsm(GESTURE_FSM.TRACKING, GESTURE_UI_STATUS.DETECTED);
+      try { onLandmarks?.(landmarks, snapshotState()); } catch {}
+      return { fsmState, uiStatus, dYaw: 0, dPitch: 0, pinchRatio, hadJumpGuard: true, reflexEvent };
+    }
+
+    // 3. MÁQUINA DE ESTADOS EXPLÍCITA CON HISTÉRESIS DE PINZA (manipulación 3D)
+    if (!config.manipulationEnabled) {
+      setFsm(GESTURE_FSM.TRACKING, GESTURE_UI_STATUS.DETECTED);
+      try { onLandmarks?.(landmarks, snapshotState()); } catch {}
+      return { fsmState, uiStatus, dYaw: 0, dPitch: 0, pinchRatio, hadJumpGuard: false, reflexEvent };
+    }
     if (fsmState === GESTURE_FSM.DISABLED || fsmState === GESTURE_FSM.TRACKING) {
       if (pinchRatio < config.pinchEnterRatio) {
         // Inicio limpio de agarre: registrar punto de referencia SIN emitir rotación (cero saltos)
@@ -547,7 +656,7 @@ export function createGestureController({
     }
 
     try { onLandmarks?.(landmarks, snapshotState()); } catch {}
-    return { fsmState, uiStatus, dYaw, dPitch, pinchRatio, hadJumpGuard };
+    return { fsmState, uiStatus, dYaw, dPitch, pinchRatio, hadJumpGuard, reflexEvent };
   }
 
   function recordInferTelemetry(inferMs) {
@@ -712,6 +821,8 @@ export function createGestureController({
     }
     if (partial.deadzone !== undefined) config.deadzone = clamp(Number(partial.deadzone) || 0.012, 0.003, 0.06);
     if (partial.mirrorX !== undefined) config.mirrorX = Boolean(partial.mirrorX);
+    if (partial.manipulationEnabled !== undefined) config.manipulationEnabled = Boolean(partial.manipulationEnabled);
+    if (partial.reflexEnabled !== undefined) config.reflexEnabled = Boolean(partial.reflexEnabled);
     if (partial.targetHz !== undefined) {
       config.targetHz = clamp(Math.round(Number(partial.targetHz) || 15), 10, 20);
       if (config.enabled && config.visible) startLoop();

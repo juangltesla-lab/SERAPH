@@ -167,7 +167,7 @@ function disposeObject3D(root) {
   });
 }
 
-export function mountSim3DStage(container, { cameraControl, onSetRendererSuspended, onNotice } = {}) {
+export function mountSim3DStage(container, { cameraControl, onSetRendererSuspended, onReflex, onSensorSync, onNotice } = {}) {
   container.replaceChildren();
 
   let active = true;
@@ -586,7 +586,21 @@ export function mountSim3DStage(container, { cameraControl, onSetRendererSuspend
   const gestureCtrl = createGestureController({
     cameraControl,
     onRotate: (delta) => applyGestureRotation(delta),
-    onStateChange: (snap) => updateStatusUI(snap),
+    onReflex: (ev) => {
+      try { onReflex?.(ev); } catch {}
+    },
+    onStateChange: (snap) => {
+      updateStatusUI(snap);
+      try {
+        onSensorSync?.({
+          gestures_enabled: Boolean(snap.enabled),
+          reflex_enabled: Boolean(snap.enabled),
+          gesture_fsm_state: snap.fsmState,
+          gesture_ui_status: snap.uiStatus,
+          gesture_delegate: snap.delegate,
+        });
+      } catch {}
+    },
     onLandmarks: (lm, snap) => drawTrackingPreview(lm, snap),
     onTelemetry: (snap) => updatePerfLine(snap),
     onError: (msg) => {
@@ -802,6 +816,7 @@ export function mountSim3DStage(container, { cameraControl, onSetRendererSuspend
     gestureCtrl.setVisible(next);
     // Suspender Ophanim cuando el visor 3D está activo para proteger Intel UHD Graphics y RAM
     try { onSetRendererSuspended?.(next); } catch {}
+    try { onSensorSync?.({ renderer_3d_state: next ? "active" : "suspended" }); } catch {}
     if (next) {
       resizeRenderer();
       if (!rafId && renderer) {

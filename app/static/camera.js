@@ -65,18 +65,23 @@ export function configureCamera({ render, deviceMetric, onVisionResult }) {
   let activeDeviceLabel = "";
   let gestureLightProfile = false;
   let lastDeviceList = [];
+  let lastFrameAt = 0;
+  let cameraAuthorized = false;
   const stateListeners = new Set();
 
   function emitCameraState(stateKey = null, summaryLabel = null) {
     const active = Boolean(stream && video.readyState >= 2 && video.videoWidth > 0);
     const payload = {
       active,
+      available: lastDeviceList.length > 1 || active,
+      authorized: cameraAuthorized || active,
       stateKey: stateKey || (active ? "active" : (lastError ? "error" : "off")),
       summary: summaryLabel || (active ? "Activa" : (lastError?.summary || "Apagada")),
       deviceLabel: activeDeviceLabel,
       deviceId: select?.value || "",
       width: video.videoWidth || 0,
       height: video.videoHeight || 0,
+      lastFrameAt,
       gestureProfile: gestureLightProfile,
       error: lastError,
       devices: lastDeviceList.slice(),
@@ -280,6 +285,7 @@ export function configureCamera({ render, deviceMetric, onVisionResult }) {
         throw new DOMException("La cámara se abrió pero no entregó ningún fotograma de vídeo.", "NotReadableError");
       }
       lastError = null;
+      cameraAuthorized = true;
       video.hidden = false;
       if (el("viewfinder")) el("viewfinder").hidden = true;
       el("cam-state").textContent = `Activa · ${activeDeviceLabel} (${video.videoWidth}×${video.videoHeight})`;
@@ -366,6 +372,8 @@ export function configureCamera({ render, deviceMetric, onVisionResult }) {
       };
     }
     deviceMetric("captura_navegador", started);
+    lastFrameAt = Date.now() / 1000;
+    emitCameraState();
     return {
       ok: true,
       blob,
@@ -443,8 +451,10 @@ export function configureCamera({ render, deviceMetric, onVisionResult }) {
     await analyzeLiveQuestion(q, { speak });
   };
 
-  if (devices?.getUserMedia) void open();
-  else void enumerate(true);
+  // Privacidad (Sección 1): la cámara NUNCA se enciende sin autorización explícita del usuario;
+  // al cargar solo enumeramos dispositivos disponibles y permanecemos apagados hasta que el usuario lo autorice.
+  void enumerate(true);
+  updateIndicators("off", "Apagada", "Cámara apagada. Pulsa «Cámara» para autorizar y encenderla.");
   window.addEventListener("pagehide", () => off());
 
   async function setGestureProfile(enabled) {

@@ -121,8 +121,10 @@ class ToolRegistry:
         self._register_builtin_tools()
         from .cognitive.calculus_tools import register_calculus_tools
         from .cognitive.math_studio_tools import register_math_studio_tools
+        from .cognitive.perception_tools import register_perception_tools
         register_calculus_tools(self, ToolSpec)
         register_math_studio_tools(self, ToolSpec)
+        register_perception_tools(self, ToolSpec)
 
     def register(self, spec: ToolSpec):
         self._tools[spec.name] = spec
@@ -230,6 +232,12 @@ class ToolRegistry:
             q,
         ):
             fams.add("interface")
+        if re.search(
+            r"\b(camara|ves|viendo|mirar|observa|sensor|sensores|mano|manos|gesto|gestos|movimiento|reflex|"
+            r"capacidad|capacidades|puedes\s+ver|tienes\s+camara|seguimiento)\b",
+            q,
+        ):
+            fams.add("system")
         if re.search(
             r"\b(conversacion|conversaciones|tarjeta|tarjetas|memoria|historial|recuerda\s+que|"
             r"formal|sarcasmo|humor|espontaneo|llamame|dime|personalidad)\b",

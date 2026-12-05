@@ -3,6 +3,7 @@ import { createLabController } from "./lab.js";
 import { cancelBrowserFallback, detectBrowserVoices, player, speakBrowserFallback } from "./player.js";
 import { applyAppearance, configureGraphics, getMode, setBootProgress, setExpression, setMeter, setMode, setRendererSuspended, setVisualState, toggleSheet } from "./droid.js";
 import { configureCamera } from "./camera.js";
+import { createGestureController } from "./gesture_controller.js";
 import { mountSim3DStage } from "./sim3d_stage.js";
 import { renderRichMath, renderUniversalContent } from "./markdown_math.js";
 
@@ -518,6 +519,8 @@ const lab = createLabController(el("lab-host"), {
   onMountSim3D: (slot, opts = {}) => mountSim3DStage(slot, {
     cameraControl,
     onSetRendererSuspended: (flag) => setRendererSuspended(Boolean(flag) || teachingModeActive),
+    onReflex: (ev) => handleLocalReflexGesture(ev),
+    onSensorSync: (partial) => pushSensorStatus(partial),
     onNotice: (msg, level) => showSystemToast(msg, level),
     ...opts,
   }),
@@ -1079,6 +1082,12 @@ async function handleUiCommand(cmd) {
     if (camBtn && camBtn.textContent.includes("Encender")) camBtn.click();
     return;
   }
+  if (action === "capture_frame_only") {
+    const snap = await cameraControl.captureFreshFrame();
+    ackOk = Boolean(snap?.ok);
+    ackDetail = snap?.ok ? `${snap.width}x${snap.height}` : (snap?.code || "camera_off");
+    return;
+  }
   if (action === "capture_and_analyze") {
     void runLiveVisionQuery(cmd.question || "¿Qué ves ahora?", { speak: Boolean(el("read")?.checked) });
     return;
@@ -1135,6 +1144,7 @@ function connect() {
       if (Number.isFinite(savedSil)) {
         socket.send(JSON.stringify({ type: "set_silence_timeout", seconds: savedSil }));
       }
+      pushSensorStatus({});
       if (wantsMic && reconnectMic) void openMic();
       return;
     }
@@ -1901,7 +1911,76 @@ el("memory-search")?.addEventListener("input", () => {
   void loadConversations(q);
 });
 
-// ---------- Cámara ----------
+// ---------- Cámara + CapabilityRegistry Sync + SERAPH Reflex local (< 500 ms) ----------
+const sensorStateCache = {
+  camera_available: false,
+  camera_active: false,
+  camera_authorized: false,
+  camera_device_label: "",
+  camera_width: 0,
+  camera_height: 0,
+  camera_error: "",
+  last_frame_at: 0,
+  hand_tracking_available: true,
+  gestures_enabled: false,
+  reflex_enabled: false,
+  gesture_fsm_state: "DISABLED",
+  gesture_ui_status: "Cámara desconectada",
+  gesture_delegate: "GPU",
+  renderer_3d_state: "idle",
+};
+
+function pushSensorStatus(partial = {}) {
+  Object.assign(sensorStateCache, partial);
+  if (ready && socket?.readyState === WebSocket.OPEN) {
+    try {
+      socket.send(JSON.stringify({ type: "sensor_status", sensors: sensorStateCache }));
+    } catch {}
+  }
+}
+
+function handleLocalReflexGesture(ev) {
+  if (!ev) return;
+  const tStart = performance.now();
+  if (ev.type === "palm_stop") {
+    // Interrupción local inmediata (< 500 ms, CERO llamada al LLM)
+    activeVisionRunId++;
+    silence();
+    lab.pauseAllAnimations?.();
+    if (ready && socket?.readyState === WebSocket.OPEN) {
+      control("interrupt");
+    }
+    idle();
+    const totalMs = Math.round((ev.heldMs || 0) + (performance.now() - tStart));
+    const st = el("reflex-status");
+    if (st) st.textContent = `✋ Palma abierta detectada · voz y animaciones detenidas (${totalMs} ms local).`;
+    showSystemToast(`SERAPH Reflex: palma abierta — voz y animaciones detenidas (${totalMs} ms).`, "info");
+    return { ok: true, action: "palm_stop", latencyMs: totalMs };
+  }
+  if (ev.type === "volume_down") {
+    const volEl = el("volume");
+    const muteEl = el("mute");
+    if (volEl) {
+      const cur = Number(volEl.value || 1);
+      if (cur <= 0.26 && muteEl) {
+        muteEl.checked = true;
+        output.volume();
+        showSystemToast("SERAPH Reflex: gesto descendente — audio silenciado.", "info");
+      } else {
+        if (muteEl) muteEl.checked = false;
+        const nextV = Math.max(0.05, cur - 0.25);
+        volEl.value = nextV.toFixed(2);
+        output.volume();
+        showSystemToast(`SERAPH Reflex: volumen reducido a ${Math.round(nextV * 100)}%.`, "info");
+      }
+    }
+    const st = el("reflex-status");
+    if (st) st.textContent = "👇 Gesto descendente detectado · volumen reducido.";
+    return { ok: true, action: "volume_down" };
+  }
+  return null;
+}
+
 const cameraControl = configureCamera({
   render: (panel, result) => renderRichMath(panel, result),
   deviceMetric,
@@ -1909,6 +1988,52 @@ const cameraControl = configureCamera({
     if (result?.audio?.provider) updateVoicePill(result.audio.provider);
   },
 });
+
+cameraControl.onStateChange((cam) => {
+  pushSensorStatus({
+    camera_available: Boolean(cam.available),
+    camera_active: Boolean(cam.active),
+    camera_authorized: Boolean(cam.authorized),
+    camera_device_label: cam.deviceLabel || "",
+    camera_width: cam.width || 0,
+    camera_height: cam.height || 0,
+    camera_error: cam.error ? `${cam.error.summary}: ${cam.error.message}` : "",
+    last_frame_at: cam.lastFrameAt || sensorStateCache.last_frame_at,
+  });
+});
+
+// Controlador global liviano de SERAPH Reflex (reutiliza el mismo <video> de cameraControl)
+const globalReflexCtrl = createGestureController({
+  cameraControl,
+  onReflex: (ev) => handleLocalReflexGesture(ev),
+  onStateChange: (snap) => {
+    const st = el("reflex-status");
+    if (st) {
+      st.textContent = snap.enabled
+        ? `SERAPH Reflex activo · ${snap.uiStatus} (${snap.executionMode}/${snap.delegate})`
+        : "SERAPH Reflex inactivo · La cámara solo se enciende bajo tu autorización y no guarda imágenes.";
+    }
+    pushSensorStatus({
+      reflex_enabled: Boolean(snap.enabled),
+      gesture_fsm_state: snap.fsmState,
+      gesture_ui_status: snap.uiStatus,
+      gesture_delegate: snap.delegate,
+    });
+  },
+});
+globalReflexCtrl.configure({ manipulationEnabled: false, reflexEnabled: true });
+
+const reflexChk = el("reflex-toggle");
+if (reflexChk) {
+  reflexChk.onchange = async () => {
+    await globalReflexCtrl.setEnabled(Boolean(reflexChk.checked), { openCameraIfNeeded: true });
+  };
+}
+window.__SERAPH_REFLEX__ = {
+  controller: globalReflexCtrl,
+  getSensorState: () => ({ ...sensorStateCache }),
+  triggerSynthetic: (landmarks, ts) => globalReflexCtrl.processLandmarks(landmarks, ts, "Right"),
+};
 
 // ---------- Configuración de Motor Cognitivo Híbrido (Gemini + Local) ----------
 async function refreshAiStatus(discover = false) {

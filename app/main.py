@@ -89,6 +89,7 @@ from .tools import tool_registry
 from .tts_manager import tts_manager
 from .cognitive.math_studio import math_scene_registry
 from .cognitive.manim_runner import manim_runner
+from .cognitive.capabilities import capability_registry, get_capability_snapshot
 
 
 @asynccontextmanager
@@ -773,6 +774,11 @@ async def get_latency_report():
     return {"ok": True, **latency_report()}
 
 
+@app.get("/api/capabilities")
+async def get_capabilities():
+    return {"ok": True, **get_capability_snapshot(tool_registry=tool_registry)}
+
+
 @app.get("/api/math-studio/catalog")
 async def get_math_studio_catalog(only_implemented: bool = False):
     cat = math_scene_registry.list_catalog(only_implemented=only_implemented)
@@ -956,6 +962,11 @@ async def vision(
                 return {"width": w, "height": h, "mean_luma": round(mean_luma, 1), "std_luma": round(std_luma, 1)}
 
             frame_meta = await asyncio.to_thread(_check_frame_signal, raw)
+            capability_registry.mark_frame_received(
+                source="webcam",
+                width=int(frame_meta.get("width") or 0),
+                height=int(frame_meta.get("height") or 0),
+            )
     except Fault as exc:
         raise HTTPException(422, str(exc)) from exc
     finally:

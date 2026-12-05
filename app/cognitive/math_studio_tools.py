@@ -41,7 +41,7 @@ def register_math_studio_tools(registry, ToolSpec):
         _set_session_scene(ctx, payload)
         return {
             "ok": True,
-            "scene": payload,
+            "data": {"scene": payload},
             "summary": f"Escena «{payload['name']}» abierta en el paso 1 de {max(1, len(payload.get('steps', [])))}.",
             "ui_events": [
                 {
