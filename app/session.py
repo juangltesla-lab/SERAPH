@@ -840,6 +840,37 @@ class Session:
                 self.math_studio_scene["current_step"] = 0
             ui_payload = {"action": "math_studio_playback", "command": "restart"}
 
+        elif action == "astro_fast_goto":
+            from .cognitive.observatory_tools import resolve_object_unified
+            target = str(cmd.get("target") or "").strip()
+            res = await resolve_object_unified(target, http_client=getattr(self.providers, "http", None))
+            if not res.get("ok"):
+                return False
+            req_id = f"nav-{uuid4().hex[:10]}"
+            fov = float(res.get("fov_deg") or res.get("recommended_fov_deg") or 0.9)
+            reply = f"Centrado en {res.get('canonical_name', target)}."
+            ui_payload = {
+                "action": "aladin_command",
+                "command": "goto",
+                "request_id": req_id,
+                "target": res.get("canonical_name") or target,
+                "ra_deg": res["ra_deg"],
+                "dec_deg": res["dec_deg"],
+                "hms_dms": res["hms_dms"],
+                "fov_deg": fov,
+                "clear_science_overlay": True,
+                "open_lab": True,
+                "resolved_data": res,
+            }
+
+        elif action == "astro_analyze_pointer":
+            ui_payload = {
+                "action": "astro_analyze_pointer",
+                "request_id": f"roi-{uuid4().hex[:10]}",
+                "question": str(cmd.get("question") or "Analiza la región celeste que estoy señalando."),
+                "open_lab": True,
+            }
+
         elif action in {"pause_all", "resume_all", "calculus_toggle", "calculus_zoom", "reset_view", "volume_step", "rotate_3d"}:
             if action == "calculus_zoom":
                 await self.send("ui_command", action="mode", mode="lab", focus="visual")
@@ -851,9 +882,14 @@ class Session:
         ack_detail = ""
         if ui_payload is not None:
             if cmd.get("requires_ack", True):
-                ack_ok, ack_ms, ack_detail = await self.send_ui_with_ack(ui_payload, timeout_s=1.4)
+                ack_timeout = 14.0 if action == "astro_analyze_pointer" else (4.0 if action == "astro_fast_goto" else 1.4)
+                ack_ok, ack_ms, ack_detail = await self.send_ui_with_ack(ui_payload, timeout_s=ack_timeout)
                 marks["frontend_ack_ms"] = ack_ms
                 record(self.turn, "frontend_ack", ack_ms, "ok" if ack_ok else "timeout", f"{action}:{ack_detail}")
+                if action == "astro_analyze_pointer" and ack_ok and ack_detail:
+                    reply = ack_detail
+                elif action == "astro_fast_goto" and ack_ok and ack_detail:
+                    reply = f"Centrado en {ui_payload.get('target', 'el objetivo')} ({ack_detail})."
             else:
                 await self.send("ui_command", **ui_payload)
 

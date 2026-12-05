@@ -989,8 +989,35 @@ async function handleUiCommand(cmd) {
   if (action === "aladin_command") {
     toggleSheet(null, false);
     setMode("lab");
-    lab.runAladinCommand(cmd);
+    const navRes = await lab.runAladinCommand(cmd);
+    if (navRes && navRes.ok === false && !navRes.superseded) {
+      ackOk = false;
+      ackDetail = navRes.error || "aladin_nav_failed";
+    } else if (navRes?.confirmed_hms_dms) {
+      ackDetail = navRes.confirmed_hms_dms;
+    }
     setExpression({ intent: "curiosidad", intensity: 0.7, gazeTarget: "lab" });
+    return;
+  }
+  if (action === "astro_capture_view") {
+    toggleSheet(null, false);
+    setMode("lab");
+    const cap = await lab.captureObservatoryView?.();
+    ackOk = Boolean(cap?.ok);
+    ackDetail = cap?.ok
+      ? `AR ${Number(cap.center?.ra_deg).toFixed(4)}°, Dec ${Number(cap.center?.dec_deg).toFixed(4)}° · FoV ${Number(cap.fov_deg).toFixed(3)}°`
+      : (cap?.error || "aladin_not_ready");
+    return;
+  }
+  if (action === "astro_analyze_pointer") {
+    toggleSheet(null, false);
+    setMode("lab");
+    const res = await lab.analyzeSelectedRegion?.(cmd.question || "Analiza la región celeste que estoy señalando.");
+    ackOk = Boolean(res?.ok);
+    ackDetail = res?.ok
+      ? (res.catalog_identification?.summary || `Región analizada en ${res.coordinates?.hms_dms || "ICRS"}.`).slice(0, 260)
+      : (res?.error || "astro_analyze_failed");
+    setExpression({ intent: "curiosidad", intensity: 0.78, gazeTarget: "lab" });
     return;
   }
   if (action === "expression_cue" && cmd.cue) {

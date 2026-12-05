@@ -121,7 +121,7 @@ def register_perception_tools(registry, ToolSpec):
     specs = [
         ToolSpec(
             name="camera.get_sensor_status",
-            family="system",
+            family="perception",
             description="Consulta el estado real y actualizado del CapabilityRegistry: cámara disponible/activa, último fotograma, seguimiento de manos, gestos, renderizador 3D, motor matemático, observatorio y voz.",
             permission="reversible",
             parameters={"type": "object", "properties": {}},
@@ -129,7 +129,7 @@ def register_perception_tools(registry, ToolSpec):
         ),
         ToolSpec(
             name="camera.capture_camera_frame",
-            family="system",
+            family="perception",
             description="Captura un fotograma actualizado desde la cámara previamente autorizada por el usuario (no almacena imágenes en disco).",
             permission="reversible",
             parameters={"type": "object", "properties": {}},
@@ -137,7 +137,7 @@ def register_perception_tools(registry, ToolSpec):
         ),
         ToolSpec(
             name="camera.analyze_camera_frame",
-            family="system",
+            family="perception",
             description="Captura el fotograma actual de la cámara autorizada y lo analiza con el modelo multimodal para responder una pregunta visual.",
             permission="reversible",
             parameters={
@@ -148,7 +148,7 @@ def register_perception_tools(registry, ToolSpec):
         ),
         ToolSpec(
             name="gesture.get_hand_tracking_state",
-            family="system",
+            family="perception",
             description="Devuelve el estado real del seguimiento local de manos (MediaPipe Hand Landmarker), estado FSM y si los gestos/SERAPH Reflex están habilitados.",
             permission="reversible",
             parameters={"type": "object", "properties": {}},
@@ -156,7 +156,7 @@ def register_perception_tools(registry, ToolSpec):
         ),
         ToolSpec(
             name="gesture.enable_gestures",
-            family="system",
+            family="perception",
             description="Habilita el seguimiento gestual local (SERAPH Vision / Reflex y rotación 3D con pinza).",
             permission="reversible",
             parameters={
@@ -167,7 +167,7 @@ def register_perception_tools(registry, ToolSpec):
         ),
         ToolSpec(
             name="gesture.disable_gestures",
-            family="system",
+            family="perception",
             description="Desactiva el seguimiento gestual local y suspende la inferencia de manos para liberar recursos.",
             permission="reversible",
             parameters={"type": "object", "properties": {}},

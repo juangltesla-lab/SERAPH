@@ -71,6 +71,8 @@ def _norm(text: str) -> str:
 
 
 def _infer_family(name: str) -> str:
+    if name.lower().startswith("astro.kronox_"):
+        return "kronox"
     prefix = (name.split(".", 1)[0] if "." in name else name).lower()
     mapping = {
         "time": "temporal",
@@ -90,8 +92,8 @@ def _infer_family(name: str) -> str:
         "memory": "workspace",
         "personality": "workspace",
         "system": "system",
-        "camera": "system",
-        "gesture": "system",
+        "camera": "perception",
+        "gesture": "perception",
     }
     return mapping.get(prefix, "general")
 
@@ -122,11 +124,15 @@ class ToolRegistry:
         from .cognitive.calculus_tools import register_calculus_tools
         from .cognitive.math_studio_tools import register_math_studio_tools
         from .cognitive.perception_tools import register_perception_tools
+        from .cognitive.observatory_tools import register_observatory_tools
         register_calculus_tools(self, ToolSpec)
         register_math_studio_tools(self, ToolSpec)
         register_perception_tools(self, ToolSpec)
+        register_observatory_tools(self, ToolSpec)
 
     def register(self, spec: ToolSpec):
+        if spec.name.startswith("astro.kronox_"):
+            spec.family = "kronox"
         self._tools[spec.name] = spec
 
     def list_tools(self) -> list[dict[str, Any]]:
@@ -162,6 +168,17 @@ class ToolRegistry:
         ):
             fams.add("simulation")
         if re.search(
+            r"\b(kronox|spherex|cubo\s+espectral|autoencoder|\be1\b|\be2\b|fotometria\s+de\s+apertura|subespacio)\b",
+            q,
+        ):
+            fams.add("kronox")
+        if re.search(
+            r"\b(aladin|atlas\s+celeste|observatorio|navega\s+a|apunta\s+a|centra\s+en|puntero|senalando|"
+            r"campo\s+de\s+vision|fov|albireo|binaria|estrella\s+doble|m31|m42|m16|m45|m13|m57|andromeda|orion)\b",
+            q,
+        ):
+            fams.add("observatory")
+        if re.search(
             r"\b(estrella|nebulosa|galaxia|astrono|astrofis|gaia|exoplaneta|trappist|proxima|"
             r"spherex|irsa|fits|wcs|vizier|simbad|sesame|horizons|efemeride|vectores\s+de\s+estado|"
             r"aladin|atlas\s+celeste|mapa\s+del\s+cielo|infrarrojo|2mass|wise|paralaje|campo\s+de\s+vision|"
@@ -184,6 +201,7 @@ class ToolRegistry:
                 q,
             ):
                 fams.add("astronomy")
+                fams.add("observatory")
             if has_fluid and re.search(
                 r"\b(analiza\w*|cambia\w*|ajusta\w*|aqui|aca|esto|eso|perdida|presion|velocidad|caudal|compara\w*)\b",
                 q,
@@ -237,7 +255,7 @@ class ToolRegistry:
             r"capacidad|capacidades|puedes\s+ver|tienes\s+camara|seguimiento)\b",
             q,
         ):
-            fams.add("system")
+            fams.add("perception")
         if re.search(
             r"\b(conversacion|conversaciones|tarjeta|tarjetas|memoria|historial|recuerda\s+que|"
             r"formal|sarcasmo|humor|espontaneo|llamame|dime|personalidad)\b",

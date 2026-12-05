@@ -779,6 +779,209 @@ async def get_capabilities():
     return {"ok": True, **get_capability_snapshot(tool_registry=tool_registry)}
 
 
+@app.get("/api/astro/search-type")
+async def api_astro_search_type(object_type: str = "binary_star", limit: int = 8):
+    from .cognitive.observatory_tools import search_curated_by_type
+    items = search_curated_by_type(object_type, limit=max(1, min(15, limit)))
+    return {"ok": True, "object_type": object_type, "count": len(items), "objects": items}
+
+
+class AstroRegionAnalyzeRequest(BaseModel):
+    ra_deg: float
+    dec_deg: float
+    center_ra_deg: float | None = None
+    center_dec_deg: float | None = None
+    fov_deg: float = 0.6
+    survey: str = "P/DSS2/color"
+    wcs: dict[str, Any] | None = None
+    pixel_x: float | None = None
+    pixel_y: float | None = None
+    captured_at_ms: int | None = None
+    image_data_url: str | None = None
+    point_source: str = "pointer"
+    question: str = "Analiza la región celeste que estoy señalando."
+
+
+@app.post("/api/astro/analyze-region")
+async def api_astro_analyze_region(req: AstroRegionAnalyzeRequest, request: Request):
+    """Percepción multimodal del observatorio Aladin Lite (Sección 9 — 10 pasos).
+
+    Diferencia estrictamente:
+    1) Observación visual de la captura actual (sin inventar fotometría calibrada desde PNG/JPEG).
+    2) Identificación catalográfica real (SIMBAD/VizieR/Gaia/catálogo ICRS).
+    3) Inferencia científica y advertencias (estrellas visualmente próximas ≠ binaria confirmada).
+    """
+    from .cognitive.observatory_tools import (
+        VERIFIED_OBSERVATORY_CATALOG,
+        angular_sep_deg,
+        normalize_icrs_coords,
+    )
+
+    try:
+        coords = normalize_icrs_coords(req.ra_deg, req.dec_deg, ra_unit="degrees")
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    # Verificar frescura temporal de la captura
+    now_ms = int(time.time() * 1000)
+    age_s = round(max(0.0, (now_ms - int(req.captured_at_ms)) / 1000.0), 2) if req.captured_at_ms else 0.0
+    if req.captured_at_ms and age_s > 120.0:
+        raise HTTPException(409, f"La captura astronómica es obsoleta ({age_s} s). Captura nuevamente la vista actual de Aladin Lite.")
+
+    # 1. Consulta real de catálogos astronómicos (SIMBAD/VizieR/Gaia)
+    http_client = request.app.state.providers.http
+    catalog_res: dict[str, Any] = {}
+    try:
+        catalog_res = await identify_objects_at_coordinates(
+            http_client,
+            coords["ra_deg"],
+            coords["dec_deg"],
+            fov_deg=max(0.01, min(15.0, float(req.fov_deg or 0.6))),
+        )
+    except Exception as exc:
+        catalog_res = {"ok": False, "error": str(exc), "candidates": []}
+
+    # Enriquecer con notas astrofísicas curadas si estamos muy cerca (< 0.35°) de un objeto de referencia (ej. Albireo, M31, M42)
+    curated_matches = []
+    for key, item in VERIFIED_OBSERVATORY_CATALOG.items():
+        sep = angular_sep_deg(coords["ra_deg"], coords["dec_deg"], item["ra_deg"], item["dec_deg"])
+        if sep <= max(0.35, float(req.fov_deg or 0.6) * 0.6):
+            curated_matches.append({
+                "id": key,
+                "canonical_name": item["canonical_name"],
+                "otype": item["otype"],
+                "sep_arcsec": round(sep * 3600.0, 2),
+                "components": item.get("components"),
+                "notes": item.get("notes", ""),
+            })
+    curated_matches.sort(key=lambda x: x["sep_arcsec"])
+
+    # 2. Análisis multimodal real si llega captura de imagen de Aladin Lite y Gemini está configurado
+    has_image = bool(req.image_data_url and req.image_data_url.startswith("data:image/"))
+    visual_obs = ""
+    inference_notes = ""
+    multimodal_used = False
+
+    if has_image and config.GEMINI_API_KEY:
+        try:
+            top_cands = (catalog_res.get("candidates") or [])[:5]
+            cand_summary = "; ".join(
+                f"{c.get('main_id')} ({c.get('otype_label', c.get('otype', ''))}, sep={c.get('sep_arcsec')}″)"
+                for c in top_cands
+            ) or "Sin coincidencias directas en el radio inmediato"
+            curated_summary = "; ".join(
+                f"{c['canonical_name']} (sep={c['sep_arcsec']}″): {c['notes']}" for c in curated_matches[:2]
+            )
+            prompt = (
+                "Analiza esta captura REAL en vivo del visor astronómico Aladin Lite.\n"
+                f"- Región señalada (ICRS): AR {coords['ra_deg']}°, Dec {coords['dec_deg']}° ({coords['hms_dms']}).\n"
+                f"- Centro visor: AR {req.center_ra_deg}°, Dec {req.center_dec_deg}°, FoV {req.fov_deg}°, capa {req.survey}.\n"
+                f"- WCS disponible: {'Sí' if req.wcs else 'No (solo captura RGB de pantalla)'}.\n"
+                f"- Candidatos de catálogo (SIMBAD/VizieR/Gaia): {cand_summary}.\n"
+                + (f"- Referencia astrofísica: {curated_summary}.\n" if curated_summary else "")
+                + f"- Pregunta del usuario: {req.question}\n"
+                "REGLAS ESTRICTAS:\n"
+                "1) Describe primero únicamente lo visible en la imagen (brillo aparente, morfología, densidad estelar, color cualitativo).\n"
+                "2) No inventes objetos que no estén en la imagen o el catálogo.\n"
+                "3) Nunca confundas estrellas visualmente próximas con un sistema binario físico confirmado sin paralaje/órbita.\n"
+                "4) Nunca inferas fotometría calibrada ni flujos físicos a partir de una captura de pantalla RGB.\n"
+                "Responde en 2 párrafos breves y claros en español."
+            )
+            sys_p = "Eres SERAPH Observatory, astrofísico riguroso. Separas estrictamente observación visual, catálogo e inferencia."
+            header_b64, _, b64_payload = req.image_data_url.partition(",")
+            mime = "image/jpeg"
+            if "image/png" in header_b64.lower():
+                mime = "image/png"
+            elif "image/webp" in header_b64.lower():
+                mime = "image/webp"
+            import base64 as _b64
+            img_bytes = _b64.b64decode(b64_payload)
+            v_tokens: list[str] = []
+            async for chunk in cognitive_router.stream_response(
+                providers=request.app.state.providers,
+                question=prompt,
+                context="",
+                history=[],
+                system_prompt=sys_p,
+                images=[(img_bytes, mime)],
+                turn=f"astro-{uuid4().hex[:8]}",
+                profile=request.app.state.profile,
+            ):
+                if chunk.kind == "token" and chunk.text:
+                    v_tokens.append(chunk.text)
+            visual_obs = "".join(v_tokens).strip()
+            if not visual_obs:
+                visual_obs = await request.app.state.providers.answer(
+                    prompt, "", [], image=req.image_data_url, system_prompt=sys_p
+                )
+            multimodal_used = bool(visual_obs)
+        except Exception as exc:
+            visual_obs = f"Captura recibida ({req.survey}), pero el modelo multimodal devolvió aviso temporal: {str(exc)[:120]}."
+    elif has_image:
+        visual_obs = f"Captura de pantalla en vivo recibida desde Aladin Lite ({req.survey}, FoV {req.fov_deg}°), sin clave multimodal configurada para inspección visual automática."
+    else:
+        visual_obs = (
+            f"El lienzo WebGL de Aladin Lite ({req.survey}, FoV {req.fov_deg}°) no pudo exportarse como imagen directa "
+            "(restricción CORS del proveedor HiPS); el análisis se fundamenta en coordenadas WCS/pix2world y catálogos reales."
+        )
+
+    caveats = [
+        "Una captura RGB de pantalla de Aladin Lite sirve para inspección morfológica cualitativa; para fotometría o flujos calibrados se requieren datos FITS científicos + WCS.",
+        "Estrellas visualmente cercanas en proyección celeste NO confirman un sistema binario gravitacional sin comprobar paralaje, movimiento propio o solución orbital (p. ej. Gaia DR3).",
+    ]
+    if req.wcs:
+        caveats.append("Metadatos WCS del visor adjuntados en esta captura.")
+    else:
+        caveats.append("Sin encabezado WCS FITS en esta captura rápida; las coordenadas provienen de `pix2world` ICRS.")
+
+    top_cand = catalog_res.get("top_candidate")
+    cat_lines = []
+    if top_cand:
+        cat_lines.append(
+            f"Principal ({top_cand.get('catalog', 'SIMBAD/VizieR')}): {top_cand.get('main_id')} "
+            f"({top_cand.get('otype_label') or top_cand.get('otype')}) a {top_cand.get('sep_arcsec')}″."
+        )
+    for cm in curated_matches[:2]:
+        cat_lines.append(f"Referencia verificada: {cm['canonical_name']} ({cm['otype']}, a {cm['sep_arcsec']}″). {cm['notes']}")
+    if not cat_lines:
+        cat_lines.append("Sin objeto brillante catalogado dentro del radio inmediato de búsqueda.")
+
+    inference_notes = " ".join(caveats)
+    formatted_md = (
+        f"### Análisis de región señalada (ICRS)\n"
+        f"- **Coordenadas:** AR `{coords['ra_deg']}°`, Dec `{coords['dec_deg']}°` (`{coords['hms_dms']}`) · FoV `{req.fov_deg}°` · Capa `{req.survey}`\n"
+        f"- **1. Observación visual:** {visual_obs}\n"
+        f"- **2. Identificación catalográfica:** {' '.join(cat_lines)}\n"
+        f"- **3. Inferencia y advertencias:** {inference_notes}"
+    )
+
+    return {
+        "ok": True,
+        "coordinates": {
+            **coords,
+            "center_ra_deg": req.center_ra_deg,
+            "center_dec_deg": req.center_dec_deg,
+            "fov_deg": req.fov_deg,
+            "survey": req.survey,
+            "wcs_available": bool(req.wcs),
+            "wcs": req.wcs,
+            "captured_at_ms": req.captured_at_ms or now_ms,
+            "capture_age_s": age_s,
+            "has_image": has_image,
+            "multimodal_used": multimodal_used,
+        },
+        "visual_observation": visual_obs,
+        "catalog_identification": {
+            "top_candidate": top_cand,
+            "candidates": (catalog_res.get("candidates") or [])[:8],
+            "curated_matches": curated_matches[:3],
+            "summary": " ".join(cat_lines),
+        },
+        "inference_and_caveats": caveats,
+        "formatted_markdown": formatted_md,
+    }
+
+
 @app.get("/api/math-studio/catalog")
 async def get_math_studio_catalog(only_implemented: bool = False):
     cat = math_scene_registry.list_catalog(only_implemented=only_implemented)

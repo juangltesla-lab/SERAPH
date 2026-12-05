@@ -211,7 +211,32 @@ class FastCommandRouter:
             yaw, pitch = {"derecha": (0.45, 0.0), "izquierda": (-0.45, 0.0), "arriba": (0.0, -0.35), "abajo": (0.0, 0.35)}[direction]
             return {"action": "rotate_3d", "dYaw": yaw, "dPitch": pitch, "intent_class": "ACTION", "requires_ack": True, "reply": "Listo."}
 
-        # E. Graficación rápida directa ("Grafica equis al cuadrado", "Grafica x^3 - 2x")
+        # E. Observatorio astronómico rápido (navegación estable & análisis de puntero)
+        if re.search(r"\b(?:analiza|explica|identifica|que\s+es)\s+(?:lo\s+que\s+estoy\s+senalando|esta\s+region|el\s+puntero|lo\s+senalado)\b", q):
+            return {
+                "action": "astro_analyze_pointer",
+                "question": text.strip(),
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": "Analizando la región celeste señalada.",
+            }
+        m_astro = re.fullmatch(
+            r"(?:navega\s+a|ve\s+a|apunta\s+a|muestra|enfoca|centra\s+en)\s+"
+            r"(?:(?:la|el|las|los)\s+)?"
+            r"(?:(?:nebulosa|galaxia|estrella(?:\s+(?:doble|binaria))?|cumulo|sistema)\s+(?:de\s+)?)?"
+            r"(m\s*\d+|albireo|andromeda|orion|mizar|alcor|sirio|sirius|pleyades|aguila|anillo|hercules|ic\s*\d+|ngc\s*\d+)",
+            q,
+        )
+        if m_astro:
+            return {
+                "action": "astro_fast_goto",
+                "target": m_astro.group(1).strip(),
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": f"Navegando hacia {m_astro.group(1).upper()}.",
+            }
+
+        # F. Graficación rápida directa ("Grafica equis al cuadrado", "Grafica x^3 - 2x")
         m_plot = re.match(r"^(?:grafica|graficar|dibuja|traza)\s+(.+)$", q)
         if m_plot and not re.search(r"\b(y\s+explica|detalladamente|paso\s+a\s+paso)\b", q):
             expr_cand = spoken_spanish_to_expr(m_plot.group(1))

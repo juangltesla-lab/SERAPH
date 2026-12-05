@@ -1138,3 +1138,21 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
   .ms-bottom-bar{padding:.26rem .45rem}
   .ms-param-box{padding:.16rem .38rem}
 }
+
+/* Reporte multimodal de región señalada en Aladin Lite (P2 · Sección 9) */
+.astro-region-report{
+  margin:.35rem 0 .45rem;
+  padding:.55rem .72rem;
+  border-radius:10px;
+  border:1px solid rgba(231,191,124,.38);
+  background:rgba(7,21,30,.92);
+  display:flex;
+  flex-direction:column;
+  gap:.34rem;
+  font-size:.82rem;
+  line-height:1.4;
+}
+.astro-region-report[hidden]{display:none!important}
+.astro-region-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.4rem;color:var(--gold)}
+.astro-region-section{color:#dbeff1}
+.astro-region-section strong{color:#7cf0de}

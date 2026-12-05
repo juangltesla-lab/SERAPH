@@ -38,7 +38,7 @@ def _mp3_to_16k_pcm(mp3_bytes: bytes, gain: float = 1.0) -> bytes:
 async def _run_through_vad(pcm: bytes) -> list[bytes]:
     mic = Microphone()
     lead_sil = b"\x00" * (16000 * 2 * 400 // 1000)
-    tail_sil = b"\x00" * (16000 * 2 * 2200 // 1000)
+    tail_sil = b"\x00" * (16000 * 2 * 4400 // 1000)
     stream = lead_sil + pcm + tail_sil
     segments: list[bytes] = []
     for i in range(0, len(stream) - 1024 + 1, 1024):

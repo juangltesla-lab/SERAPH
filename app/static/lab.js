@@ -838,9 +838,14 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
   let activeWebState = { view: "", data: null };
   let aladinInstance = null;
   let aladinHostEl = null;
+  let aladinMountPromise = null;
   let pendingAladinCmd = null;
   let lastAladinState = null;
   let astroOverlaySeq = 0;
+  let astroNavSeq = 0;
+  let skipAutoAstroRestore = false;
+  let refreshAstroDataCard = null;
+  let lastNavResult = null;
   let activeAstroRequestId = "";
   let scienceLayerOpacity = 0.88;
   let scienceLayerColormap = "magma";
@@ -849,6 +854,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
   let astroViewportRev = 0;
   let astroSyncTimer = null;
   let livePointerCoord = null;
+  let lastValidPointerCoord = null;
   let activeSelectionObj = null;
   let activeBaseSurvey = "P/DSS2/color";
   let atlasInteractMode = "pan"; // pan | pick_point | pick_region | measure_dist
@@ -1402,7 +1408,8 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         frame: "ICRS",
       },
       fov_deg: Number((fovDeg || lastAladinState?.fov_deg || 0.6).toFixed(6)),
-      pointer: livePointerCoord ? { ...livePointerCoord } : null,
+      pointer: livePointerCoord ? { ...livePointerCoord } : (lastValidPointerCoord ? { ...lastValidPointerCoord } : null),
+      last_pointer: lastValidPointerCoord ? { ...lastValidPointerCoord } : null,
       selection: activeSelectionObj ? { ...activeSelectionObj } : null,
       selection_cleared: Boolean(selectionClearedFlag),
       selections_count: userSelections.length,
@@ -1467,18 +1474,32 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       const rect = host.getBoundingClientRect();
       const x = ev.clientX - rect.left;
       const y = ev.clientY - rect.top;
+      if (x < 0 || y < 0 || x > rect.width || y > rect.height) return;
       try {
         const world = aladinInstance.pix2world(x, y, "icrs");
         if (isNumPair(world)) {
           const pRa = ((Number(world[0]) % 360) + 360) % 360;
           const pDec = Number(world[1]);
-          livePointerCoord = { ra_deg: Number(pRa.toFixed(6)), dec_deg: Number(pDec.toFixed(6)), hms_dms: formatRaDecHmsDms(pRa, pDec) };
+          const pt = {
+            ra_deg: Number(pRa.toFixed(6)),
+            dec_deg: Number(pDec.toFixed(6)),
+            hms_dms: formatRaDecHmsDms(pRa, pDec),
+            px: Number(x.toFixed(1)),
+            py: Number(y.toFixed(1)),
+            css_width: Math.round(rect.width),
+            css_height: Math.round(rect.height),
+            dpr: Number((window.devicePixelRatio || 1).toFixed(2)),
+            timestamp_ms: Date.now(),
+          };
+          livePointerCoord = pt;
+          lastValidPointerCoord = pt;
           if (savedAstroViewport) updateLiveCoordRibbon({ ...savedAstroViewport, pointer: livePointerCoord });
         }
       } catch {}
     }, { passive: true });
 
     host.addEventListener("mouseleave", () => {
+      // Limpiar solo el hover efímero; conservar lastValidPointerCoord para «analiza lo que estoy señalando»
       livePointerCoord = null;
       if (savedAstroViewport) updateLiveCoordRibbon({ ...savedAstroViewport, pointer: null });
     }, { passive: true });
@@ -1493,14 +1514,30 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         return;
       }
       if (typeof aladinInstance.pix2world !== "function") return;
-      const shouldPick = ev.shiftKey || atlasInteractMode !== "pan";
-      if (!shouldPick) return;
       const rect = host.getBoundingClientRect();
+      const clickX = ev.clientX - rect.left;
+      const clickY = ev.clientY - rect.top;
       try {
-        const world = aladinInstance.pix2world(ev.clientX - rect.left, ev.clientY - rect.top, "icrs");
+        const world = aladinInstance.pix2world(clickX, clickY, "icrs");
         if (!isNumPair(world)) return;
         const sRa = Number((((Number(world[0]) % 360) + 360) % 360).toFixed(6));
         const sDec = Number(Number(world[1]).toFixed(6));
+        lastValidPointerCoord = {
+          ra_deg: sRa,
+          dec_deg: sDec,
+          hms_dms: formatRaDecHmsDms(sRa, sDec),
+          px: Number(clickX.toFixed(1)),
+          py: Number(clickY.toFixed(1)),
+          css_width: Math.round(rect.width),
+          css_height: Math.round(rect.height),
+          dpr: Number((window.devicePixelRatio || 1).toFixed(2)),
+          timestamp_ms: Date.now(),
+        };
+        const shouldPick = ev.shiftKey || atlasInteractMode !== "pan";
+        if (!shouldPick) {
+          captureLiveAladinSnapshot({ viewActive: true, flush: true, incrementRev: false });
+          return;
+        }
 
         if (atlasInteractMode === "measure_dist") {
           if (!measureAnchorPt) {
@@ -1606,6 +1643,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       captureLiveAladinSnapshot({ viewActive: false, flush: true });
     }
     aladinInstance = null;
+    aladinMountPromise = null;
     aladinLayers = { pointsCat: null, regionsOv: null, measureOv: null, measureCat: null, gaiaCat: null, footprintOv: null };
     if (aladinHostEl) {
       aladinHostEl.dataset.seraphListenersAttached = "0";
@@ -1656,9 +1694,13 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
 
   async function ensureAladinMounted(host, initial = {}) {
     if (!host) return null;
-    if (aladinInstance && aladinHostEl === host) return aladinInstance;
+    if (aladinInstance && aladinHostEl === host && document.body.contains(host)) return aladinInstance;
+    if (aladinMountPromise && aladinHostEl === host) {
+      return await aladinMountPromise;
+    }
     releaseAladin({ preserveSaved: false });
     aladinHostEl = host;
+    const mountNavSeq = astroNavSeq;
     const isRestoring = Boolean(initial._restoring);
     host.dataset.aladinStatus = isRestoring ? "restoring" : "loading";
     host.dataset.restoredFromSnapshot = isRestoring ? "true" : "false";
@@ -1666,70 +1708,87 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     setAladinDiag(isRestoring ? "restoring" : "loading", isRestoring ? "Rehidratando posición, zoom y capas de esta sesión" : "Inicializando biblioteca local");
     const surveyId = initial.survey || activeBaseSurvey || "P/DSS2/color";
     activeBaseSurvey = surveyId;
-    try {
-      const A = await loadAladinLiteLazy({ scriptUrl: initial.scriptUrl || "" });
-      if (aladinHostEl !== host) return null;
-      host.replaceChildren();
-      // Priorizar coordenadas ICRS ya resueltas por SERAPH para evitar llamadas Sesame redundantes de Aladin
-      const target = (initial.ra_deg != null && initial.dec_deg != null)
-        ? `${Number(initial.ra_deg).toFixed(6)} ${Number(initial.dec_deg).toFixed(6)}`
-        : (initial.target || "38.210000 61.471111");
-      const cfg = window.__seraphAladinConfig || {};
-      const hipsSurveyArg = initial.hipsUrl || cfg.hipsUrl || SURVEY_HIPS_URLS[surveyId] || surveyId;
-      lastAladinState = {
-        command: "goto",
-        ra_deg: initial.ra_deg ?? lastAladinState?.ra_deg,
-        dec_deg: initial.dec_deg ?? lastAladinState?.dec_deg,
-        target: initial.target || lastAladinState?.target || "",
-        survey: surveyId,
-        fov_deg: Number(initial.fov_deg) || lastAladinState?.fov_deg || 0.6,
-      };
+
+    const doMount = async () => {
       try {
-        aladinInstance = A.aladin(host, {
-          survey: hipsSurveyArg,
-          fov: Number(initial.fov_deg) || 0.6,
-          target,
-          log: false,
-          showCooGridControl: true,
-          showSimbadPointerControl: true,
-        });
-      } catch (instErr) {
-        throw makeAladinError("viewer_init_error", `No se pudo inicializar el visor WebGL/Aladin: ${instErr?.message || instErr}`);
-      }
-      attachAladinListeners(aladinInstance, host);
-      // Verificar por separado si el proveedor de imágenes HiPS responde (Fallo 3/3)
-      const tileCheck = await probeHipsSurvey(surveyId, initial.hipsUrl || cfg.hipsUrl || "");
-      if (!tileCheck.ok) {
-        astroLayerState.base_hips = "error";
-        host.dataset.aladinStatus = "tile_load_error";
-        setAladinDiag("tile_load_error", `${tileCheck.reason} Los datos tabulares, FITS y coordenadas siguen operativos.`, { showRetry: true, retryCmd: initial });
-      } else {
-        astroLayerState.base_hips = "ready";
-        host.dataset.aladinStatus = "ready";
-        setAladinDiag("ready", `${isRestoring ? "Vista restaurada · " : ""}Relevamiento ${surveyId}`);
-      }
-      updateAstroLayerBadges();
-      redrawManagedAladinLayers();
-      captureLiveAladinSnapshot({ viewActive: true, flush: true });
-      setTimeout(() => {
-        if (aladinInstance && aladinHostEl === host) {
-          captureLiveAladinSnapshot({ viewActive: true, flush: true, incrementRev: false });
+        const A = await loadAladinLiteLazy({ scriptUrl: initial.scriptUrl || "" });
+        if (aladinHostEl !== host) return null;
+        host.replaceChildren();
+        const initRa = (initial.ra_deg != null && Number.isFinite(Number(initial.ra_deg)))
+          ? ((Number(initial.ra_deg) % 360) + 360) % 360
+          : null;
+        const initDec = (initial.dec_deg != null && Number.isFinite(Number(initial.dec_deg)))
+          ? Math.max(-90, Math.min(90, Number(initial.dec_deg)))
+          : null;
+        // Priorizar coordenadas ICRS ya resueltas por SERAPH para evitar llamadas Sesame redundantes de Aladin
+        const target = (initRa != null && initDec != null)
+          ? `${initRa.toFixed(6)} ${initDec.toFixed(6)}`
+          : (initial.target || "10.684708 41.268750");
+        const cfg = window.__seraphAladinConfig || {};
+        const hipsSurveyArg = initial.hipsUrl || cfg.hipsUrl || SURVEY_HIPS_URLS[surveyId] || surveyId;
+        lastAladinState = {
+          command: "goto",
+          ra_deg: initRa ?? lastAladinState?.ra_deg,
+          dec_deg: initDec ?? lastAladinState?.dec_deg,
+          target: initial.target || lastAladinState?.target || "",
+          survey: surveyId,
+          fov_deg: Number(initial.fov_deg) || lastAladinState?.fov_deg || 0.6,
+        };
+        try {
+          aladinInstance = A.aladin(host, {
+            survey: hipsSurveyArg,
+            fov: Number(initial.fov_deg) || 0.6,
+            target,
+            log: false,
+            showCooGridControl: true,
+            showSimbadPointerControl: true,
+          });
+        } catch (instErr) {
+          throw makeAladinError("viewer_init_error", `No se pudo inicializar el visor WebGL/Aladin: ${instErr?.message || instErr}`);
         }
-      }, 250);
-      return aladinInstance;
-    } catch (err) {
-      const stage = err?.aladinStage || "viewer_init_error";
-      astroLayerState.base_hips = "error";
-      if (aladinHostEl === host) {
-        host.dataset.aladinStatus = stage;
-        host.replaceChildren(
-          el("p", `[${stage}] ${err.message} Los datos tabulares de MAST/JWST, IRSA/SPHEREx, Gaia, Exoplanetas y FITS siguen operativos.`, "lab-caption")
-        );
+        attachAladinListeners(aladinInstance, host);
+        // Verificar por separado si el proveedor de imágenes HiPS responde (Fallo 3/3)
+        const tileCheck = await probeHipsSurvey(surveyId, initial.hipsUrl || cfg.hipsUrl || "");
+        if (aladinHostEl !== host) return aladinInstance;
+        if (!tileCheck.ok) {
+          astroLayerState.base_hips = "error";
+          host.dataset.aladinStatus = "tile_load_error";
+          setAladinDiag("tile_load_error", `${tileCheck.reason} Los datos tabulares, FITS y coordenadas siguen operativos.`, { showRetry: true, retryCmd: initial });
+        } else {
+          astroLayerState.base_hips = "ready";
+          host.dataset.aladinStatus = "ready";
+          setAladinDiag("ready", `${isRestoring ? "Vista restaurada · " : ""}Relevamiento ${surveyId}`);
+        }
+        updateAstroLayerBadges();
+        redrawManagedAladinLayers();
+        if (astroNavSeq === mountNavSeq) {
+          captureLiveAladinSnapshot({ viewActive: true, flush: true });
+          setTimeout(() => {
+            if (aladinInstance && aladinHostEl === host && astroNavSeq === mountNavSeq) {
+              captureLiveAladinSnapshot({ viewActive: true, flush: true, incrementRev: false });
+            }
+          }, 220);
+        }
+        return aladinInstance;
+      } catch (err) {
+        const stage = err?.aladinStage || "viewer_init_error";
+        astroLayerState.base_hips = "error";
+        if (aladinHostEl === host) {
+          host.dataset.aladinStatus = stage;
+          host.replaceChildren(
+            el("p", `[${stage}] ${err.message} Los datos tabulares de MAST/JWST, IRSA/SPHEREx, Gaia, Exoplanetas y FITS siguen operativos.`, "lab-caption")
+          );
+        }
+        setAladinDiag(stage, err.message, { showRetry: true, retryCmd: initial });
+        updateAstroLayerBadges();
+        return null;
+      } finally {
+        if (aladinHostEl === host) aladinMountPromise = null;
       }
-      setAladinDiag(stage, err.message, { showRetry: true, retryCmd: initial });
-      updateAstroLayerBadges();
-      return null;
-    }
+    };
+
+    aladinMountPromise = doMount();
+    return await aladinMountPromise;
   }
 
   function clearScienceOverlay(inst) {
@@ -1752,22 +1811,44 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
   }
 
   async function applyAladinCommand(cmd) {
-    if (!cmd) return;
-    if (cmd.request_id) activeAstroRequestId = String(cmd.request_id);
-    pendingAladinCmd = cmd;
-    if (activeTab !== "astro") {
-      activeTab = "astro";
-      render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
-      return;
+    if (!cmd) return { ok: false, error: "empty_command" };
+    const myNavSeq = ++astroNavSeq;
+    const reqId = cmd.request_id ? String(cmd.request_id) : `nav-${myNavSeq}-${Date.now().toString(36)}`;
+    activeAstroRequestId = reqId;
+    pendingAladinCmd = null;
+
+    if (cmd.resolved_data && typeof cmd.resolved_data === "object") {
+      activeAstroState = {
+        view: "resolve",
+        data: cmd.resolved_data,
+        fits: null,
+        requestId: reqId,
+        kronox: activeAstroState.kronox,
+      };
     }
+
+    if (activeTab !== "astro" || !liveRefs.aladinHost || !document.body.contains(liveRefs.aladinHost)) {
+      activeTab = "astro";
+      skipAutoAstroRestore = true;
+      try {
+        render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
+      } finally {
+        skipAutoAstroRestore = false;
+      }
+    } else if (cmd.resolved_data && typeof refreshAstroDataCard === "function") {
+      refreshAstroDataCard();
+    }
+
     const hostAtStart = liveRefs.aladinHost;
     const inst = await ensureAladinMounted(hostAtStart, cmd);
+    if (myNavSeq !== astroNavSeq) {
+      return { ok: false, superseded: true, nav_seq: myNavSeq };
+    }
     if (!inst) {
-      // Si el host fue reemplazado por un re-render simultáneo, no emitir un fallo falso
-      if (hostAtStart !== liveRefs.aladinHost) return;
+      if (hostAtStart !== liveRefs.aladinHost) return { ok: false, superseded: true };
       if (cmd.command === "overlay_jwst_fits" && onAstroLayerConfirmed) {
         onAstroLayerConfirmed({
-          request_id: cmd.request_id || activeAstroRequestId,
+          request_id: reqId,
           obs_id: cmd.obs_id || "",
           product_id: cmd.product_id || "",
           layer_id: "seraph_science_fits",
@@ -1775,7 +1856,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
           error: "Aladin Lite no pudo inicializarse.",
         });
       }
-      return;
+      return { ok: false, error: "Aladin Lite no pudo inicializarse." };
     }
     try {
       if (cmd.clear_science_overlay) {
@@ -1790,6 +1871,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         inst.setImageSurvey(hipsArg);
         updateSurveyButtonsUI(canonSurvey);
         const tileCheck = await probeHipsSurvey(canonSurvey, cmd.hipsUrl || cfg.hipsUrl || "");
+        if (myNavSeq !== astroNavSeq) return { ok: false, superseded: true, nav_seq: myNavSeq };
         if (!tileCheck.ok) {
           astroLayerState.base_hips = "error";
           if (liveRefs.aladinHost) liveRefs.aladinHost.dataset.aladinStatus = "tile_load_error";
@@ -1820,24 +1902,84 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         const nextFov = Math.max(0.005, Math.min(180, curDeg * (Number(cmd.factor) || 0.5)));
         inst.setFoV(nextFov);
         updateScaleIndicator(nextFov);
-        captureLiveAladinSnapshot({ viewActive: true, flush: true });
-        pendingAladinCmd = null;
-        return;
+        const snap = captureLiveAladinSnapshot({ viewActive: true, flush: true });
+        return { ok: true, fov_deg: nextFov, confirmed_hms_dms: snap?.center?.hms_dms || "", nav_seq: myNavSeq };
       }
-      if (cmd.ra_deg != null && cmd.dec_deg != null && typeof inst.gotoRaDec === "function") {
-        inst.gotoRaDec(Number(cmd.ra_deg), Number(cmd.dec_deg));
-        lastAladinState = { ...(lastAladinState || {}), ra_deg: Number(cmd.ra_deg), dec_deg: Number(cmd.dec_deg), target: cmd.target || lastAladinState?.target };
+      if (cmd.command === "set_fov" && cmd.fov_deg != null && typeof inst.setFoV === "function") {
+        const clampedFov = Math.max(0.005, Math.min(180, Number(cmd.fov_deg)));
+        inst.setFoV(clampedFov);
+        updateScaleIndicator(clampedFov);
+        const snap = captureLiveAladinSnapshot({ viewActive: true, flush: true });
+        return { ok: true, fov_deg: clampedFov, confirmed_hms_dms: snap?.center?.hms_dms || "", nav_seq: myNavSeq };
+      }
+      let targetRa = null;
+      let targetDec = null;
+      if (cmd.ra_deg != null && cmd.dec_deg != null && Number.isFinite(Number(cmd.ra_deg)) && Number.isFinite(Number(cmd.dec_deg)) && typeof inst.gotoRaDec === "function") {
+        const rawDec = Number(cmd.dec_deg);
+        if (rawDec < -90 || rawDec > 90) {
+          return { ok: false, error: `Declinación fuera de rango [-90°, +90°]: ${rawDec}°` };
+        }
+        targetRa = ((Number(cmd.ra_deg) % 360) + 360) % 360;
+        targetDec = rawDec;
+        inst.gotoRaDec(targetRa, targetDec);
+        lastAladinState = {
+          ...(lastAladinState || {}),
+          ra_deg: targetRa,
+          dec_deg: targetDec,
+          target: cmd.target || lastAladinState?.target || "",
+          fov_deg: cmd.fov_deg != null ? Number(cmd.fov_deg) : (lastAladinState?.fov_deg || 0.6),
+        };
       } else if (cmd.target && typeof inst.gotoObject === "function") {
         inst.gotoObject(cmd.target);
+        lastAladinState = { ...(lastAladinState || {}), target: cmd.target };
       }
       if (cmd.fov_deg != null && typeof inst.setFoV === "function") {
         const clampedFov = Math.max(0.005, Math.min(180, Number(cmd.fov_deg)));
         inst.setFoV(clampedFov);
         updateScaleIndicator(clampedFov);
       }
-      if (cmd.command !== "overlay_jwst_fits") {
-        captureLiveAladinSnapshot({ viewActive: true, flush: true });
+      if (liveRefs.aladinHost) {
+        liveRefs.aladinHost.dataset.lastNavSeq = String(myNavSeq);
+        liveRefs.aladinHost.dataset.lastNavRequestId = reqId;
+        if (cmd.target) liveRefs.aladinHost.dataset.targetName = String(cmd.target);
       }
+      let snap = null;
+      if (cmd.command !== "overlay_jwst_fits") {
+        snap = captureLiveAladinSnapshot({ viewActive: true, flush: true });
+        setTimeout(() => {
+          if (aladinInstance === inst && myNavSeq === astroNavSeq) {
+            captureLiveAladinSnapshot({ viewActive: true, flush: true, incrementRev: false });
+          }
+        }, 180);
+      }
+      let confirmedRa = snap?.center?.ra_deg ?? targetRa;
+      let confirmedDec = snap?.center?.dec_deg ?? targetDec;
+      if (typeof inst.getRaDec === "function") {
+        try {
+          const rd = inst.getRaDec();
+          if (isNumPair(rd)) {
+            confirmedRa = Number((((Number(rd[0]) % 360) + 360) % 360).toFixed(6));
+            confirmedDec = Number(Number(rd[1]).toFixed(6));
+          }
+        } catch {}
+      }
+      const sepErrorDeg = (targetRa != null && targetDec != null && confirmedRa != null && confirmedDec != null)
+        ? greatCircleSepDeg(targetRa, targetDec, confirmedRa, confirmedDec)
+        : 0;
+      lastNavResult = {
+        ok: true,
+        nav_seq: myNavSeq,
+        request_id: reqId,
+        target: cmd.target || "",
+        requested_ra_deg: targetRa,
+        requested_dec_deg: targetDec,
+        confirmed_ra_deg: confirmedRa,
+        confirmed_dec_deg: confirmedDec,
+        confirmed_hms_dms: (confirmedRa != null && confirmedDec != null) ? formatRaDecHmsDms(confirmedRa, confirmedDec) : "",
+        sep_error_deg: Number(sepErrorDeg.toFixed(6)),
+        fov_deg: snap?.fov_deg ?? (cmd.fov_deg != null ? Number(cmd.fov_deg) : null),
+        timestamp_ms: Date.now(),
+      };
       // Dibujar polígono de footprint s_region real en la capa gestionada si viene de MAST
       if (Array.isArray(cmd.footprint) && cmd.footprint.length >= 3) {
         activeFootprintPoly = cmd.footprint;
@@ -1963,9 +2105,180 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         redrawManagedAladinLayers();
       }
       pendingAladinCmd = null;
+      return lastNavResult || { ok: true, nav_seq: myNavSeq, request_id: reqId };
     } catch (err) {
       setAladinDiag("viewer_init_error", err.message, { showRetry: true, retryCmd: cmd });
       if (onNotice) onNotice(`Atlas celeste: ${err.message}`, "warn");
+      return { ok: false, error: err?.message || String(err), nav_seq: myNavSeq };
+    }
+  }
+
+  async function captureObservatoryView() {
+    if (activeTab !== "astro" || !liveRefs.aladinHost || !document.body.contains(liveRefs.aladinHost)) {
+      activeTab = "astro";
+      render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
+    }
+    const inst = aladinInstance || (await ensureAladinMounted(liveRefs.aladinHost, savedAstroViewport?.center ? {
+      ra_deg: savedAstroViewport.center.ra_deg,
+      dec_deg: savedAstroViewport.center.dec_deg,
+      fov_deg: savedAstroViewport.fov_deg || 0.6,
+      survey: activeBaseSurvey || "P/DSS2/color",
+    } : { target: "M31", ra_deg: 10.684708, dec_deg: 41.26875, fov_deg: 1.5, survey: activeBaseSurvey || "P/DSS2/color" }));
+    if (!inst) {
+      return { ok: false, error: "Aladin Lite no está inicializado." };
+    }
+    const snap = captureLiveAladinSnapshot({ viewActive: true, flush: true, incrementRev: false }) || savedAstroViewport;
+    const center = snap?.center || { ra_deg: 10.684708, dec_deg: 41.26875, hms_dms: formatRaDecHmsDms(10.684708, 41.26875) };
+    const fovDeg = Number(snap?.fov_deg || 0.6);
+    const survey = snap?.base_survey || activeBaseSurvey || "P/DSS2/color";
+
+    let wcsObj = null;
+    try {
+      if (typeof inst.getViewWCS === "function") {
+        const rawWcs = inst.getViewWCS();
+        if (rawWcs && typeof rawWcs === "object") {
+          wcsObj = JSON.parse(JSON.stringify(rawWcs));
+        }
+      }
+    } catch {}
+
+    let imageDataUrl = null;
+    let captureNote = "";
+    try {
+      if (typeof inst.getViewDataURL === "function") {
+        const url = inst.getViewDataURL({ format: "image/jpeg" });
+        if (typeof url === "string" && url.startsWith("data:image/")) {
+          imageDataUrl = url;
+        }
+      }
+    } catch (e) {
+      captureNote = `getViewDataURL no disponible (${e?.message || "CORS"})`;
+    }
+    if (!imageDataUrl && aladinHostEl) {
+      try {
+        const canvas = aladinHostEl.querySelector("canvas");
+        if (canvas && typeof canvas.toDataURL === "function") {
+          const url = canvas.toDataURL("image/jpeg", 0.85);
+          if (typeof url === "string" && url.startsWith("data:image/")) {
+            imageDataUrl = url;
+          }
+        }
+      } catch (e) {
+        captureNote = captureNote || `Canvas WebGL restringido por CORS (${e?.message || "tainted"})`;
+      }
+    }
+
+    let pointSource = "center";
+    let targetPoint = { ra_deg: center.ra_deg, dec_deg: center.dec_deg, hms_dms: center.hms_dms, px: null, py: null };
+    if (activeSelectionObj && Number.isFinite(Number(activeSelectionObj.ra_deg)) && Number.isFinite(Number(activeSelectionObj.dec_deg))) {
+      pointSource = "selection";
+      targetPoint = {
+        ra_deg: Number(activeSelectionObj.ra_deg),
+        dec_deg: Number(activeSelectionObj.dec_deg),
+        hms_dms: formatRaDecHmsDms(Number(activeSelectionObj.ra_deg), Number(activeSelectionObj.dec_deg)),
+        px: lastValidPointerCoord?.px ?? null,
+        py: lastValidPointerCoord?.py ?? null,
+      };
+    } else if (lastValidPointerCoord && Number.isFinite(Number(lastValidPointerCoord.ra_deg))) {
+      pointSource = "pointer";
+      targetPoint = { ...lastValidPointerCoord };
+    }
+
+    return {
+      ok: true,
+      captured_at_ms: Date.now(),
+      center,
+      target: targetPoint,
+      point_source: pointSource,
+      fov_deg: fovDeg,
+      survey,
+      wcs: wcsObj,
+      image_data_url: imageDataUrl,
+      capture_note: captureNote,
+    };
+  }
+
+  function renderAstroRegionReport(res, cap) {
+    const box = liveRefs.astroRegionReport;
+    if (!box) return;
+    box.replaceChildren();
+    if (!res?.ok) {
+      box.hidden = false;
+      box.append(el("p", `No se pudo analizar la región señalada: ${res?.error || "error"}`, "lab-caption"));
+      return;
+    }
+    box.hidden = false;
+    const c = res.coordinates || {};
+    const srcLabel = cap?.point_source === "selection" ? "selección explícita" : (cap?.point_source === "pointer" ? "puntero sobre el cielo" : "centro del visor");
+    const hdr = el("div", undefined, "astro-region-head");
+    hdr.append(
+      el("strong", `Análisis de región señalada (${srcLabel})`),
+      el("span", `AR ${Number(c.ra_deg).toFixed(5)}°, Dec ${Number(c.dec_deg) >= 0 ? "+" : ""}${Number(c.dec_deg).toFixed(5)}° (${c.hms_dms || ""}) · FoV ${Number(c.fov_deg || 0).toFixed(3)}° · ${c.survey || ""}`, "lab-pill")
+    );
+    box.append(hdr);
+
+    const sec1 = el("div", undefined, "astro-region-section");
+    sec1.dataset.section = "visual_observation";
+    sec1.append(el("strong", "1. Observación visual: "), el("span", res.visual_observation || "Sin captura visual directa."));
+    box.append(sec1);
+
+    const sec2 = el("div", undefined, "astro-region-section");
+    sec2.dataset.section = "catalog_identification";
+    sec2.append(el("strong", "2. Identificación catalográfica: "), el("span", res.catalog_identification?.summary || "Sin objeto catalogado en el radio inmediato."));
+    box.append(sec2);
+
+    const sec3 = el("div", undefined, "astro-region-section");
+    sec3.dataset.section = "inference_and_caveats";
+    const caveatsTxt = Array.isArray(res.inference_and_caveats) ? res.inference_and_caveats.join(" ") : String(res.inference_and_caveats || "");
+    sec3.append(el("strong", "3. Inferencia y advertencias: "), el("span", caveatsTxt));
+    box.append(sec3);
+  }
+
+  async function analyzeSelectedRegion(question = "Analiza la región celeste que estoy señalando.") {
+    const cap = await captureObservatoryView();
+    if (!cap?.ok) {
+      if (liveRefs.astroInteractStatus) liveRefs.astroInteractStatus.textContent = cap?.error || "El atlas celeste no está listo.";
+      return cap;
+    }
+    const tgt = cap.target;
+    const roiArcmin = Number(Math.max(0.4, Math.min(18, (cap.fov_deg || 0.6) * 60 * 0.08)).toFixed(2));
+    addUserSelection({
+      kind: "region",
+      ra_deg: tgt.ra_deg,
+      dec_deg: tgt.dec_deg,
+      radius_arcmin: roiArcmin,
+      label: `ROI señalada (${tgt.hms_dms})`,
+      source: "observatory_roi_analysis",
+    });
+    if (liveRefs.astroInteractStatus) {
+      liveRefs.astroInteractStatus.textContent = `Analizando región (${cap.point_source}): AR ${tgt.ra_deg.toFixed(5)}°, Dec ${tgt.dec_deg >= 0 ? "+" : ""}${tgt.dec_deg.toFixed(5)}° (${tgt.hms_dms})…`;
+    }
+    try {
+      const res = await api("/api/astro/analyze-region", "POST", {
+        ra_deg: tgt.ra_deg,
+        dec_deg: tgt.dec_deg,
+        center_ra_deg: cap.center?.ra_deg,
+        center_dec_deg: cap.center?.dec_deg,
+        fov_deg: cap.fov_deg,
+        survey: cap.survey,
+        wcs: cap.wcs,
+        pixel_x: tgt.px,
+        pixel_y: tgt.py,
+        captured_at_ms: cap.captured_at_ms,
+        image_data_url: cap.image_data_url,
+        point_source: cap.point_source,
+        question,
+      });
+      renderAstroRegionReport(res, cap);
+      if (liveRefs.astroInteractStatus && res?.ok) {
+        liveRefs.astroInteractStatus.textContent = `Región analizada (${tgt.hms_dms}): ${res.catalog_identification?.summary || "Completado."}`;
+      }
+      return res;
+    } catch (err) {
+      const fail = { ok: false, error: err?.message || String(err) };
+      renderAstroRegionReport(fail, cap);
+      if (liveRefs.astroInteractStatus) liveRefs.astroInteractStatus.textContent = `Error analizando región: ${fail.error}`;
+      return fail;
     }
   }
 
@@ -2602,7 +2915,16 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
             clear_science_overlay: true,
           };
         }
-        render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
+        if (aladinInstance && aladinHostEl && document.body.contains(aladinHostEl) && typeof refreshAstroDataCard === "function") {
+          refreshAstroDataCard();
+          if (pendingAladinCmd) {
+            const cmdNow = pendingAladinCmd;
+            pendingAladinCmd = null;
+            await applyAladinCommand(cmdNow);
+          }
+        } else {
+          render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
+        }
       } catch (err) {
         if (onNotice) onNotice(err.message, "warn");
       } finally {
@@ -2769,13 +3091,27 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       }
     };
 
+    const analyzePointerBtn = el("button", "🔍 Analizar lo que señalo", "secondary");
+    analyzePointerBtn.type = "button";
+    analyzePointerBtn.id = "astro-analyze-pointer-btn";
+    analyzePointerBtn.onclick = async () => {
+      analyzePointerBtn.disabled = true;
+      analyzePointerBtn.textContent = "Analizando región…";
+      try {
+        await analyzeSelectedRegion("Analiza la región celeste que estoy señalando en el observatorio.");
+      } finally {
+        analyzePointerBtn.disabled = false;
+        analyzePointerBtn.textContent = "🔍 Analizar lo que señalo";
+      }
+    };
+
     const clearSelBtn = el("button", "Limpiar selección", "ghost-btn");
     clearSelBtn.type = "button";
     clearSelBtn.id = "btn-clear-astro-selection";
     clearSelBtn.onclick = () => {
       clearAllSelections();
     };
-    interactBar.append(gaiaOverlayBtn, identifyBtn, clearSelBtn);
+    interactBar.append(gaiaOverlayBtn, identifyBtn, analyzePointerBtn, clearSelBtn);
     atlasCard.append(interactBar);
 
     const surveyMetaBar = el("div", "", "lab-caption");
@@ -2788,6 +3124,12 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     astroInteractStatus.id = "seraph-astro-interact-status";
     liveRefs.astroInteractStatus = astroInteractStatus;
     atlasCard.append(astroInteractStatus);
+
+    const astroRegionReport = el("div", undefined, "astro-status-box astro-region-report");
+    astroRegionReport.id = "seraph-astro-region-report";
+    astroRegionReport.hidden = true;
+    liveRefs.astroRegionReport = astroRegionReport;
+    atlasCard.append(astroRegionReport);
 
     // Estado independiente por capa: Fondo HiPS · Capa científica FITS/WCS · Vista previa STScI
     const layerBar = el("div", undefined, "astro-layer-bar");
@@ -2862,10 +3204,34 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
 
     grid.append(atlasCard);
 
-    if (pendingAladinCmd) {
+    if (skipAutoAstroRestore) {
+      // applyAladinCommand en curso montará/navegará directamente sin restaurar coordenadas antiguas
+    } else if (pendingAladinCmd) {
       const cmdToRun = pendingAladinCmd;
       pendingAladinCmd = null;
       void applyAladinCommand(cmdToRun);
+    } else if (activeAstroState.data?.ra_deg != null && activeAstroState.data?.dec_deg != null) {
+      // Priorizar el objetivo activo recién consultado sobre cualquier savedAstroViewport anterior
+      void applyAladinCommand({
+        command: "goto",
+        request_id: activeAstroState.requestId || `data-${Date.now().toString(36)}`,
+        ra_deg: activeAstroState.data.ra_deg,
+        dec_deg: activeAstroState.data.dec_deg,
+        target: activeAstroState.data.canonical_name || activeAstroState.data.object_name || "",
+        fov_deg: activeAstroState.data.fov_deg || activeAstroState.data.recommended_fov_deg || 0.9,
+        survey: activeBaseSurvey || "P/DSS2/color",
+      });
+    } else if (activeAstroState.data?.resolved_object?.ra_deg != null && activeAstroState.data?.resolved_object?.dec_deg != null) {
+      const ro = activeAstroState.data.resolved_object;
+      void applyAladinCommand({
+        command: "goto",
+        request_id: activeAstroState.requestId || `data-${Date.now().toString(36)}`,
+        ra_deg: ro.ra_deg,
+        dec_deg: ro.dec_deg,
+        target: ro.canonical_name || "",
+        fov_deg: ro.recommended_fov_deg || 0.9,
+        survey: activeBaseSurvey || "P/DSS2/color",
+      });
     } else if (savedAstroViewport?.center?.ra_deg != null) {
       // Prioridad D: Restaurar automáticamente la última vista guardada de ESTA sesión (centro, zoom, fondo, capa WCS y selección)
       const sv = savedAstroViewport;
@@ -2904,10 +3270,12 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       void applyAladinCommand(restoreCmd);
     }
 
-    // Panel B: Datos observacionales reales + procedencia científica explícita
+    // Panel B: Datos observacionales reales + procedencia científica explícita (actualizable en sitio sin destruir Aladin)
     const dataCard = el("section", undefined, "lab-card astro-data-card");
-    const d = activeAstroState.data;
-    const view = activeAstroState.view;
+    function renderDataCardContent() {
+      dataCard.replaceChildren();
+      const d = activeAstroState.data;
+      const view = activeAstroState.view;
 
     if (!d) {
       dataCard.append(
@@ -3825,6 +4193,18 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       fBox.append(el("p", `Escala visual: ${f.display_stretch} (datos científicos sin alterar) · Mediana: ${st.median} · P99: ${st.p99} · Calidad/Incertidumbre: ${f.has_quality_mask ? "Máscara ✓" : "Sin máscara"} / ${f.has_uncertainty_hdu ? "Varianza ✓" : "Sin varianza"}`, "lab-caption"));
       dataCard.append(fBox);
     }
+    } // fin renderDataCardContent
+
+    renderDataCardContent();
+    refreshAstroDataCard = () => {
+      if (!document.body.contains(dataCard)) return;
+      const curD = activeAstroState.data;
+      if (objInput && curD) {
+        const nm = curD.canonical_name || curD.object_name || curD.query || curD.body || "";
+        if (nm) objInput.value = nm;
+      }
+      renderDataCardContent();
+    };
 
     grid.append(dataCard);
     wb.append(grid);
@@ -4052,12 +4432,22 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         activeAstroState = { ...activeAstroState, view, data, requestId: reqId };
       } else {
         // Limpiar FITS obsoleto de objetivos previos al recibir una nueva vista astronómica
-        activeAstroState = { view: view || "mast", data, fits: null, requestId: reqId, kronox: activeAstroState.kronox };
+        activeAstroState = { view: view || "resolve", data, fits: null, requestId: reqId, kronox: activeAstroState.kronox };
+      }
+      // Si Aladin Lite ya está montado y vivo en el DOM, actualizar SOLO el panel de datos sin destruir la instancia WebGL
+      if (aladinInstance && aladinHostEl && document.body.contains(aladinHostEl) && typeof refreshAstroDataCard === "function") {
+        refreshAstroDataCard();
+        return;
       }
       render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
     },
     runAladinCommand(cmd) {
-      void applyAladinCommand(cmd);
+      return applyAladinCommand(cmd);
+    },
+    captureObservatoryView,
+    analyzeSelectedRegion,
+    getLastNavState() {
+      return lastNavResult;
     },
     leaveLabView() {
       if (aladinInstance) {
