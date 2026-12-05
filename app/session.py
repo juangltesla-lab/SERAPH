@@ -826,6 +826,12 @@ class Session:
             self.teaching_mode = bool(cmd.get("enabled", True))
             await self.send("ui_command", action="teaching_mode", enabled=self.teaching_mode)
 
+        elif action == "gesture_control":
+            await self.send("ui_command", action="gesture_control", enabled=bool(cmd.get("enabled", True)))
+
+        elif action == "reset_3d_orientation":
+            await self.send("ui_command", action="reset_3d_orientation")
+
         elif action == "voice_test":
             disp_md = str(cmd.get("display_text") or reply).strip()
             clean_reply = str(reply or "").strip()

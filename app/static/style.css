@@ -884,3 +884,148 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
 
 .md-link{color:#7de2d1;text-decoration:underline;text-underline-offset:2px}
 .md-link:hover{color:#a8f3e5}
+
+/* =========================================================================
+ * FASE 3–5: SIMULACIÓN 3D + PANEL DE CONTROL GESTUAL (SERAPH Calculus Lab)
+ * ========================================================================= */
+.calc-workbench.calc-mode-sim3d{
+  grid-template-rows:auto minmax(0, 1fr);
+}
+.calc-workbench.calc-mode-sim3d .calc-kpi-bar,
+.calc-workbench.calc-mode-sim3d .calc-bottom-bar{
+  display:none!important;
+}
+.calc-workbench.calc-mode-sim3d .calc-stage-card{
+  padding:.38rem;
+}
+.calc-sim3d-slot{flex:1 1 0;min-height:0;min-width:0;width:100%;height:100%;display:flex;overflow:hidden}
+.calc-sim3d-slot[hidden]{display:none!important}
+.sim3d-workbench{
+  flex:1 1 0;min-height:0;min-width:0;
+  display:grid;
+  grid-template-columns:minmax(0, 1fr) minmax(270px, 320px);
+  gap:.55rem;
+  overflow:hidden;
+}
+.sim3d-viewport-wrap{
+  position:relative;min-height:0;min-width:0;
+  display:flex;flex-direction:column;
+  background:#071018;border:1px solid rgba(125,197,189,.24);border-radius:10px;
+  overflow:hidden;
+}
+.sim3d-canvas-host{flex:1 1 0;min-height:0;min-width:0;position:relative;overflow:hidden}
+.sim3d-webgl-canvas{display:block;width:100%!important;height:100%!important;outline:none}
+
+.sim3d-hud-top{
+  position:absolute;top:.55rem;left:.6rem;right:.6rem;z-index:3;
+  display:flex;flex-wrap:wrap;align-items:center;gap:.38rem;
+  pointer-events:none;
+}
+.sim3d-status-pill,.sim3d-fsm-badge,.sim3d-mode-badge{
+  padding:.22rem .6rem;border-radius:999px;font-size:.74rem;font-weight:600;
+  backdrop-filter:blur(6px);
+  border:1px solid rgba(148,163,184,.28);
+  background:rgba(7,18,26,.82);color:#cbd5e1;
+}
+.sim3d-status-pill[data-level="off"]{border-color:rgba(148,163,184,.35);color:#cbd5e1}
+.sim3d-status-pill[data-level="searching"]{border-color:rgba(56,189,248,.5);background:rgba(12,74,110,.55);color:#bae6fd}
+.sim3d-status-pill[data-level="detected"]{border-color:rgba(251,191,36,.6);background:rgba(120,53,15,.55);color:#fef08a}
+.sim3d-status-pill[data-level="manipulating"]{border-color:#34d399;background:rgba(6,95,70,.72);color:#ecfdf5;box-shadow:0 0 12px rgba(52,211,153,.35)}
+.sim3d-status-pill[data-level="lost"]{border-color:#f87171;background:rgba(127,29,29,.7);color:#fee2e2}
+.sim3d-fsm-badge{font-family:var(--mono);font-size:.7rem;color:#93c5fd}
+.sim3d-mode-badge{margin-left:auto;color:var(--gold);border-color:rgba(232,184,109,.4)}
+
+.sim3d-preview-card{
+  position:absolute;right:.6rem;bottom:2.35rem;z-index:4;
+  background:rgba(6,16,24,.92);border:1px solid rgba(125,197,189,.4);
+  border-radius:9px;padding:.26rem;display:flex;flex-direction:column;gap:.18rem;
+  box-shadow:0 8px 20px rgba(0,0,0,.45);
+}
+.sim3d-preview-card[hidden]{display:none!important}
+.sim3d-preview-canvas{width:200px;height:150px;border-radius:6px;display:block;background:#09131c}
+.sim3d-preview-meta{font-family:var(--mono);font-size:.68rem;color:#bae6fd;text-align:center}
+
+.sim3d-hud-bottom{
+  display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.35rem .65rem;
+  padding:.32rem .65rem;background:rgba(6,17,24,.92);
+  border-top:1px solid rgba(125,197,189,.16);
+  font-size:.73rem;color:#9bc0c7;flex-shrink:0;
+}
+.sim3d-perf{font-family:var(--mono);color:#7de2d1;font-size:.72rem}
+
+.sim3d-panel{
+  background:rgba(8,21,29,.95);
+  border:1px solid rgba(125,197,189,.24);
+  border-radius:10px;
+  padding:.58rem .68rem;
+  display:flex;flex-direction:column;gap:.5rem;
+  min-height:0;overflow-y:auto;
+}
+.sim3d-panel-head h3{margin:0;font-size:.8rem;letter-spacing:.08em;color:var(--gold)}
+.sim3d-panel-sub{display:block;font-size:.7rem;color:#8cb1b8;margin-top:.12rem}
+
+.sim3d-toggle-btn{
+  width:100%;min-height:36px;padding:.42rem .75rem;border-radius:9px;
+  font-size:.82rem;font-weight:700;cursor:pointer;
+  background:rgba(14,42,54,.92);border:1px solid rgba(56,189,248,.48);color:#e0f2fe;
+  transition:background .15s,border-color .15s,box-shadow .15s;
+}
+.sim3d-toggle-btn:hover{border-color:#7dd3fc}
+.sim3d-toggle-btn.active{
+  background:rgba(16,185,129,.22);border-color:#34d399;color:#ecfdf5;
+  box-shadow:0 0 12px rgba(52,211,153,.24);
+}
+
+.sim3d-section{
+  display:flex;flex-direction:column;gap:.3rem;
+  padding-top:.38rem;border-top:1px solid rgba(125,197,189,.13);
+}
+.sim3d-sec-lbl{font-size:.66rem;font-weight:700;letter-spacing:.08em;color:#8ab0b7}
+.sim3d-seg-row{display:grid;grid-template-columns:1fr 1fr;gap:.3rem}
+.sim3d-seg{
+  min-height:30px;padding:.24rem .45rem;border-radius:7px;font-size:.75rem;font-weight:600;
+  background:rgba(10,25,35,.88);border:1px solid rgba(125,197,189,.22);color:#b7d5da;cursor:pointer;
+}
+.sim3d-seg.active{background:rgba(232,184,109,.16);border-color:var(--gold);color:#fff8e6}
+
+.sim3d-select{
+  width:100%;min-height:30px;padding:.2rem .45rem;border-radius:7px;font-size:.75rem;
+  background:#07141d;border:1px solid rgba(125,197,189,.28);color:#e5f4f5;
+}
+.sim3d-range-row{display:flex;flex-direction:column;gap:.12rem;font-size:.73rem;color:#c7e1e5}
+.sim3d-range-head{display:flex;justify-content:space-between;align-items:center}
+.sim3d-range-head strong{font-family:var(--mono);color:var(--gold);font-size:.73rem}
+.sim3d-range-row input[type="range"]{width:100%;height:18px;margin:0;accent-color:var(--gold);cursor:pointer}
+
+.sim3d-cam-row{display:grid;grid-template-columns:minmax(0,1fr) 32px;gap:.28rem;align-items:center}
+.sim3d-icon-btn{
+  min-height:30px;padding:0;border-radius:7px;font-size:.86rem;cursor:pointer;
+  background:#0b1f2c;border:1px solid rgba(125,197,189,.28);color:#cbe5e8;
+}
+.sim3d-perf-grid{display:grid;grid-template-columns:1.25fr 1fr;gap:.28rem}
+.sim3d-check-row{display:flex;align-items:center;gap:.42rem;font-size:.74rem;color:#cbe5e8;cursor:pointer}
+.sim3d-check-row input{accent-color:#34d399;width:15px;height:15px}
+
+.sim3d-actions{margin-top:auto;padding-top:.35rem}
+.sim3d-reset-btn{
+  width:100%;min-height:32px;padding:.28rem .6rem;border-radius:8px;font-size:.76rem;font-weight:600;
+  background:rgba(15,35,46,.9);border:1px solid rgba(125,197,189,.32);color:#e2f4f2;cursor:pointer;
+}
+.sim3d-reset-btn:hover{border-color:var(--gold);color:var(--gold)}
+.sim3d-error{
+  font-size:.73rem;color:#fecaca;background:rgba(127,29,29,.45);
+  border:1px solid rgba(248,113,113,.45);border-radius:7px;padding:.35rem .5rem;
+}
+.sim3d-diag-out{
+  font-family:var(--mono);font-size:.69rem;line-height:1.35;white-space:pre-wrap;
+  color:#bae6fd;background:rgba(4,13,20,.9);border:1px solid rgba(56,189,248,.32);
+  border-radius:7px;padding:.35rem .48rem;max-height:110px;overflow-y:auto;
+}
+
+@media (max-height: 760px) {
+  .sim3d-workbench{grid-template-columns:minmax(0, 1fr) minmax(255px, 295px);gap:.42rem}
+  .sim3d-panel{padding:.42rem .54rem;gap:.34rem}
+  .sim3d-section{gap:.22rem;padding-top:.26rem}
+  .sim3d-toggle-btn{min-height:32px;font-size:.78rem}
+  .sim3d-seg,.sim3d-select,.sim3d-reset-btn{min-height:27px;font-size:.72rem}
+}

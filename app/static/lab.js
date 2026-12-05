@@ -764,7 +764,7 @@ const TAB_SESSION_ID = (() => {
   }
 })();
 
-export function createLabController(container, { onBack, onReplay, onNotice, onCatalogChange, onAstroLayerConfirmed, onAstroStateSync, onFluidStateSync, onCalculusStateSync, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended } = {}) {
+export function createLabController(container, { onBack, onReplay, onNotice, onCatalogChange, onAstroLayerConfirmed, onAstroStateSync, onFluidStateSync, onCalculusStateSync, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended, onMountSim3D } = {}) {
   let activeSimulation = null;
   let currentCard = null;
   let currentFocusedEq = null;
@@ -1618,6 +1618,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
   function releaseHeavyResources() {
     hilBench.stop();
     stopPlayback();
+    calculusCtrl?.suspendHeavy?.();
     releaseAladin({ preserveSaved: true });
   }
 
@@ -2210,6 +2211,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         isTeachingMode: () => Boolean(isTeachingMode?.()),
         onToggleTeachingMode: (val) => onToggleTeachingMode?.(val),
         onSetRendererSuspended: (flag) => onSetRendererSuspended?.(flag),
+        onMountSim3D,
         onBack: () => {
           releaseHeavyResources();
           if (onBack) onBack();
@@ -4006,6 +4008,13 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     },
     getCalculusCtrl() {
       return calculusCtrl;
+    },
+    openSim3D() {
+      if (activeTab !== "calculus" || !calculusCtrl || !container.querySelector(".calc-workbench")) {
+        activeTab = "calculus";
+        render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
+      }
+      return calculusCtrl?.openSim3D?.() || null;
     },
     getCalculusStateSnapshot() {
       return calculusPayload?.state || null;

@@ -1392,6 +1392,11 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
       btn.classList.toggle("active", id === domId);
     }
     if (!spec.ready) {
+      wb.classList.remove("calc-mode-sim3d");
+      topbar.hidden = false;
+      kpiBar.hidden = false;
+      bottomBar.hidden = false;
+      if (sim3DCtrl) sim3DCtrl.setActive?.(false);
       pendingOverlay.hidden = false;
       pendingOverlay.replaceChildren();
       const box = el("div", undefined, "calc-pending-card");
@@ -1414,6 +1419,8 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
     }
     pendingOverlay.hidden = true;
     if (domId === "sim3d") {
+      wb.classList.add("calc-mode-sim3d");
+      topbar.hidden = true;
       canvasWrap.hidden = true;
       legendBar.hidden = true;
       sim3DSlot.hidden = false;
@@ -1426,8 +1433,12 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
           expr: state.expr,
           onSetRendererSuspended,
         });
+      } else if (sim3DCtrl) {
+        sim3DCtrl.setActive?.(true);
       } else if (!onMountSim3D && !sim3DSlot.childElementCount) {
         // Visor 3D de respaldo usando el motor multivariable mientras se conecta el módulo 3D/gestual
+        wb.classList.remove("calc-mode-sim3d");
+        topbar.hidden = false;
         canvasWrap.hidden = false;
         sim3DSlot.hidden = true;
         kpiBar.hidden = false;
@@ -1435,6 +1446,11 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
         switchMode("multivariable");
       }
       return;
+    }
+    wb.classList.remove("calc-mode-sim3d");
+    topbar.hidden = false;
+    if (sim3DCtrl) {
+      sim3DCtrl.setActive?.(false);
     }
     sim3DSlot.hidden = true;
     canvasWrap.hidden = false;
@@ -2576,6 +2592,14 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
     syncTeachingUi,
     selectDomain,
     getSim3DSlot: () => sim3DSlot,
+    getSim3DCtrl: () => sim3DCtrl,
+    openSim3D() {
+      selectDomain("sim3d");
+      return sim3DCtrl;
+    },
+    suspendHeavy() {
+      sim3DCtrl?.setActive?.(false);
+    },
     updatePayload(nextPayload) {
       if (!nextPayload || typeof nextPayload !== "object") return;
       payload = nextPayload;

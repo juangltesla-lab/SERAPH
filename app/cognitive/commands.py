@@ -180,6 +180,34 @@ def parse_voice_command(text: str) -> dict | None:
             "reply": "Modo docente desactivado.",
         }
 
+    # 14. Control gestual tridimensional (activar, desactivar y restablecer orientación)
+    if re.fullmatch(
+        r"(?:activa|activar|enciende|encender|habilita|habilitar|inicia|iniciar|pon)\s+(?:el\s+)?(?:control\s+gestual|modo\s+gestual|los\s+gestos|gestos(?:\s+3d)?)",
+        q,
+    ):
+        return {
+            "action": "gesture_control",
+            "enabled": True,
+            "reply": "Control gestual activado en la simulación tridimensional.",
+        }
+    if re.fullmatch(
+        r"(?:desactiva|desactivar|apaga|apagar|deshabilita|deten|para|quita)\s+(?:el\s+)?(?:control\s+gestual|modo\s+gestual|los\s+gestos|gestos(?:\s+3d)?)",
+        q,
+    ):
+        return {
+            "action": "gesture_control",
+            "enabled": False,
+            "reply": "Control gestual desactivado.",
+        }
+    if re.fullmatch(
+        r"(?:restablece|restablecer|reinicia|reiniciar|centra|centrar)\s+(?:la\s+)?(?:orientacion(?:\s+3d)?|camara\s+3d|vista\s+3d)",
+        q,
+    ):
+        return {
+            "action": "reset_3d_orientation",
+            "reply": "Orientación tridimensional restablecida.",
+        }
+
     return None
 
 

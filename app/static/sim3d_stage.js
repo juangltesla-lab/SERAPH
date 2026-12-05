@@ -1,0 +1,867 @@
+/**
+ * SERAPH Simulación 3D + Panel de Control Gestual (FASE 3, FASE 4 y FASE 5).
+ *
+ * - Motor Three.js 0.187.0 (MIT) + OrbitControls locales bajo CSP estricta ('self').
+ * - Dos objetos científicos seleccionables:
+ *     1. Superficie matemática 3D interactiva (onda radial, silla de montar, campana, paraboloide).
+ *     2. Pieza mecánica 3D articulada con marcadores de orientación (para probar rotación de objeto).
+ * - Dos modos de manipulación independientes:
+ *     1. Rotación orbital de cámara (sincronizada con OrbitControls).
+ *     2. Rotación de objeto por cuaterniones (libre de gimbal lock).
+ * - Control manual (ratón, rueda, teclado, táctil) siempre activo e independiente de los gestos.
+ * - Suspende efectos decorativos pesados (Ophanim) mientras el visor 3D está visible.
+ */
+import * as THREE from "./vendor/three/three.module.js";
+import { OrbitControls } from "./vendor/three/OrbitControls.js";
+import {
+  createGestureController,
+  GESTURE_FSM,
+  GESTURE_UI_STATUS,
+  HAND_CONNECTIONS,
+} from "./gesture_controller.js";
+
+function el(tag, text, cls) {
+  const n = document.createElement(tag);
+  if (text !== undefined) n.textContent = text;
+  if (cls) n.className = cls;
+  return n;
+}
+
+const SURFACE_PRESETS = {
+  ripple: {
+    label: "z = sin(√(x²+y²)) · Onda radial",
+    fn: (x, y) => {
+      const r = Math.hypot(x, y);
+      return 1.35 * Math.sin(r * 1.45) / (1 + 0.14 * r);
+    },
+  },
+  saddle: {
+    label: "z = 0.25(x² − y²) · Paraboloide hiperbólico",
+    fn: (x, y) => 0.22 * (x * x - y * y),
+  },
+  gaussian: {
+    label: "z = 2.2·exp(−0.22(x²+y²)) · Campana gaussiana",
+    fn: (x, y) => 2.2 * Math.exp(-0.22 * (x * x + y * y)),
+  },
+  paraboloid: {
+    label: "z = 0.2(x² + y²) − 1.4 · Paraboloide elíptico",
+    fn: (x, y) => 0.18 * (x * x + y * y) - 1.35,
+  },
+};
+
+function buildSurfaceMesh(presetKey = "ripple") {
+  const spec = SURFACE_PRESETS[presetKey] || SURFACE_PRESETS.ripple;
+  const seg = 54;
+  const span = 6.2;
+  const geom = new THREE.PlaneGeometry(span, span, seg, seg);
+  geom.rotateX(-Math.PI / 2);
+
+  const pos = geom.attributes.position;
+  const colors = new Float32Array(pos.count * 3);
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const z = pos.getZ(i);
+    const y = spec.fn(x, z);
+    pos.setY(i, y);
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  const dy = Math.max(1e-4, maxY - minY);
+  const cLow = new THREE.Color(0x164e63);
+  const cMid = new THREE.Color(0x38bdf8);
+  const cHigh = new THREE.Color(0xfbbf24);
+  const tmp = new THREE.Color();
+
+  for (let i = 0; i < pos.count; i++) {
+    const t = (pos.getY(i) - minY) / dy;
+    if (t < 0.55) {
+      tmp.copy(cLow).lerp(cMid, t / 0.55);
+    } else {
+      tmp.copy(cMid).lerp(cHigh, (t - 0.55) / 0.45);
+    }
+    colors[i * 3] = tmp.r;
+    colors[i * 3 + 1] = tmp.g;
+    colors[i * 3 + 2] = tmp.b;
+  }
+  geom.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  geom.computeVertexNormals();
+
+  const group = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.38,
+    metalness: 0.18,
+    side: THREE.DoubleSide,
+  });
+  const mesh = new THREE.Mesh(geom, mat);
+  group.add(mesh);
+
+  const wireMat = new THREE.MeshBasicMaterial({
+    color: 0x0b1620,
+    wireframe: true,
+    transparent: true,
+    opacity: 0.24,
+  });
+  const wire = new THREE.Mesh(geom, wireMat);
+  wire.scale.setScalar(1.002);
+  group.add(wire);
+
+  return group;
+}
+
+function buildMechanicalPiece() {
+  const group = new THREE.Group();
+
+  const metalBody = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    metalness: 0.55,
+    roughness: 0.28,
+  });
+  const brassAccent = new THREE.MeshStandardMaterial({
+    color: 0xe8b86d,
+    metalness: 0.65,
+    roughness: 0.25,
+  });
+  const darkHousing = new THREE.MeshStandardMaterial({
+    color: 0x1e293b,
+    metalness: 0.45,
+    roughness: 0.42,
+  });
+
+  // Núcleo toroidal mecánico
+  const knot = new THREE.Mesh(new THREE.TorusKnotGeometry(1.12, 0.30, 96, 16, 2, 3), metalBody);
+  group.add(knot);
+
+  // Aro exterior calibrado con 4 pernos direccionales (facilitan apreciar giro en 3 ejes)
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(2.05, 0.085, 16, 64), brassAccent);
+  ring.rotation.x = Math.PI / 2;
+  group.add(ring);
+
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 1.45, 24), darkHousing);
+  group.add(hub);
+
+  const pinColors = [0xef4444, 0x22c55e, 0x3b82f6, 0xf59e0b];
+  for (let i = 0; i < 4; i++) {
+    const angle = (i * Math.PI) / 2;
+    const pin = new THREE.Mesh(
+      new THREE.ConeGeometry(0.18, 0.52, 16),
+      new THREE.MeshStandardMaterial({ color: pinColors[i], roughness: 0.3, metalness: 0.3 })
+    );
+    pin.position.set(Math.cos(angle) * 2.1, 0, Math.sin(angle) * 2.1);
+    pin.rotation.z = -Math.PI / 2;
+    pin.rotation.y = -angle;
+    group.add(pin);
+  }
+
+  return group;
+}
+
+function disposeObject3D(root) {
+  if (!root) return;
+  root.traverse((obj) => {
+    if (obj.geometry) obj.geometry.dispose();
+    if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
+    else if (obj.material) obj.material.dispose();
+  });
+}
+
+export function mountSim3DStage(container, { cameraControl, onSetRendererSuspended, onNotice } = {}) {
+  container.replaceChildren();
+
+  let active = true;
+  let manipulationMode = "orbit"; // "orbit" (cámara orbital) | "object" (rotación objeto con cuaterniones)
+  let sceneKind = "surface";      // "surface" | "piece"
+  let surfacePreset = "ripple";
+  let showPreviewOverlay = false;
+
+  // Estructura responsive de dos columnas: lienzo 3D + panel de control gestual
+  const root = el("div", undefined, "sim3d-workbench");
+
+  // --- Columna izquierda: Escenario 3D Three.js ---
+  const viewportWrap = el("div", undefined, "sim3d-viewport-wrap");
+  const canvasHost = el("div", undefined, "sim3d-canvas-host");
+  canvasHost.id = "sim3d-canvas-host";
+
+  // Badge superior de estado discreto + modo activo
+  const hudTop = el("div", undefined, "sim3d-hud-top");
+  const statusPill = el("span", GESTURE_UI_STATUS.CAMERA_OFF, "sim3d-status-pill");
+  statusPill.id = "sim3d-gesture-status";
+  statusPill.dataset.level = "off";
+  const fsmBadge = el("span", "FSM: DISABLED", "sim3d-fsm-badge");
+  fsmBadge.id = "sim3d-fsm-badge";
+  const modeBadge = el("span", "Modo: Órbita cámara", "sim3d-mode-badge");
+  hudTop.append(statusPill, fsmBadge, modeBadge);
+
+  // Vista previa opcional del esqueleto de mano (desactivada por defecto para ahorrar CPU)
+  const previewCard = el("div", undefined, "sim3d-preview-card");
+  previewCard.id = "sim3d-preview-card";
+  previewCard.hidden = true;
+  const previewCanvas = document.createElement("canvas");
+  previewCanvas.width = 220;
+  previewCanvas.height = 165;
+  previewCanvas.className = "sim3d-preview-canvas";
+  const previewCtx = previewCanvas.getContext("2d");
+  const previewMeta = el("div", "Pinza: —", "sim3d-preview-meta");
+  previewCard.append(previewCanvas, previewMeta);
+
+  // Barra inferior de telemetría de rendimiento real
+  const hudBottom = el("div", undefined, "sim3d-hud-bottom");
+  const hintSpan = el("span", "Ratón/rueda siempre activos · Pellizca (pulgar + índice) para rotar con gestos.", "sim3d-hint");
+  const perfSpan = el("span", "Render: -- FPS · Inferencia: inactiva", "sim3d-perf");
+  perfSpan.id = "sim3d-perf-badge";
+  hudBottom.append(hintSpan, perfSpan);
+
+  viewportWrap.append(canvasHost, hudTop, previewCard, hudBottom);
+
+  // --- Columna derecha: Panel FASE 4 de Control Gestual y Escena 3D ---
+  const panel = el("aside", undefined, "sim3d-panel");
+  panel.setAttribute("aria-label", "Controles 3D y control gestual");
+
+  const panelHead = el("div", undefined, "sim3d-panel-head");
+  panelHead.append(
+    el("h3", "CONTROL GESTUAL 3D"),
+    el("small", "MediaPipe Hand Landmarker local · flujo único compartido", "sim3d-panel-sub")
+  );
+
+  // Botón principal opt-in Activar / Desactivar gestos
+  const toggleBtn = el("button", "Activar control gestual", "sim3d-toggle-btn");
+  toggleBtn.id = "sim3d-gesture-toggle";
+  toggleBtn.type = "button";
+  toggleBtn.setAttribute("aria-pressed", "false");
+
+  // Selector de objeto 3D (Superficie matemática / Pieza 3D)
+  const sceneSec = el("div", undefined, "sim3d-section");
+  sceneSec.append(el("span", "OBJETO TRIDIMENSIONAL", "sim3d-sec-lbl"));
+  const sceneRow = el("div", undefined, "sim3d-seg-row");
+  const btnSurface = el("button", "Superficie 3D", "sim3d-seg active");
+  btnSurface.type = "button";
+  btnSurface.id = "sim3d-scene-surface";
+  const btnPiece = el("button", "Pieza 3D", "sim3d-seg");
+  btnPiece.type = "button";
+  btnPiece.id = "sim3d-scene-piece";
+  sceneRow.append(btnSurface, btnPiece);
+
+  const presetSel = document.createElement("select");
+  presetSel.id = "sim3d-surface-preset";
+  presetSel.className = "sim3d-select";
+  for (const [k, v] of Object.entries(SURFACE_PRESETS)) {
+    const o = document.createElement("option");
+    o.value = k;
+    o.textContent = v.label;
+    presetSel.append(o);
+  }
+  sceneSec.append(sceneRow, presetSel);
+
+  // Selector de modo de manipulación (Órbita cámara / Rotación objeto)
+  const modeSec = el("div", undefined, "sim3d-section");
+  modeSec.append(el("span", "MODO DE ROTACIÓN", "sim3d-sec-lbl"));
+  const modeRow = el("div", undefined, "sim3d-seg-row");
+  const btnOrbit = el("button", "Órbita cámara", "sim3d-seg active");
+  btnOrbit.type = "button";
+  btnOrbit.id = "sim3d-mode-orbit";
+  const btnObject = el("button", "Rotar objeto", "sim3d-seg");
+  btnObject.type = "button";
+  btnObject.id = "sim3d-mode-object";
+  modeRow.append(btnOrbit, btnObject);
+  modeSec.append(modeRow);
+
+  // Sliders de estabilidad (Sensibilidad, Suavizado, Zona muerta)
+  const tuneSec = el("div", undefined, "sim3d-section");
+  tuneSec.append(el("span", "ESTABILIDAD Y PRECISIÓN", "sim3d-sec-lbl"));
+
+  function makeRangeRow(id, label, min, max, step, val, onInput) {
+    const wrap = el("label", undefined, "sim3d-range-row");
+    const head = el("span", undefined, "sim3d-range-head");
+    const out = el("strong", String(val));
+    head.append(el("span", label), out);
+    const inp = document.createElement("input");
+    inp.type = "range";
+    inp.id = id;
+    inp.min = String(min);
+    inp.max = String(max);
+    inp.step = String(step);
+    inp.value = String(val);
+    inp.oninput = () => {
+      out.textContent = Number(inp.value).toFixed(step < 0.05 ? 3 : 2);
+      onInput(Number(inp.value));
+    };
+    wrap.append(head, inp);
+    return { wrap, inp, out };
+  }
+
+  const sensCtrl = makeRangeRow("sim3d-sensitivity", "Sensibilidad", 0.3, 2.5, 0.05, 1.0, (v) => {
+    gestureCtrl.configure({ sensitivity: v });
+  });
+  const smoothCtrl = makeRangeRow("sim3d-smoothing", "Suavizado (One Euro)", 0.1, 1.0, 0.05, 0.55, (v) => {
+    gestureCtrl.configure({ smoothing: v });
+  });
+  const deadCtrl = makeRangeRow("sim3d-deadzone", "Zona muerta", 0.005, 0.04, 0.002, 0.012, (v) => {
+    gestureCtrl.configure({ deadzone: v });
+  });
+  tuneSec.append(sensCtrl.wrap, smoothCtrl.wrap, deadCtrl.wrap);
+
+  // Cámara compartida y perfil ligero (FASE 4 & FASE 5)
+  const camSec = el("div", undefined, "sim3d-section");
+  camSec.append(el("span", "CÁMARA Y PERFIL LIGERO", "sim3d-sec-lbl"));
+  const camRow = el("div", undefined, "sim3d-cam-row");
+  const camSel = document.createElement("select");
+  camSel.id = "sim3d-camera-select";
+  camSel.className = "sim3d-select";
+  const camRefreshBtn = el("button", "↻", "sim3d-icon-btn");
+  camRefreshBtn.type = "button";
+  camRefreshBtn.title = "Actualizar lista de cámaras";
+  camRow.append(camSel, camRefreshBtn);
+
+  const perfRow = el("div", undefined, "sim3d-perf-grid");
+  const delSel = document.createElement("select");
+  delSel.id = "sim3d-delegate-select";
+  delSel.className = "sim3d-select";
+  delSel.append(new Option("Motor: GPU (rec. 43 ms)", "GPU"), new Option("Motor: CPU (respaldo)", "CPU"));
+  delSel.value = "GPU";
+  const hzSel = document.createElement("select");
+  hzSel.id = "sim3d-hz-select";
+  hzSel.className = "sim3d-select";
+  hzSel.append(new Option("12 Hz", "12"), new Option("15 Hz (rec.)", "15"), new Option("20 Hz", "20"));
+  hzSel.value = "15";
+  perfRow.append(delSel, hzSel);
+
+  const previewChkLabel = el("label", undefined, "sim3d-check-row");
+  const previewChk = document.createElement("input");
+  previewChk.type = "checkbox";
+  previewChk.id = "sim3d-preview-toggle";
+  previewChkLabel.append(previewChk, el("span", "Mostrar vista previa de seguimiento"));
+
+  const diagBtnRow = el("div", undefined, "sim3d-seg-row");
+  const benchBtn = el("button", "Benchmark CPU/GPU", "sim3d-seg");
+  benchBtn.id = "sim3d-bench-btn";
+  benchBtn.type = "button";
+  const selfTestBtn = el("button", "Probar FSM gestual", "sim3d-seg");
+  selfTestBtn.id = "sim3d-selftest-btn";
+  selfTestBtn.type = "button";
+  diagBtnRow.append(benchBtn, selfTestBtn);
+
+  const diagOut = el("div", "", "sim3d-diag-out");
+  diagOut.id = "sim3d-diag-out";
+  diagOut.hidden = true;
+
+  camSec.append(camRow, perfRow, previewChkLabel, diagBtnRow, diagOut);
+
+  // Botón de restablecer orientación
+  const actionRow = el("div", undefined, "sim3d-actions");
+  const resetBtn = el("button", "↺ Restablecer orientación", "sim3d-reset-btn");
+  resetBtn.id = "sim3d-reset-btn";
+  resetBtn.type = "button";
+  actionRow.append(resetBtn);
+
+  const errBox = el("div", "", "sim3d-error");
+  errBox.hidden = true;
+
+  panel.append(panelHead, toggleBtn, sceneSec, modeSec, tuneSec, camSec, actionRow, errBox);
+  root.append(viewportWrap, panel);
+  container.append(root);
+
+  // =========================================================================
+  // MOTOR THREE.JS (WebGL ligero con pixelRatio limitado para Intel UHD)
+  // =========================================================================
+  let renderer = null;
+  let scene = null;
+  let camera = null;
+  let controls = null;
+  let targetGroup = null;
+  let activeMeshGroup = null;
+  let rafId = 0;
+  let webglAvailable = true;
+
+  const DEFAULT_CAM_POS = new THREE.Vector3(5.2, 4.2, 5.6);
+  const DEFAULT_TARGET = new THREE.Vector3(0, 0, 0);
+
+  // Métricas reales de renderizado 3D
+  let renderFrames = 0;
+  let renderFpsWindowStart = performance.now();
+  let currentRenderFps = 0;
+
+  try {
+    renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: false,
+      powerPreference: "default",
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    renderer.setClearColor(0x071018, 1);
+    renderer.domElement.className = "sim3d-webgl-canvas";
+    canvasHost.append(renderer.domElement);
+
+    scene = new THREE.Scene();
+    camera = new THREE.PerspectiveCamera(44, 16 / 10, 0.1, 100);
+    camera.position.copy(DEFAULT_CAM_POS);
+
+    controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.minDistance = 2.4;
+    controls.maxDistance = 18;
+    controls.target.copy(DEFAULT_TARGET);
+    controls.update();
+
+    // Iluminación científica clara de 3 puntos
+    scene.add(new THREE.AmbientLight(0xdbeafe, 0.72));
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
+    keyLight.position.set(6, 10, 7);
+    scene.add(keyLight);
+    const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.55);
+    rimLight.position.set(-7, 4, -6);
+    scene.add(rimLight);
+
+    // Cuadrícula de referencia y ejes cartesianos X/Y/Z
+    const grid = new THREE.GridHelper(8, 16, 0x334155, 0x162432);
+    grid.position.y = -2.1;
+    scene.add(grid);
+    const axes = new THREE.AxesHelper(3.4);
+    axes.position.y = -2.08;
+    scene.add(axes);
+
+    targetGroup = new THREE.Group();
+    scene.add(targetGroup);
+  } catch (err) {
+    webglAvailable = false;
+    errBox.hidden = false;
+    errBox.textContent = "WebGL no disponible para el visor 3D: " + (err?.message || err);
+  }
+
+  function rebuildActiveObject() {
+    if (!targetGroup) return;
+    if (activeMeshGroup) {
+      targetGroup.remove(activeMeshGroup);
+      disposeObject3D(activeMeshGroup);
+      activeMeshGroup = null;
+    }
+    targetGroup.quaternion.identity();
+    activeMeshGroup = sceneKind === "piece" ? buildMechanicalPiece() : buildSurfaceMesh(surfacePreset);
+    targetGroup.add(activeMeshGroup);
+    presetSel.hidden = sceneKind !== "surface";
+  }
+  rebuildActiveObject();
+
+  function resizeRenderer() {
+    if (!renderer || !camera) return;
+    const rect = canvasHost.getBoundingClientRect();
+    const w = Math.max(240, Math.floor(rect.width));
+    const h = Math.max(200, Math.floor(rect.height));
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    renderer.setSize(w, h, false);
+  }
+
+  const ro = new ResizeObserver(() => resizeRenderer());
+  ro.observe(canvasHost);
+  resizeRenderer();
+
+  // =========================================================================
+  // APLICACIÓN DE ROTACIONES GESTUALES (ÓRBITA CÁMARA vs OBJETO CON CUATERNIONES)
+  // =========================================================================
+  const _spherical = new THREE.Spherical();
+  const _offset = new THREE.Vector3();
+  const _camUp = new THREE.Vector3();
+  const _camRight = new THREE.Vector3();
+  const _qYaw = new THREE.Quaternion();
+  const _qPitch = new THREE.Quaternion();
+
+  function applyGestureRotation({ dYaw, dPitch }) {
+    if (!camera || !controls || !targetGroup) return;
+
+    if (manipulationMode === "orbit") {
+      // Modo 1: Rotación orbital de cámara sincronizada con OrbitControls
+      _offset.copy(camera.position).sub(controls.target);
+      _spherical.setFromVector3(_offset);
+      _spherical.theta -= dYaw;
+      _spherical.phi = Math.max(0.14, Math.min(Math.PI - 0.14, _spherical.phi - dPitch));
+      _offset.setFromSpherical(_spherical);
+      camera.position.copy(controls.target).add(_offset);
+      camera.lookAt(controls.target);
+      controls.update();
+    } else {
+      // Modo 2: Rotación de objeto por cuaterniones relativos a la vista de cámara (sin gimbal lock)
+      _camUp.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
+      _camRight.set(1, 0, 0).applyQuaternion(camera.quaternion).normalize();
+      _qYaw.setFromAxisAngle(_camUp, dYaw);
+      _qPitch.setFromAxisAngle(_camRight, dPitch);
+      targetGroup.quaternion.premultiply(_qYaw).premultiply(_qPitch).normalize();
+    }
+  }
+
+  function resetOrientation() {
+    if (camera && controls) {
+      camera.position.copy(DEFAULT_CAM_POS);
+      controls.target.copy(DEFAULT_TARGET);
+      camera.lookAt(DEFAULT_TARGET);
+      controls.update();
+    }
+    if (targetGroup) {
+      targetGroup.quaternion.identity();
+    }
+  }
+
+  // Dibujo de vista previa opcional del esqueleto de mano
+  function drawTrackingPreview(landmarks, stateSnap) {
+    if (!showPreviewOverlay || previewCard.hidden || !previewCtx) return;
+    const w = previewCanvas.width;
+    const h = previewCanvas.height;
+    previewCtx.clearRect(0, 0, w, h);
+
+    const video = cameraControl?.getVideoElement?.();
+    if (video && video.readyState >= 2 && video.videoWidth > 0) {
+      previewCtx.save();
+      previewCtx.scale(-1, 1);
+      previewCtx.drawImage(video, -w, 0, w, h);
+      previewCtx.restore();
+      previewCtx.fillStyle = "rgba(7, 16, 24, 0.35)";
+      previewCtx.fillRect(0, 0, w, h);
+    } else {
+      previewCtx.fillStyle = "#0a131c";
+      previewCtx.fillRect(0, 0, w, h);
+    }
+
+    if (Array.isArray(landmarks) && landmarks.length >= 21) {
+      const mirror = gestureCtrl.getConfig().mirrorX;
+      const px = (pt) => (mirror ? (1 - pt.x) : pt.x) * w;
+      const py = (pt) => pt.y * h;
+
+      previewCtx.strokeStyle = stateSnap.fsmState === GESTURE_FSM.ROTATING ? "#34d399" : "#38bdf8";
+      previewCtx.lineWidth = 1.8;
+      for (const [a, b] of HAND_CONNECTIONS) {
+        previewCtx.beginPath();
+        previewCtx.moveTo(px(landmarks[a]), py(landmarks[a]));
+        previewCtx.lineTo(px(landmarks[b]), py(landmarks[b]));
+        previewCtx.stroke();
+      }
+      for (let i = 0; i < 21; i++) {
+        previewCtx.fillStyle = (i === 4 || i === 8) ? "#fbbf24" : "#e2e8f0";
+        previewCtx.beginPath();
+        previewCtx.arc(px(landmarks[i]), py(landmarks[i]), (i === 4 || i === 8) ? 3.5 : 2.1, 0, Math.PI * 2);
+        previewCtx.fill();
+      }
+      previewMeta.textContent = `Pinza: ${stateSnap.pinchRatio.toFixed(2)} · ${stateSnap.fsmState}`;
+    } else {
+      previewMeta.textContent = stateSnap.uiStatus;
+    }
+  }
+
+  function updateStatusUI(snap) {
+    statusPill.textContent = snap.uiStatus;
+    let level = "off";
+    if (snap.uiStatus === GESTURE_UI_STATUS.MANIPULATING) level = "manipulating";
+    else if (snap.uiStatus === GESTURE_UI_STATUS.DETECTED) level = "detected";
+    else if (snap.uiStatus === GESTURE_UI_STATUS.LOST) level = "lost";
+    else if (snap.uiStatus === GESTURE_UI_STATUS.SEARCHING && snap.enabled) level = "searching";
+    statusPill.dataset.level = level;
+
+    fsmBadge.textContent = `FSM: ${snap.fsmState}`;
+    toggleBtn.textContent = snap.enabled ? "Desactivar control gestual" : "Activar control gestual";
+    toggleBtn.classList.toggle("active", snap.enabled);
+    toggleBtn.setAttribute("aria-pressed", String(snap.enabled));
+
+    if (snap.error) {
+      errBox.hidden = false;
+      errBox.textContent = snap.error;
+    } else if (webglAvailable) {
+      errBox.hidden = true;
+    }
+    updatePerfLine(snap);
+  }
+
+  function updatePerfLine(snap = gestureCtrl?.getState?.()) {
+    const fpsStr = currentRenderFps > 0 ? `${currentRenderFps} FPS` : "-- FPS";
+    if (!snap || !snap.enabled) {
+      const memStr = snap?.memoryMB ? ` · RAM JS ${snap.memoryMB} MB` : "";
+      perfSpan.textContent = `Render: ${fpsStr} · Gestos en reposo (0% inferencia)${memStr}`;
+      return;
+    }
+    const modeTag = snap.executionMode === "worker" ? "Worker" : (snap.executionMode === "main-thread" ? "Hilo" : "Cargando");
+    const memStr = snap.memoryMB ? ` · ${snap.memoryMB} MB` : "";
+    perfSpan.textContent = `Render: ${fpsStr} · Inf: ${snap.inferMs} ms (${snap.effectiveHz} Hz · ${modeTag}/${snap.delegate})${memStr}`;
+  }
+
+  const gestureCtrl = createGestureController({
+    cameraControl,
+    onRotate: (delta) => applyGestureRotation(delta),
+    onStateChange: (snap) => updateStatusUI(snap),
+    onLandmarks: (lm, snap) => drawTrackingPreview(lm, snap),
+    onTelemetry: (snap) => updatePerfLine(snap),
+    onError: (msg) => {
+      errBox.hidden = false;
+      errBox.textContent = msg;
+    },
+  });
+
+  // Sincronizar selector de cámara con camera.js sin abrir streams duplicados
+  const unsubCamUi = cameraControl?.onStateChange?.((camState) => {
+    const devs = camState.devices || [{ deviceId: "", label: "Cámara predeterminada" }];
+    const currentVal = camState.deviceId || "";
+    camSel.replaceChildren();
+    for (const d of devs) {
+      const o = new Option(d.label, d.deviceId);
+      if (d.deviceId === currentVal) o.selected = true;
+      camSel.append(o);
+    }
+  });
+
+  // Eventos de UI
+  toggleBtn.onclick = () => {
+    const next = !gestureCtrl.getState().enabled;
+    void gestureCtrl.setEnabled(next);
+  };
+
+  btnSurface.onclick = () => {
+    sceneKind = "surface";
+    btnSurface.classList.add("active");
+    btnPiece.classList.remove("active");
+    rebuildActiveObject();
+  };
+  btnPiece.onclick = () => {
+    sceneKind = "piece";
+    btnPiece.classList.add("active");
+    btnSurface.classList.remove("active");
+    rebuildActiveObject();
+  };
+  presetSel.onchange = () => {
+    surfacePreset = presetSel.value;
+    rebuildActiveObject();
+  };
+
+  btnOrbit.onclick = () => {
+    manipulationMode = "orbit";
+    btnOrbit.classList.add("active");
+    btnObject.classList.remove("active");
+    modeBadge.textContent = "Modo: Órbita cámara";
+  };
+  btnObject.onclick = () => {
+    manipulationMode = "object";
+    btnObject.classList.add("active");
+    btnOrbit.classList.remove("active");
+    modeBadge.textContent = "Modo: Rotar objeto (cuaterniones)";
+  };
+
+  resetBtn.onclick = () => resetOrientation();
+
+  camSel.onchange = () => {
+    void cameraControl?.selectDevice?.(camSel.value);
+  };
+  camRefreshBtn.onclick = () => {
+    void cameraControl?.enumerate?.(true);
+  };
+  delSel.onchange = () => {
+    gestureCtrl.configure({ delegate: delSel.value });
+  };
+  hzSel.onchange = () => {
+    gestureCtrl.configure({ targetHz: Number(hzSel.value) });
+  };
+  previewChk.onchange = () => {
+    showPreviewOverlay = Boolean(previewChk.checked);
+    previewCard.hidden = !showPreviewOverlay;
+    if (showPreviewOverlay) {
+      drawTrackingPreview(gestureCtrl.getLastLandmarks(), gestureCtrl.getState());
+    }
+  };
+
+  benchBtn.onclick = async () => {
+    benchBtn.disabled = true;
+    diagOut.hidden = false;
+    diagOut.textContent = "Ejecutando benchmark MediaPipe (640×480, CPU vs GPU, Worker vs Hilo)…";
+    try {
+      const res = await gestureCtrl.benchmarkDelegates({ frames: 10, width: 640, height: 480 });
+      const lines = [];
+      for (const [k, v] of Object.entries(res)) {
+        if (v.ok) {
+          lines.push(`${k}: ${v.avgInferMs} ms (p95 ${v.p95InferMs} ms, init ${v.initMs} ms, máx ${v.maxTheoreticalHz} Hz)`);
+        } else {
+          lines.push(`${k}: NO DISP (${String(v.error || "").slice(0, 52)})`);
+        }
+      }
+      diagOut.textContent = lines.join("\n");
+    } catch (err) {
+      diagOut.textContent = "Error benchmark: " + (err?.message || err);
+    } finally {
+      benchBtn.disabled = false;
+    }
+  };
+
+  function makeSyntheticHand(cx, cy, pinchGap, scale = 0.22) {
+    const lm = Array.from({ length: 21 }, (_, idx) => ({ x: cx, y: cy + 0.05, z: 0 }));
+    lm[0] = { x: cx, y: cy + scale, z: 0 };            // muñeca
+    lm[9] = { x: cx, y: cy, z: 0 };                    // MCP medio -> handScale = scale
+    lm[4] = { x: cx - pinchGap * 0.5, y: cy - 0.06, z: 0 }; // punta pulgar
+    lm[8] = { x: cx + pinchGap * 0.5, y: cy - 0.06, z: 0 }; // punta índice
+    lm[5] = { x: cx - 0.04, y: cy, z: 0 };
+    lm[13] = { x: cx + 0.04, y: cy, z: 0 };
+    lm[17] = { x: cx + 0.08, y: cy + 0.02, z: 0 };
+    lm[12] = { x: cx, y: cy - 0.14, z: 0 };
+    lm[16] = { x: cx + 0.05, y: cy - 0.12, z: 0 };
+    lm[20] = { x: cx + 0.09, y: cy - 0.09, z: 0 };
+    return lm;
+  }
+
+  selfTestBtn.onclick = async () => {
+    selfTestBtn.disabled = true;
+    diagOut.hidden = false;
+    const wasEnabled = gestureCtrl.getState().enabled;
+    if (!wasEnabled) {
+      await gestureCtrl.setEnabled(true, { openCameraIfNeeded: false });
+    }
+    resetOrientation();
+    const startCam = camera ? camera.position.clone() : null;
+    const startQuat = targetGroup ? targetGroup.quaternion.clone() : null;
+    let ts = performance.now() + 100;
+    const statesSeen = new Set();
+
+    // 1. Mano abierta (TRACKING)
+    for (let i = 0; i < 3; i++) {
+      ts += 66;
+      const r = gestureCtrl.processLandmarks(makeSyntheticHand(0.5, 0.5, 0.16), ts, "Right");
+      statesSeen.add(r.fsmState);
+    }
+    // 2. Inicio de pinza (GRABBING -> cero rotación)
+    ts += 66;
+    const rGrab = gestureCtrl.processLandmarks(makeSyntheticHand(0.5, 0.5, 0.03), ts, "Right");
+    statesSeen.add(rGrab.fsmState);
+
+    // 3. Arrastre horizontal (derecha/izquierda) y vertical (ROTATING)
+    let yawSum = 0;
+    let pitchSum = 0;
+    for (let i = 1; i <= 8; i++) {
+      ts += 66;
+      const r = gestureCtrl.processLandmarks(makeSyntheticHand(0.5 - i * 0.025, 0.5 - i * 0.012, 0.03), ts, "Right");
+      statesSeen.add(r.fsmState);
+      yawSum += r.dYaw;
+      pitchSum += r.dPitch;
+    }
+    // Giro contrario
+    let yawBack = 0;
+    for (let i = 7; i >= 3; i--) {
+      ts += 66;
+      const r = gestureCtrl.processLandmarks(makeSyntheticHand(0.5 - i * 0.025, 0.5 - 8 * 0.012, 0.03), ts, "Right");
+      yawBack += r.dYaw;
+    }
+
+    // 4. Soltar pinza -> debe detener rotación (dYaw === 0, dPitch === 0)
+    ts += 66;
+    const rRel = gestureCtrl.processLandmarks(makeSyntheticHand(0.42, 0.40, 0.16), ts, "Right");
+    statesSeen.add(rRel.fsmState);
+
+    // 5. Volver a pellizcar y provocar pérdida brusca de seguimiento
+    ts += 66;
+    gestureCtrl.processLandmarks(makeSyntheticHand(0.42, 0.40, 0.03), ts, "Right");
+    ts += 66;
+    const rLost = gestureCtrl.processLandmarks(null, ts, null);
+    // 6. Re-adquisición lejana ya pellizcada -> debe producir CERO salto (0, 0)
+    ts += 66;
+    const rReacq = gestureCtrl.processLandmarks(makeSyntheticHand(0.82, 0.22, 0.03), ts, "Right");
+
+    const camMoved = startCam && camera ? Number(camera.position.distanceTo(startCam).toFixed(3)) : 0;
+    const quatMoved = startQuat && targetGroup ? Number(startQuat.angleTo(targetGroup.quaternion).toFixed(3)) : 0;
+    const zeroJumpOk = rGrab.dYaw === 0 && rRel.dYaw === 0 && rLost.dYaw === 0 && rReacq.dYaw === 0 && rReacq.dPitch === 0;
+    const dirOk = yawSum > 0.05 && yawBack < -0.02 && Math.abs(pitchSum) > 0.02;
+
+    diagOut.textContent =
+      `FSM: ${Array.from(statesSeen).join("→")} | ${zeroJumpOk && dirOk ? "PASS" : "CHECK"}\n` +
+      `Δyaw(+): ${yawSum.toFixed(3)} rad · Δyaw(−): ${yawBack.toFixed(3)} rad · Δpitch: ${pitchSum.toFixed(3)} rad\n` +
+      `Suelta=0: ${rRel.dYaw === 0} · Pérdida=${rLost.uiStatus} · Re-adq salto=0: ${rReacq.dYaw === 0 && rReacq.dPitch === 0}\n` +
+      `Δcam: ${camMoved} · Δquat: ${quatMoved} rad · Render: ${currentRenderFps} FPS`;
+
+    if (!wasEnabled) {
+      await gestureCtrl.setEnabled(false, { openCameraIfNeeded: false });
+    }
+    selfTestBtn.disabled = false;
+  };
+
+  // Bucle de renderizado 3D (independiente de la inferencia de gestos)
+  function renderLoop() {
+    if (!active || !renderer || !scene || !camera) {
+      rafId = 0;
+      return;
+    }
+    rafId = requestAnimationFrame(renderLoop);
+    if (document.hidden) return;
+    controls?.update();
+    renderer.render(scene, camera);
+
+    renderFrames++;
+    const now = performance.now();
+    if (now - renderFpsWindowStart >= 1000) {
+      currentRenderFps = Math.round((renderFrames * 1000) / (now - renderFpsWindowStart));
+      renderFrames = 0;
+      renderFpsWindowStart = now;
+      updatePerfLine();
+    }
+  }
+
+  function setActive(flag) {
+    const next = Boolean(flag);
+    active = next;
+    gestureCtrl.setVisible(next);
+    // Suspender Ophanim cuando el visor 3D está activo para proteger Intel UHD Graphics y RAM
+    try { onSetRendererSuspended?.(next); } catch {}
+    if (next) {
+      resizeRenderer();
+      if (!rafId && renderer) {
+        renderFrames = 0;
+        renderFpsWindowStart = performance.now();
+        rafId = requestAnimationFrame(renderLoop);
+      }
+    } else if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  }
+
+  setActive(true);
+  updateStatusUI(gestureCtrl.getState());
+
+  const api = {
+    setActive,
+    setGestureEnabled: (enabled) => gestureCtrl.setEnabled(Boolean(enabled)),
+    resetOrientation,
+    setManipulationMode(m) {
+      if (m === "object") btnObject.click();
+      else btnOrbit.click();
+    },
+    setSceneKind(k) {
+      if (k === "piece") btnPiece.click();
+      else btnSurface.click();
+    },
+    getOrientation() {
+      return {
+        mode: manipulationMode,
+        sceneKind,
+        cameraPos: camera ? { x: Number(camera.position.x.toFixed(4)), y: Number(camera.position.y.toFixed(4)), z: Number(camera.position.z.toFixed(4)) } : null,
+        objectQuat: targetGroup ? {
+          x: Number(targetGroup.quaternion.x.toFixed(5)),
+          y: Number(targetGroup.quaternion.y.toFixed(5)),
+          z: Number(targetGroup.quaternion.z.toFixed(5)),
+          w: Number(targetGroup.quaternion.w.toFixed(5)),
+        } : null,
+        renderFps: currentRenderFps,
+      };
+    },
+    getGestureState: () => gestureCtrl.getState(),
+    processSyntheticLandmarks: (landmarks, ts, handedness) => gestureCtrl.processLandmarks(landmarks, ts, handedness),
+    benchmarkDelegates: (opts) => gestureCtrl.benchmarkDelegates(opts),
+    destroy() {
+      setActive(false);
+      ro.disconnect();
+      try { unsubCamUi?.(); } catch {}
+      gestureCtrl.destroy();
+      if (activeMeshGroup) disposeObject3D(activeMeshGroup);
+      if (controls) controls.dispose();
+      if (renderer) {
+        renderer.dispose();
+        renderer.domElement.remove();
+      }
+      if (window.__SERAPH_SIM3D__ === api) delete window.__SERAPH_SIM3D__;
+    },
+  };
+
+  window.__SERAPH_SIM3D__ = api;
+  return api;
+}

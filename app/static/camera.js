@@ -63,6 +63,28 @@ export function configureCamera({ render, deviceMetric, onVisionResult }) {
   let last = null;
   let lastError = null;
   let activeDeviceLabel = "";
+  let gestureLightProfile = false;
+  let lastDeviceList = [];
+  const stateListeners = new Set();
+
+  function emitCameraState(stateKey = null, summaryLabel = null) {
+    const active = Boolean(stream && video.readyState >= 2 && video.videoWidth > 0);
+    const payload = {
+      active,
+      stateKey: stateKey || (active ? "active" : (lastError ? "error" : "off")),
+      summary: summaryLabel || (active ? "Activa" : (lastError?.summary || "Apagada")),
+      deviceLabel: activeDeviceLabel,
+      deviceId: select?.value || "",
+      width: video.videoWidth || 0,
+      height: video.videoHeight || 0,
+      gestureProfile: gestureLightProfile,
+      error: lastError,
+      devices: lastDeviceList.slice(),
+    };
+    for (const fn of stateListeners) {
+      try { fn(payload); } catch {}
+    }
+  }
 
   const sample = document.createElement("canvas");
   sample.width = 48;
@@ -83,6 +105,7 @@ export function configureCamera({ render, deviceMetric, onVisionResult }) {
       dockBtn.classList.toggle("cam-active", stateKey === "active");
       dockBtn.classList.toggle("cam-error", stateKey === "error");
     }
+    emitCameraState(stateKey, summaryLabel);
   }
 
   function stopTracking() {
@@ -186,12 +209,18 @@ export function configureCamera({ render, deviceMetric, onVisionResult }) {
       const trackId = track?.getSettings?.().deviceId;
       if (track?.label) activeDeviceLabel = track.label;
       const options = [new Option("Cámara predeterminada", "")];
+      lastDeviceList = [{ deviceId: "", label: "Cámara predeterminada" }];
       found.forEach((device, index) => {
-        if (device.deviceId) options.push(new Option(device.label || "Cámara " + (index + 1), device.deviceId));
+        if (device.deviceId) {
+          const lbl = device.label || "Cámara " + (index + 1);
+          options.push(new Option(lbl, device.deviceId));
+          lastDeviceList.push({ deviceId: device.deviceId, label: lbl });
+        }
       });
       select.replaceChildren(...options);
       if (options.some((o) => o.value === chosen)) select.value = chosen;
       if (trackId && options.some((o) => o.value === trackId)) select.value = trackId;
+      emitCameraState();
       if (stream && trackId && found.some((d) => d.deviceId) && !found.some((d) => d.deviceId === trackId)) {
         off("La cámara se desconectó.", {
           code: "Disconnected",
@@ -219,7 +248,9 @@ export function configureCamera({ render, deviceMetric, onVisionResult }) {
     off("Abriendo cámara…");
     const version = access;
     try {
-      const constraints = { width: { ideal: 1280 }, height: { ideal: 720 } };
+      const constraints = gestureLightProfile
+        ? { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24, max: 30 } }
+        : { width: { ideal: 1280 }, height: { ideal: 720 } };
       if (select.value) constraints.deviceId = { exact: select.value };
       const acquired = await devices.getUserMedia({ audio: false, video: constraints });
       if (version !== access) {
@@ -416,14 +447,81 @@ export function configureCamera({ render, deviceMetric, onVisionResult }) {
   else void enumerate(true);
   window.addEventListener("pagehide", () => off());
 
+  async function setGestureProfile(enabled) {
+    const next = Boolean(enabled);
+    if (next === gestureLightProfile) return;
+    gestureLightProfile = next;
+    const vTrack = stream?.getVideoTracks?.()[0];
+    if (vTrack && typeof vTrack.applyConstraints === "function") {
+      try {
+        await vTrack.applyConstraints(
+          next
+            ? { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24, max: 30 } }
+            : { width: { ideal: 1280 }, height: { ideal: 720 } }
+        );
+        // Esperar brevemente para reflejar la nueva resolución en las propiedades del vídeo
+        await new Promise((r) => setTimeout(r, 80));
+        if (video.videoWidth && video.videoHeight) {
+          el("cam-state").textContent = `Activa · ${activeDeviceLabel} (${video.videoWidth}×${video.videoHeight})`;
+          updateIndicators("active", "Activa", `Cámara activa: ${activeDeviceLabel} (${video.videoWidth}×${video.videoHeight})`);
+        }
+      } catch {
+        // Si el driver no soporta applyConstraints en caliente, mantenemos el flujo único sin romperlo
+      }
+    }
+    emitCameraState();
+  }
+
+  async function selectDevice(deviceId) {
+    if (!select) return false;
+    const target = String(deviceId || "");
+    if (Array.from(select.options).some((o) => o.value === target)) {
+      select.value = target;
+    }
+    if (stream) {
+      return await open();
+    }
+    emitCameraState();
+    return false;
+  }
+
   return {
     setEdge(value) {
       if (Number.isInteger(value) && value > 0) edge = value;
     },
     isActive: () => Boolean(stream && video.readyState >= 2 && video.videoWidth > 0),
+    getVideoElement: () => video,
+    getDevices: () => lastDeviceList.slice(),
+    getSelectedDeviceId: () => select?.value || "",
+    selectDevice,
+    enumerate,
+    setGestureProfile,
+    onStateChange(listener) {
+      if (typeof listener !== "function") return () => {};
+      stateListeners.add(listener);
+      try {
+        const active = Boolean(stream && video.readyState >= 2 && video.videoWidth > 0);
+        listener({
+          active,
+          stateKey: active ? "active" : (lastError ? "error" : "off"),
+          summary: active ? "Activa" : (lastError?.summary || "Apagada"),
+          deviceLabel: activeDeviceLabel,
+          deviceId: select?.value || "",
+          width: video.videoWidth || 0,
+          height: video.videoHeight || 0,
+          gestureProfile: gestureLightProfile,
+          error: lastError,
+          devices: lastDeviceList.slice(),
+        });
+      } catch {}
+      return () => stateListeners.delete(listener);
+    },
     getStatus: () => ({
       active: Boolean(stream && video.readyState >= 2 && video.videoWidth > 0),
       deviceLabel: activeDeviceLabel,
+      width: video.videoWidth || 0,
+      height: video.videoHeight || 0,
+      gestureProfile: gestureLightProfile,
       error: lastError,
     }),
     open,

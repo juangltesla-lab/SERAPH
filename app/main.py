@@ -1,9 +1,14 @@
 import asyncio
 import io
 import json
+import mimetypes
 import os
 import time
 import webbrowser
+
+mimetypes.add_type("application/wasm", ".wasm")
+mimetypes.add_type("text/javascript", ".mjs")
+mimetypes.add_type("application/octet-stream", ".task")
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 from urllib.parse import urlsplit

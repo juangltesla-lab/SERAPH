@@ -3,6 +3,7 @@ import { createLabController } from "./lab.js";
 import { cancelBrowserFallback, detectBrowserVoices, player, speakBrowserFallback } from "./player.js";
 import { applyAppearance, configureGraphics, getMode, setBootProgress, setExpression, setMeter, setMode, setRendererSuspended, setVisualState, toggleSheet } from "./droid.js";
 import { configureCamera } from "./camera.js";
+import { mountSim3DStage } from "./sim3d_stage.js";
 import { renderRichMath, renderUniversalContent } from "./markdown_math.js";
 
 const el = (id) => document.getElementById(id);
@@ -514,6 +515,12 @@ const lab = createLabController(el("lab-host"), {
     setTeachingMode(forceVal !== undefined ? Boolean(forceVal) : !teachingModeActive, { switchToLab: true });
   },
   onSetRendererSuspended: (flag) => setRendererSuspended(Boolean(flag) || teachingModeActive),
+  onMountSim3D: (slot, opts = {}) => mountSim3DStage(slot, {
+    cameraControl,
+    onSetRendererSuspended: (flag) => setRendererSuspended(Boolean(flag) || teachingModeActive),
+    onNotice: (msg, level) => showSystemToast(msg, level),
+    ...opts,
+  }),
   onReplay: async (response_id, step_id) => {
     if (!ready) return;
     await unlockAudio();
@@ -698,6 +705,24 @@ async function handleUiCommand(cmd) {
   const action = cmd.action;
   if (action === "teaching_mode") {
     setTeachingMode(cmd.enabled !== false, { switchToLab: cmd.enabled !== false, notifyServer: false });
+    return;
+  }
+  if (action === "gesture_control") {
+    const want = cmd.enabled !== false;
+    toggleSheet(null, false);
+    if (want) {
+      setMode("lab");
+      const simCtrl = lab.openSim3D?.();
+      if (simCtrl) void simCtrl.setGestureEnabled(true);
+    } else {
+      const simCtrl = lab.getCalculusCtrl?.()?.getSim3DCtrl?.();
+      if (simCtrl) void simCtrl.setGestureEnabled(false);
+    }
+    return;
+  }
+  if (action === "reset_3d_orientation") {
+    const simCtrl = lab.getCalculusCtrl?.()?.getSim3DCtrl?.();
+    if (simCtrl) simCtrl.resetOrientation();
     return;
   }
   if (action === "mode") {
