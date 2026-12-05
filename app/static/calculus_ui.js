@@ -421,11 +421,23 @@ function fmtTick(val, step) {
   return Number(val.toFixed(dec)).toString();
 }
 
-function fmtNum(v, digits = 4) {
+function fmtNum(v, digits = 3, { minFixed = 0 } = {}) {
   if (v == null || !Number.isFinite(v)) return "n/d";
-  if (Math.abs(v) < 1e-9) return "0";
-  if (Math.abs(v) >= 1e5 || Math.abs(v) < 1e-4) return v.toExponential(2);
-  return Number(v.toFixed(digits)).toString();
+  if (Math.abs(v) < 1e-10) return minFixed > 0 ? (0).toFixed(minFixed) : "0";
+  const absV = Math.abs(v);
+  if (absV >= 1e5 || absV < Math.pow(10, -Math.max(3, digits))) {
+    const expStr = v.toExponential(Math.max(1, Math.min(3, digits - 1)));
+    return expStr.replace(/e([+-])(\d+)/, (_, s, e) => `×10^${s === "-" ? "−" : ""}${Number(e)}`);
+  }
+  const rounded = Number(v.toFixed(digits));
+  if (minFixed > 0) {
+    const raw = rounded.toString();
+    const dot = raw.indexOf(".");
+    if (dot === -1) return rounded.toFixed(minFixed);
+    const fracLen = raw.length - dot - 1;
+    return fracLen < minFixed ? rounded.toFixed(minFixed) : raw;
+  }
+  return rounded.toString();
 }
 
 /* =========================================================================
@@ -545,15 +557,15 @@ function drawCanvas2D(canvas, ctxObj) {
   const tStart = performance.now();
   const ctx = canvas.getContext("2d");
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const cssW = Math.max(360, canvas.clientWidth || 860);
-  const cssH = Math.max(320, canvas.clientHeight || 540);
+  const cssW = Math.max(280, canvas.clientWidth || 720);
+  const cssH = Math.max(200, canvas.clientHeight || 380);
   if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
     canvas.width = Math.round(cssW * dpr);
     canvas.height = Math.round(cssH * dpr);
   }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-  const { state, payload, localEval, auxEval, pointer, snapEnabled } = ctxObj;
+  const { state, payload, localEval, auxEval, pointer, snapEnabled, precision = 3, teaching = false } = ctxObj;
   const pd = payload?.plot_data || {};
   const num = payload?.numeric || {};
   const xmin = Number(state.xmin ?? -5);
@@ -561,14 +573,14 @@ function drawCanvas2D(canvas, ctxObj) {
   const ymin = Number(state.ymin ?? pd.ymin ?? -5);
   const ymax = Number(state.ymax ?? pd.ymax ?? 5);
 
-  const padL = 56, padR = 20, padT = 22, padB = 38;
+  const padL = teaching ? 60 : 54, padR = 20, padT = 20, padB = teaching ? 40 : 34;
   const W = cssW - padL - padR;
   const H = cssH - padT - padB;
   const toX = (x) => padL + ((x - xmin) / Math.max(1e-9, xmax - xmin)) * W;
   const toY = (y) => padT + (1 - (y - ymin) / Math.max(1e-9, ymax - ymin)) * H;
 
-  // Fondo sobrio SERAPH
-  ctx.fillStyle = "#061016";
+  // Fondo sobrio SERAPH de alto contraste para proyección en clase
+  ctx.fillStyle = "#061017";
   ctx.fillRect(0, 0, cssW, cssH);
 
   ctx.save();
@@ -621,15 +633,15 @@ function drawCanvas2D(canvas, ctxObj) {
     ctx.setLineDash([]);
   }
 
-  // 3. Cuadrícula adaptativa de ALTO CONTRASTE (secundaria + principal)
-  const majorX = niceStep(xmax - xmin, Math.max(5, Math.floor(W / 95)));
-  const majorY = niceStep(ymax - ymin, Math.max(4, Math.floor(H / 75)));
+  // 3. Cuadrícula adaptativa de ALTO CONTRASTE (secundaria fina + principal diferenciada)
+  const majorX = niceStep(xmax - xmin, Math.max(5, Math.floor(W / 92)));
+  const majorY = niceStep(ymax - ymin, Math.max(4, Math.floor(H / 68)));
   const minorX = majorX / 4;
   const minorY = majorY / 4;
 
-  // Cuadrícula secundaria sutil
-  ctx.strokeStyle = "rgba(125, 197, 189, 0.10)";
-  ctx.lineWidth = 0.85;
+  // Cuadrícula secundaria sutil (bien diferenciada de la principal)
+  ctx.strokeStyle = "rgba(125, 197, 189, 0.085)";
+  ctx.lineWidth = 0.75;
   ctx.beginPath();
   for (let gx = Math.ceil(xmin / minorX) * minorX; gx <= xmax; gx += minorX) {
     const px = toX(gx);
@@ -641,9 +653,9 @@ function drawCanvas2D(canvas, ctxObj) {
   }
   ctx.stroke();
 
-  // Cuadrícula principal claramente visible
-  ctx.strokeStyle = "rgba(138, 214, 206, 0.27)";
-  ctx.lineWidth = 1.05;
+  // Cuadrícula principal nítida para clase presencial
+  ctx.strokeStyle = "rgba(138, 218, 210, 0.30)";
+  ctx.lineWidth = 1.15;
   ctx.beginPath();
   for (let gx = Math.ceil(xmin / majorX) * majorX; gx <= xmax; gx += majorX) {
     const px = toX(gx);
@@ -655,9 +667,9 @@ function drawCanvas2D(canvas, ctxObj) {
   }
   ctx.stroke();
 
-  // 4. Ejes cartesianos diferenciados con contraste alto
-  ctx.strokeStyle = "rgba(228, 245, 244, 0.78)";
-  ctx.lineWidth = 1.8;
+  // 4. Ejes cartesianos bien diferenciados de la cuadrícula
+  ctx.strokeStyle = "rgba(235, 248, 247, 0.88)";
+  ctx.lineWidth = teaching ? 2.3 : 2.0;
   if (xmin <= 0 && xmax >= 0) {
     const x0p = toX(0);
     ctx.beginPath(); ctx.moveTo(x0p, padT); ctx.lineTo(x0p, padT + H); ctx.stroke();
@@ -730,16 +742,16 @@ function drawCanvas2D(canvas, ctxObj) {
   // Segunda derivada y primera derivada
   if (state.show_second_derivative) {
     const f2Segs = fFn ? sampleLocalCurve((x) => numDeriv2(fFn, x), xmin, xmax, ymin, ymax, singX, 340) : (pd.f2_segments || []);
-    drawSegs(f2Segs, "#c084fc", 1.7, [3, 4]);
+    drawSegs(f2Segs, "#c084fc", teaching ? 2.2 : 1.9, [3, 4]);
   }
   if (state.show_derivative && state.lab_mode !== "transformations") {
     const f1Segs = fFn ? sampleLocalCurve((x) => numDeriv1(fFn, x), xmin, xmax, ymin, ymax, singX, 380) : (pd.f1_segments || []);
-    drawSegs(f1Segs, "#e7bf7c", 1.85, [6, 4]);
+    drawSegs(f1Segs, "#e7bf7c", teaching ? 2.4 : 2.1, [7, 4]);
   }
 
-  // Función original f(x)
+  // Función original f(x) con mayor grosor y legibilidad de aula
   const isTransformMode = Boolean(state.transform_enabled || state.lab_mode === "transformations");
-  drawSegs(fSegs, isTransformMode ? "rgba(103, 232, 249, 0.58)" : "#67e8f9", isTransformMode ? 2.0 : 2.7, isTransformMode ? [6, 5] : []);
+  drawSegs(fSegs, isTransformMode ? "rgba(103, 232, 249, 0.58)" : "#5eead4", isTransformMode ? 2.2 : (teaching ? 3.5 : 3.0), isTransformMode ? [6, 5] : []);
 
   // 7. Curva transformada g(x) en vivo (60 FPS local!)
   if (isTransformMode) {
@@ -777,9 +789,9 @@ function drawCanvas2D(canvas, ctxObj) {
   const y0 = fFn ? fFn(x0) : num.f_x0;
   const mTan = fFn ? numDeriv1(fFn, x0) : num.f1_x0;
   if (state.show_tangent && Number.isFinite(y0) && Number.isFinite(mTan) && state.lab_mode !== "limits") {
-    const span = (xmax - xmin) * 0.45;
+    const span = (xmax - xmin) * 0.52;
     const xa = Math.max(xmin, x0 - span), xb = Math.min(xmax, x0 + span);
-    drawSegs([[[xa, y0 + mTan * (xa - x0)], [xb, y0 + mTan * (xb - x0)]]], "#34d399", 2.2, []);
+    drawSegs([[[xa, y0 + mTan * (xa - x0)], [xb, y0 + mTan * (xb - x0)]]], "#4ade80", teaching ? 2.6 : 2.3, [7, 5]);
   }
   if (state.show_secant && Number.isFinite(y0) && state.lab_mode !== "limits") {
     const rawH = Number(state.h ?? 0.8);
@@ -872,20 +884,39 @@ function drawCanvas2D(canvas, ctxObj) {
     }
   }
 
-  // 13. Marcador arrastrable del punto x0 + líneas auxiliares
+  // 13. Marcador arrastrable del punto x0 + líneas auxiliares + etiqueta flotante inteligente sin recortes
+  let pointTagRect = null;
   if (Number.isFinite(y0) && state.lab_mode !== "limits") {
     const px = toX(x0), py = toY(y0);
-    ctx.strokeStyle = "rgba(52, 211, 153, 0.35)";
-    ctx.lineWidth = 1;
-    ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = "rgba(74, 222, 128, 0.48)";
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([4, 4]);
     ctx.beginPath();
     ctx.moveTo(px, padT + H); ctx.lineTo(px, py);
     ctx.moveTo(padL, py); ctx.lineTo(px, py);
     ctx.stroke();
     ctx.setLineDash([]);
-    ctx.fillStyle = "#34d399";
-    ctx.beginPath(); ctx.arc(px, py, 7, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2; ctx.stroke();
+    // Halo suave + punto activo de alto contraste
+    ctx.fillStyle = "rgba(74, 222, 128, 0.24)";
+    ctx.beginPath(); ctx.arc(px, py, teaching ? 12 : 10, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#6ee7b7";
+    ctx.beginPath(); ctx.arc(px, py, teaching ? 7.5 : 6.5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2.2; ctx.stroke();
+
+    // Etiqueta flotante junto al punto (evita recortes en bordes y colisión con la esquina superior izquierda)
+    if (px >= padL - 2 && px <= padL + W + 2 && py >= padT - 2 && py <= padT + H + 2) {
+      const tagTxt = `(${fmtNum(x0, precision, { minFixed: 2 })}, ${fmtNum(y0, precision)})`;
+      ctx.font = `${teaching ? 13.5 : 12.5}px ui-monospace, Consolas, monospace`;
+      const tw = ctx.measureText(tagTxt).width + 20;
+      const th = teaching ? 28 : 25;
+      let bx = px + 14;
+      let by = py - th - 10;
+      if (bx + tw > padL + W - 6) bx = px - tw - 14;
+      if (by < padT + 6) by = py + 12;
+      bx = Math.max(padL + 6, Math.min(padL + W - tw - 6, bx));
+      by = Math.max(padT + 6, Math.min(padT + H - th - 6, by));
+      pointTagRect = { x: bx, y: by, w: tw, h: th, txt: tagTxt };
+    }
   }
 
   // 14. Cursor de coordenadas con líneas auxiliares horizontales y verticales
@@ -909,39 +940,64 @@ function drawCanvas2D(canvas, ctxObj) {
 
   ctx.restore();
 
-  // 15. Etiquetas numéricas legibles de ejes fuera del recorte
-  ctx.font = "11.5px ui-monospace, Consolas, monospace";
-  ctx.fillStyle = "rgba(215, 236, 238, 0.88)";
+  // Etiqueta flotante del punto seleccionado (dibujada sobre el recorte para legibilidad total)
+  if (pointTagRect) {
+    const { x: bx, y: by, w: tw, h: th, txt } = pointTagRect;
+    ctx.save();
+    ctx.fillStyle = "rgba(11, 31, 41, 0.94)";
+    ctx.strokeStyle = "rgba(110, 231, 183, 0.72)";
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(bx, by, tw, th, 7);
+    else ctx.rect(bx, by, tw, th);
+    ctx.fill();
+    ctx.stroke();
+    ctx.font = `600 ${teaching ? 13.5 : 12.5}px ui-monospace, Consolas, monospace`;
+    ctx.fillStyle = "#e8fff6";
+    ctx.textAlign = "center";
+    ctx.fillText(txt, bx + tw / 2, by + th * 0.68);
+    ctx.restore();
+  }
+
+  // 15. Etiquetas numéricas grandes y legibles de ejes fuera del recorte
+  ctx.font = `500 ${teaching ? 13.5 : 12.5}px ui-monospace, Consolas, monospace`;
+  ctx.fillStyle = "rgba(224, 242, 244, 0.92)";
   ctx.textAlign = "center";
   for (let gx = Math.ceil(xmin / majorX) * majorX; gx <= xmax; gx += majorX) {
     const px = toX(gx);
-    if (px >= padL + 12 && px <= padL + W - 12) {
-      ctx.fillText(fmtTick(gx, majorX), px, padT + H + 18);
+    if (px >= padL + 14 && px <= padL + W - 14) {
+      ctx.fillText(fmtTick(gx, majorX), px, padT + H + (teaching ? 22 : 19));
     }
   }
   ctx.textAlign = "right";
   for (let gy = Math.ceil(ymin / majorY) * majorY; gy <= ymax; gy += majorY) {
     const py = toY(gy);
-    if (py >= padT + 8 && py <= padT + H - 6) {
-      ctx.fillText(fmtTick(gy, majorY), padL - 8, py + 4);
+    if (py >= padT + 10 && py <= padT + H - 6) {
+      ctx.fillText(fmtTick(gy, majorY), padL - 9, py + 4.5);
     }
   }
   ctx.textAlign = "left";
 
-  // Etiqueta flotante de cursor de coordenadas
+  // Etiqueta flotante de cursor de coordenadas (evitando superposición con pointTagRect)
   if (pointer && pointer.inside) {
     const lbl = Number.isFinite(pointer.curveY)
-      ? `(${fmtNum(pointer.wx, 3)}, ${fmtNum(pointer.wy, 3)}) · f(${fmtNum(pointer.wx, 3)}) = ${fmtNum(pointer.curveY, 4)}${snapEnabled ? " [Snap]" : ""}`
-      : `(${fmtNum(pointer.wx, 3)}, ${fmtNum(pointer.wy, 3)})${snapEnabled ? " [Snap]" : ""}`;
-    ctx.font = "11.5px ui-monospace, Consolas, monospace";
-    const tw = ctx.measureText(lbl).width + 16;
-    ctx.fillStyle = "rgba(6, 18, 26, 0.88)";
-    ctx.fillRect(padL + 8, padT + 6, tw, 22);
-    ctx.strokeStyle = "rgba(231, 191, 124, 0.45)";
+      ? `(${fmtNum(pointer.wx, precision)}, ${fmtNum(pointer.wy, precision)}) · f(${fmtNum(pointer.wx, precision)}) = ${fmtNum(pointer.curveY, precision)}${snapEnabled ? " [Snap]" : ""}`
+      : `(${fmtNum(pointer.wx, precision)}, ${fmtNum(pointer.wy, precision)})${snapEnabled ? " [Snap]" : ""}`;
+    ctx.font = `${teaching ? 12.5 : 11.5}px ui-monospace, Consolas, monospace`;
+    const tw = ctx.measureText(lbl).width + 18;
+    const th = 24;
+    let cxBox = padL + 8;
+    const cyBox = padT + 6;
+    if (pointTagRect && cxBox < pointTagRect.x + pointTagRect.w + 6 && cxBox + tw > pointTagRect.x - 6 && cyBox < pointTagRect.y + pointTagRect.h + 6 && cyBox + th > pointTagRect.y - 6) {
+      cxBox = Math.max(padL + 8, padL + W - tw - 8);
+    }
+    ctx.fillStyle = "rgba(6, 18, 26, 0.90)";
+    ctx.fillRect(cxBox, cyBox, tw, th);
+    ctx.strokeStyle = "rgba(231, 191, 124, 0.52)";
     ctx.lineWidth = 1;
-    ctx.strokeRect(padL + 8, padT + 6, tw, 22);
+    ctx.strokeRect(cxBox, cyBox, tw, th);
     ctx.fillStyle = "#f4e5c3";
-    ctx.fillText(lbl, padL + 16, padT + 21);
+    ctx.fillText(lbl, cxBox + 9, cyBox + 16);
   }
 
   return {
@@ -1041,15 +1097,24 @@ const TRANSFORM_KINDS = [
   ["nonlinear_arg", "No lineal f(u(x))"],
 ];
 
-export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync, onNotice }) {
+const CALC_DOMAINS = [
+  { id: "differential", label: "Diferencial", ready: true },
+  { id: "integral", label: "Integral", ready: false, desc: "Integración simbólica, áreas bajo la curva y sumas de Riemann planificadas para una próxima iteración." },
+  { id: "multivariable", label: "Multivariable", ready: true },
+  { id: "vectorial", label: "Vectorial", ready: false, desc: "Campos vectoriales 2D/3D, divergencia, rotacional e integrales de línea planificados." },
+  { id: "tensorial", label: "Tensorial", ready: false, desc: "Álgebra tensorial, métricas y símbolos de Christoffel planificados para una etapa posterior." },
+  { id: "sim3d", label: "Simulación 3D", ready: true },
+];
+
+export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync, onNotice, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended, onBack, onMountSim3D } = {}) {
   const wb = el("div", undefined, "calc-workbench");
   let payload = initialPayload || null;
   let state = {
-    expr: "x**2",
+    expr: "x**3 - 2*x",
     var: "x",
     lab_mode: "explore",
     params: {},
-    x0: 1.0,
+    x0: 1.5,
     h: 0.8,
     xmin: -5,
     xmax: 5,
@@ -1090,11 +1155,15 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
   let auxEval = compileSafeEvaluator(state.transform_aux_expr, state.var);
   let snapEnabled = false;
   let sidebarCollapsed = false;
-  let cleanView = false;
-  let splitRatio = 0.74; // ~74% horizontal para la gráfica en escritorio
+  let symbolicExpanded = false;
+  let animDrawerOpen = false;
+  let precision = 3;
+  let activeDomain = state.lab_mode === "multivariable" ? "multivariable" : "differential";
+  let splitRatio = 0.72;
   let pointer = { inside: false, wx: 0, wy: 0, curveY: NaN };
   let lastGeom = null;
   let rot3D = { yaw: 0.72, pitch: 0.56 };
+  let sim3DCtrl = null;
 
   // Control de secuencia y cancelación para Tier B (SymPy asíncrono)
   let reqSeq = 0;
@@ -1103,7 +1172,7 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
   let rafPending = false;
   let isDraggingControl = false;
 
-  // Telemetría real de rendimiento expuesta para auditoría empírica (Sec. 9)
+  // Telemetría real de rendimiento expuesta para auditoría empírica
   const perf = {
     drawSamples: [],
     lastDrawMs: 0,
@@ -1120,61 +1189,154 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
   const sliderRegistry = new Map();
   let lastControlSig = "";
 
-  // ===== CONSTRUCCIÓN ÚNICA DEL SHELL PERSISTENTE =====
-  // 1. Barra superior: expresión + modos + controles de espacio
+  // ===== REGIÓN 1: ENCABEZADO SERAPH CALCULUS LABORATORY + DOMINIOS + ENTRADA =====
+  const regionTop = el("header", undefined, "calc-region-top");
+
+  const brandBar = el("div", undefined, "calc-brand-bar");
+  const brandLeft = el("div", undefined, "calc-brand-left");
+  const brandTitle = el("span", "SERAPH", "calc-brand-mark");
+  const brandSub = el("span", "CALCULUS LABORATORY", "calc-brand-sub");
+  brandLeft.append(brandTitle, brandSub);
+
+  const domainBar = el("nav", undefined, "calc-domain-bar");
+  domainBar.setAttribute("aria-label", "Dominios de SERAPH Calculus Laboratory");
+  const domainBtns = new Map();
+  for (const dom of CALC_DOMAINS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "calc-domain-btn" + (dom.id === activeDomain ? " active" : "") + (!dom.ready ? " pending" : "");
+    b.dataset.domainId = dom.id;
+    b.append(el("span", dom.label));
+    if (!dom.ready) b.append(el("small", "Pendiente", "calc-domain-badge"));
+    b.onclick = () => selectDomain(dom.id);
+    domainBtns.set(dom.id, b);
+    domainBar.append(b);
+  }
+
+  const brandRight = el("div", undefined, "calc-brand-right");
+  const teachingBtn = document.createElement("button");
+  teachingBtn.type = "button";
+  teachingBtn.id = "calc-teaching-btn";
+  teachingBtn.className = "calc-teaching-btn";
+  teachingBtn.innerHTML = `<i class="dot"></i><span>Modo docente</span>`;
+  teachingBtn.onclick = () => onToggleTeachingMode?.();
+
+  const precSel = document.createElement("select");
+  precSel.className = "calc-select-sm calc-prec-select";
+  precSel.title = "Precisión decimal de los indicadores";
+  precSel.setAttribute("aria-label", "Precisión decimal");
+  for (const d of [2, 3, 4]) {
+    const o = document.createElement("option");
+    o.value = String(d);
+    o.textContent = `${d} dec`;
+    if (d === precision) o.selected = true;
+    precSel.append(o);
+  }
+  precSel.onchange = () => {
+    precision = Number(precSel.value) || 3;
+    updateLiveReadout();
+    syncSliderValuesFromState();
+    scheduleDraw();
+  };
+
+  const exitTeachingBtn = el("button", "◀ Salir", "calc-pill calc-exit-teaching-btn");
+  exitTeachingBtn.type = "button";
+  exitTeachingBtn.title = "Salir de Modo docente";
+  exitTeachingBtn.onclick = () => onToggleTeachingMode?.(false);
+
+  brandRight.append(precSel, teachingBtn, exitTeachingBtn);
+  brandBar.append(brandLeft, domainBar, brandRight);
+
   const topbar = el("div", undefined, "calc-topbar");
   const exprForm = el("form", undefined, "calc-expr-form");
+  const exprPrefix = el("label", "f(x) =", "calc-expr-prefix");
+  exprPrefix.htmlFor = "calc-expr-input";
   const exprInput = document.createElement("input");
+  exprInput.id = "calc-expr-input";
   exprInput.type = "text";
   exprInput.className = "calc-expr-input";
-  exprInput.placeholder = "Función arbitraria o por partes: x**3 - 3*x, sin(w*x), 1/(x-1), x < 0: x**2; x >= 0: x + 1, x**2 - y**2…";
+  exprInput.placeholder = "Ej.: x³ − 2x, sin(x)/x, exp(-0.2*x)*sin(2*x), x**2 - y**2…";
   exprInput.value = state.expr;
   const goBtn = el("button", "Graficar", "primary calc-btn-sm");
   goBtn.type = "submit";
-  exprForm.append(exprInput, goBtn);
+  exprForm.append(exprPrefix, exprInput, goBtn);
 
   const topTools = el("div", undefined, "calc-top-tools");
-  const snapBtn = el("button", "Ajuste: Libre", "calc-pill");
-  snapBtn.type = "button";
+  const subModeSel = document.createElement("select");
+  subModeSel.className = "calc-select-sm calc-submode-select";
+  subModeSel.title = "Submodo de cálculo diferencial";
+  subModeSel.setAttribute("aria-label", "Submodo de cálculo");
+  for (const [mid, mlabel] of LAB_MODES) {
+    if (mid === "multivariable") continue;
+    const o = document.createElement("option");
+    o.value = mid;
+    o.textContent = mlabel;
+    if (mid === state.lab_mode) o.selected = true;
+    subModeSel.append(o);
+  }
+  subModeSel.onchange = () => {
+    if (activeDomain !== "differential") selectDomain("differential");
+    switchMode(subModeSel.value);
+  };
   const resetViewBtn = el("button", "Restablecer vista", "calc-pill");
   resetViewBtn.type = "button";
-  const cleanBtn = el("button", "Vista limpia", "calc-pill");
-  cleanBtn.type = "button";
+  const snapBtn = el("button", "Snap", "calc-pill");
+  snapBtn.type = "button";
+  snapBtn.title = "Ajustar selección a cuadrícula y puntos clave";
   const toggleSideBtn = el("button", "Panel ▶", "calc-pill");
   toggleSideBtn.type = "button";
-  const fsBtn = el("button", "Pantalla completa", "calc-pill");
+  const fsBtn = el("button", "⛶", "calc-pill");
   fsBtn.type = "button";
-  const resetAllBtn = el("button", "Reiniciar", "calc-pill");
-  resetAllBtn.type = "button";
-  topTools.append(snapBtn, resetViewBtn, cleanBtn, toggleSideBtn, fsBtn, resetAllBtn);
+  fsBtn.title = "Pantalla completa";
+  fsBtn.setAttribute("aria-label", "Pantalla completa");
+  topTools.append(subModeSel, resetViewBtn, snapBtn, toggleSideBtn, fsBtn);
   topbar.append(exprForm, topTools);
 
-  // 2. Barra de modos contextuales (Sec. 6)
-  const modeBar = el("div", undefined, "calc-mode-bar");
-  const modeBtns = new Map();
-  for (const [mid, mlabel] of LAB_MODES) {
-    const b = el("button", mlabel, "calc-mode-btn");
-    b.type = "button";
-    b.dataset.calcMode = mid;
-    b.onclick = () => switchMode(mid);
-    modeBtns.set(mid, b);
-    modeBar.append(b);
-  }
+  regionTop.append(brandBar, topbar);
 
-  // 3. Contenedor principal con separador ajustable (70–80% gráfica + panel lateral contraíble)
+  // Compatibilidad con sincronización de submodos
+  const modeBtns = new Map();
+
+  // ===== REGIÓN 2: INDICADORES NUMÉRICOS EN TIEMPO REAL (TARJETAS KPI) =====
+  const kpiBar = el("section", undefined, "calc-kpi-bar");
+  kpiBar.setAttribute("aria-label", "Indicadores numéricos en tiempo real");
+  const makeKpi = (id, titleText, initialVal, cls = "") => {
+    const card = el("div", undefined, "calc-kpi-card" + (cls ? " " + cls : ""));
+    card.dataset.kpi = id;
+    const lbl = el("span", titleText, "calc-kpi-lbl");
+    const val = el("strong", initialVal, "calc-kpi-val");
+    const sub = el("small", "", "calc-kpi-sub");
+    card.append(lbl, val, sub);
+    kpiBar.append(card);
+    return { card, lbl, val, sub };
+  };
+  const kpiX = makeKpi("x", "PUNTO ACTUAL", "x = 1.50");
+  const kpiFx = makeKpi("fx", "VALOR", "f(x) = 0.375", "kpi-cyan");
+  const kpiD1 = makeKpi("d1", "PENDIENTE", "f'(x) = 4.75", "kpi-gold");
+  const kpiD2 = makeKpi("d2", "CONCAVIDAD", "f''(x) = 9", "kpi-violet");
+  const kpiExtra = makeKpi("extra", "CURVATURA", "κ = —", "kpi-extra");
+
+  // ===== REGIÓN 3 + 4: GRÁFICA CENTRAL + PANEL SIMBÓLICO PLEGABLE Y REDIMENSIONABLE =====
   const splitWrap = el("div", undefined, "calc-split");
   const stagePane = el("div", undefined, "calc-stage-card");
   const canvasWrap = el("div", undefined, "calc-canvas-wrap");
   const canvas = document.createElement("canvas");
   canvas.className = "calc-canvas";
-  canvas.setAttribute("aria-label", "Gráfica interactiva del motor de cálculo diferencial");
+  canvas.setAttribute("aria-label", "Gráfica interactiva de SERAPH Calculus Laboratory");
   canvasWrap.append(canvas);
+
+  // Capa opcional para módulos futuros honestos (Integral / Vectorial / Tensorial)
+  const pendingOverlay = el("div", undefined, "calc-pending-overlay");
+  pendingOverlay.hidden = true;
+
+  // Contenedor dedicado para Simulación 3D interactiva (Three.js + GestureController en FASE 3-4)
+  const sim3DSlot = el("div", undefined, "calc-sim3d-slot");
+  sim3DSlot.id = "calc-sim3d-slot";
+  sim3DSlot.hidden = true;
 
   const legendBar = el("div", undefined, "calc-legend");
   const readoutBadge = el("span", "", "calc-readout");
-  const controlsMount = el("div", undefined, "calc-controls");
-  const animBarMount = el("div", undefined, "calc-anim-bar");
-  stagePane.append(canvasWrap, legendBar, controlsMount, animBarMount);
+  stagePane.append(canvasWrap, pendingOverlay, sim3DSlot, legendBar);
 
   const splitter = el("div", undefined, "calc-splitter");
   splitter.title = "Arrastra para ajustar el ancho entre la gráfica y el panel simbólico";
@@ -1182,15 +1344,117 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
 
   const sidePane = el("aside", undefined, "calc-side-card");
   const sideHeader = el("div", undefined, "calc-side-head");
-  const sideTitle = el("h4", "Desarrollo simbólico exacto", "calc-side-title");
+  const sideTitleRow = el("div", undefined, "calc-side-title-row");
+  const sideTitle = el("h4", "DESARROLLO SIMBÓLICO", "calc-side-title");
+  const sideCollapseBtn = el("button", "✕", "calc-mini-icon");
+  sideCollapseBtn.type = "button";
+  sideCollapseBtn.title = "Plegar panel simbólico";
+  sideCollapseBtn.onclick = () => { sidebarCollapsed = true; applyLayoutSplit(); };
+  sideTitleRow.append(sideTitle, sideCollapseBtn);
   const sideMeta = el("small", "", "calc-meta");
-  sideHeader.append(sideTitle, sideMeta);
+  sideHeader.append(sideTitleRow, sideMeta);
   const sideBody = el("div", undefined, "calc-steps");
-  sidePane.append(sideHeader, sideBody);
+  const sideExpandBtn = el("button", "Expandir desarrollo", "calc-expand-btn");
+  sideExpandBtn.type = "button";
+  sideExpandBtn.onclick = () => {
+    symbolicExpanded = !symbolicExpanded;
+    sideExpandBtn.textContent = symbolicExpanded ? "Contraer desarrollo" : "Expandir desarrollo";
+    updateSidebar();
+  };
+  sidePane.append(sideHeader, sideBody, sideExpandBtn);
 
   splitWrap.append(stagePane, splitter, sidePane);
-  wb.append(topbar, modeBar, splitWrap);
+
+  // ===== REGIÓN 5: BARRA INFERIOR PERSISTENTE DE CONTROLES Y SLIDERS =====
+  const bottomBar = el("section", undefined, "calc-bottom-bar");
+  bottomBar.setAttribute("aria-label", "Controles y deslizadores matemáticos");
+  const controlsMount = el("div", undefined, "calc-controls");
+  const animBarMount = el("div", undefined, "calc-anim-bar");
+  animBarMount.hidden = true;
+  bottomBar.append(controlsMount, animBarMount);
+
+  wb.append(regionTop, kpiBar, splitWrap, bottomBar);
   root.append(wb);
+
+  function syncTeachingUi(forced) {
+    const active = forced !== undefined ? Boolean(forced) : Boolean(isTeachingMode?.());
+    teachingBtn.classList.toggle("active", active);
+    teachingBtn.setAttribute("aria-pressed", String(active));
+    wb.classList.toggle("calc-teaching", active);
+    scheduleDraw();
+  }
+
+  function selectDomain(domId) {
+    const spec = CALC_DOMAINS.find((d) => d.id === domId);
+    if (!spec) return;
+    activeDomain = domId;
+    for (const [id, btn] of domainBtns.entries()) {
+      btn.classList.toggle("active", id === domId);
+    }
+    if (!spec.ready) {
+      pendingOverlay.hidden = false;
+      pendingOverlay.replaceChildren();
+      const box = el("div", undefined, "calc-pending-card");
+      box.append(
+        el("span", "MÓDULO PLANIFICADO · PENDIENTE", "calc-pending-eyebrow"),
+        el("h3", `Cálculo ${spec.label}`),
+        el("p", spec.desc),
+        (() => {
+          const back = el("button", "Volver a Cálculo Diferencial", "primary calc-btn-sm");
+          back.type = "button";
+          back.onclick = () => selectDomain("differential");
+          return back;
+        })()
+      );
+      pendingOverlay.append(box);
+      canvasWrap.hidden = true;
+      sim3DSlot.hidden = true;
+      legendBar.hidden = true;
+      return;
+    }
+    pendingOverlay.hidden = true;
+    if (domId === "sim3d") {
+      canvasWrap.hidden = true;
+      legendBar.hidden = true;
+      sim3DSlot.hidden = false;
+      kpiBar.hidden = true;
+      bottomBar.hidden = true;
+      sidebarCollapsed = true;
+      applyLayoutSplit();
+      if (onMountSim3D && !sim3DCtrl) {
+        sim3DCtrl = onMountSim3D(sim3DSlot, {
+          expr: state.expr,
+          onSetRendererSuspended,
+        });
+      } else if (!onMountSim3D && !sim3DSlot.childElementCount) {
+        // Visor 3D de respaldo usando el motor multivariable mientras se conecta el módulo 3D/gestual
+        canvasWrap.hidden = false;
+        sim3DSlot.hidden = true;
+        kpiBar.hidden = false;
+        bottomBar.hidden = false;
+        switchMode("multivariable");
+      }
+      return;
+    }
+    sim3DSlot.hidden = true;
+    canvasWrap.hidden = false;
+    legendBar.hidden = false;
+    kpiBar.hidden = false;
+    bottomBar.hidden = false;
+    if (domId === "multivariable") {
+      exprPrefix.textContent = "z(x,y) =";
+      switchMode("multivariable");
+    } else {
+      exprPrefix.textContent = "f(x) =";
+      if (state.lab_mode === "multivariable") {
+        state.expr = state.expr.includes("y") ? "x**3 - 2*x" : state.expr;
+        exprInput.value = state.expr;
+        switchMode("explore");
+      } else {
+        scheduleDraw();
+      }
+    }
+  }
 
   function applyLayoutSplit() {
     if (sidebarCollapsed) {
@@ -1200,57 +1464,113 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
     } else {
       wb.classList.remove("calc-side-collapsed");
       const pctLeft = Math.round(splitRatio * 100);
-      splitWrap.style.gridTemplateColumns = `minmax(0, ${pctLeft}%) 8px minmax(260px, ${100 - pctLeft}%)`;
+      splitWrap.style.gridTemplateColumns = `minmax(0, ${pctLeft}%) 8px minmax(240px, ${100 - pctLeft}%)`;
       toggleSideBtn.textContent = "Panel ▶";
     }
     scheduleDraw();
   }
 
-  // ===== RENDERIZADO 60 FPS DESACOPLADO =====
+  // ===== RENDERIZADO 60 FPS DESACOPLADO + TARJETAS KPI EN TIEMPO REAL =====
   function updateLiveReadout() {
     const x0 = Number(state.x0 ?? 1);
     const fFn = localEval?.ok ? (x) => localEval.evalAt(x, state.params || {}) : null;
+    const symExactMatch = payload?.numeric && Math.abs(Number(payload.numeric.x0) - x0) < 1e-6;
     if (state.lab_mode === "transformations") {
+      kpiX.lbl.textContent = "ESCALA";
+      kpiX.val.textContent = `A=${fmtNum(state.transform_A, 2)} · B=${fmtNum(state.transform_B, 2)}`;
+      kpiX.sub.textContent = "";
+      kpiFx.lbl.textContent = "TRASLACIÓN";
+      kpiFx.val.textContent = `H=${fmtNum(state.transform_H, 2)} · K=${fmtNum(state.transform_K, 2)}`;
+      kpiFx.sub.textContent = "";
+      kpiD1.lbl.textContent = "TRANSFORMACIÓN";
+      kpiD1.val.textContent = state.transform_kind || "afín";
+      kpiD1.sub.textContent = "";
+      kpiD2.lbl.textContent = "FUNCIÓN BASE";
+      kpiD2.val.textContent = state.expr;
+      kpiD2.sub.textContent = "";
+      kpiExtra.card.hidden = true;
       readoutBadge.textContent = `g(x): A=${fmtNum(state.transform_A, 2)} · B=${fmtNum(state.transform_B, 2)} · H=${fmtNum(state.transform_H, 2)} · K=${fmtNum(state.transform_K, 2)}`;
-    } else if (state.lab_mode === "limits") {
+      return;
+    }
+    if (state.lab_mode === "limits") {
       const pt = Number(state.limit_point);
-      if (Number.isFinite(pt) && fFn) {
-        const yl = fFn(pt - Math.abs(state.limit_delta_left));
-        const yr = fFn(pt + Math.abs(state.limit_delta_right));
-        readoutBadge.textContent = `x⁻=${fmtNum(pt - state.limit_delta_left, 4)}→${fmtNum(yl, 4)} | x⁺=${fmtNum(pt + state.limit_delta_right, 4)}→${fmtNum(yr, 4)}`;
-      } else {
-        readoutBadge.textContent = `Límite en x → ${state.limit_point}`;
+      const yl = Number.isFinite(pt) && fFn ? fFn(pt - Math.abs(state.limit_delta_left)) : NaN;
+      const yr = Number.isFinite(pt) && fFn ? fFn(pt + Math.abs(state.limit_delta_right)) : NaN;
+      kpiX.lbl.textContent = "PUNTO LÍMITE";
+      kpiX.val.textContent = `x → ${state.limit_point}`;
+      kpiX.sub.textContent = "";
+      kpiFx.lbl.textContent = "IZQUIERDA (x⁻)";
+      kpiFx.val.textContent = `f = ${fmtNum(yl, precision)}`;
+      kpiFx.sub.textContent = `δ⁻ = ${fmtNum(state.limit_delta_left, 4)}`;
+      kpiD1.lbl.textContent = "DERECHA (x⁺)";
+      kpiD1.val.textContent = `f = ${fmtNum(yr, precision)}`;
+      kpiD1.sub.textContent = `δ⁺ = ${fmtNum(state.limit_delta_right, 4)}`;
+      const limA = payload?.limits_lab?.analysis;
+      kpiD2.lbl.textContent = "LÍMITE BILATERAL";
+      kpiD2.val.textContent = limA?.bilateral_numeric != null ? fmtNum(Number(limA.bilateral_numeric), precision) : (limA?.continuity || "evaluando");
+      kpiD2.sub.textContent = limA?.continuity || "";
+      kpiExtra.card.hidden = !state.epsilon_delta_enabled;
+      if (state.epsilon_delta_enabled) {
+        kpiExtra.lbl.textContent = "BANDAS ε–δ";
+        kpiExtra.val.textContent = `ε=${fmtNum(state.epsilon, 3)} · δ=${fmtNum(state.delta, 3)}`;
+        kpiExtra.sub.textContent = "";
       }
-    } else if (fFn) {
-      const y0 = fFn(x0);
-      const d1 = numDeriv1(fFn, x0);
-      const d2 = numDeriv2(fFn, x0);
-      const k = Number.isFinite(d1) && Number.isFinite(d2) ? Math.abs(d2) / Math.pow(1 + d1 * d1, 1.5) : NaN;
-      let txt = `x₀=${fmtNum(x0, 3)} · f=${fmtNum(y0, 3)} · f'=${fmtNum(d1, 3)} · f''=${fmtNum(d2, 3)} · κ=${fmtNum(k, 3)}`;
-      if (state.show_secant) {
-        const h = Math.abs(state.h) < 1e-5 ? 1e-4 : state.h;
-        const mSec = (fFn(x0 + h) - y0) / h;
-        txt += ` · m_sec=${fmtNum(mSec, 4)} (h=${fmtNum(h, 4)})`;
-      }
-      readoutBadge.textContent = txt;
-    } else if (payload?.numeric) {
-      const n = payload.numeric;
-      readoutBadge.textContent = `x₀=${n.x0} · f=${n.f_x0} · f'=${n.f1_x0 ?? "n/d"}`;
+      readoutBadge.textContent = `x → ${state.limit_point} · f(x⁻)=${fmtNum(yl, precision)} · f(x⁺)=${fmtNum(yr, precision)}`;
+      return;
+    }
+
+    const y0 = symExactMatch && payload.numeric.f_x0 != null ? Number(payload.numeric.f_x0) : (fFn ? fFn(x0) : NaN);
+    const d1 = symExactMatch && payload.numeric.f1_x0 != null ? Number(payload.numeric.f1_x0) : (fFn ? numDeriv1(fFn, x0) : NaN);
+    const d2 = symExactMatch && payload.numeric.f2_x0 != null ? Number(payload.numeric.f2_x0) : (fFn ? numDeriv2(fFn, x0) : NaN);
+    const k = Number.isFinite(d1) && Number.isFinite(d2) ? Math.abs(d2) / Math.pow(1 + d1 * d1, 1.5) : NaN;
+
+    kpiX.lbl.textContent = "PUNTO ACTUAL";
+    kpiX.val.textContent = `x = ${fmtNum(x0, precision, { minFixed: 2 })}`;
+    kpiX.sub.textContent = "";
+
+    kpiFx.lbl.textContent = "VALOR";
+    kpiFx.val.textContent = `f(x) = ${fmtNum(y0, precision)}`;
+    kpiFx.sub.textContent = "";
+
+    kpiD1.lbl.textContent = "PENDIENTE";
+    kpiD1.val.textContent = `f'(x) = ${fmtNum(d1, precision)}`;
+    kpiD1.sub.textContent = Number.isFinite(d1) ? (Math.abs(d1) < 1e-4 ? "Crítico" : d1 > 0 ? "Creciente ↗" : "Decreciente ↘") : "";
+
+    kpiD2.lbl.textContent = "CONCAVIDAD";
+    kpiD2.val.textContent = `f''(x) = ${fmtNum(d2, precision)}`;
+    kpiD2.sub.textContent = Number.isFinite(d2) ? (Math.abs(d2) < 1e-4 ? "Inflexión" : d2 > 0 ? "Cóncava ↑" : "Cóncava ↓") : "";
+
+    if (state.show_secant && fFn && Number.isFinite(y0)) {
+      const h = Math.abs(state.h) < 1e-5 ? 1e-4 : state.h;
+      const mSec = (fFn(x0 + h) - y0) / h;
+      kpiExtra.card.hidden = false;
+      kpiExtra.lbl.textContent = "SECANTE";
+      kpiExtra.val.textContent = `m = ${fmtNum(mSec, precision)}`;
+      kpiExtra.sub.textContent = `h = ${fmtNum(h, 3)}`;
+      readoutBadge.textContent = `x=${fmtNum(x0, precision, { minFixed: 2 })} · m_sec=${fmtNum(mSec, precision)} (h=${fmtNum(h, 3)})`;
+    } else {
+      kpiExtra.card.hidden = false;
+      kpiExtra.lbl.textContent = "CURVATURA";
+      kpiExtra.val.textContent = `κ = ${fmtNum(k, precision)}`;
+      kpiExtra.sub.textContent = "";
+      readoutBadge.textContent = `x=${fmtNum(x0, precision, { minFixed: 2 })} · f=${fmtNum(y0, precision)} · f'=${fmtNum(d1, precision)} · f''=${fmtNum(d2, precision)}`;
     }
   }
 
   function drawNow() {
     rafPending = false;
+    if (canvasWrap.hidden) return;
     const now = performance.now();
     perf.frameTimestamps.push(now);
     while (perf.frameTimestamps.length && now - perf.frameTimestamps[0] > 1000) perf.frameTimestamps.shift();
     perf.measuredFps = perf.frameTimestamps.length;
 
+    const teaching = Boolean(isTeachingMode?.());
     let info;
     if (payload?.mode === "multivariable_3d" || state.lab_mode === "multivariable") {
       info = drawSurface3D(canvas, payload, rot3D);
     } else {
-      info = drawCanvas2D(canvas, { state, payload, localEval, auxEval, pointer, snapEnabled });
+      info = drawCanvas2D(canvas, { state, payload, localEval, auxEval, pointer, snapEnabled, precision, teaching });
     }
     lastGeom = info;
     if (info?.drawMs != null) {
@@ -1439,9 +1759,23 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
     sliderRegistry.set(key, {
       sync() {
         const v = getVal();
-        if (document.activeElement !== numInp) numInp.value = fmtNum(v, isLog ? 5 : 3);
+        if (!isLog && key === "x0") {
+          const domMin = Number(state.xmin ?? min);
+          const domMax = Number(state.xmax ?? max);
+          if (Number.isFinite(domMin) && Number.isFinite(domMax) && domMax > domMin) {
+            range.min = String(domMin);
+            range.max = String(domMax);
+          }
+        }
+        if (document.activeElement !== numInp) {
+          numInp.value = isLog ? fmtNum(v, 5) : fmtNum(v, precision, { minFixed: key === "x0" ? 2 : 0 });
+        }
         if (document.activeElement !== range) {
-          range.value = isLog ? String(Math.log10(Math.max(min, Math.abs(v)))) : String(Math.max(min, Math.min(max, v)));
+          const curMin = Number(range.min);
+          const curMax = Number(range.max);
+          range.value = isLog
+            ? String(Math.log10(Math.max(min, Math.abs(v))))
+            : String(Math.max(curMin, Math.min(curMax, v)));
         }
         if (signBtn) signBtn.textContent = v < 0 ? "− (Izq)" : "+ (Der)";
       },
@@ -1578,22 +1912,20 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
     };
 
     if (mode === "explore" || mode === "derivatives") {
-      addPill("d1", "f'(x)", () => Boolean(state.show_derivative), () => { state.show_derivative = !state.show_derivative; });
-      addPill("d2", "f''(x)", () => Boolean(state.show_second_derivative), () => { state.show_second_derivative = !state.show_second_derivative; });
       addPill("tan", "Tangente", () => Boolean(state.show_tangent), () => { state.show_tangent = !state.show_tangent; });
+      addPill("d1", "Derivada", () => Boolean(state.show_derivative), () => { state.show_derivative = !state.show_derivative; });
+      addPill("d2", "f''(x)", () => Boolean(state.show_second_derivative), () => { state.show_second_derivative = !state.show_second_derivative; });
       addPill("sec", "Secante", () => Boolean(state.show_secant), () => { state.show_secant = !state.show_secant; ensureContextualControls(); });
       addPill("crit", "Críticos", () => state.show_critical !== false, () => { state.show_critical = state.show_critical === false; });
       addPill("infl", "Inflexión", () => Boolean(state.show_inflection), () => { state.show_inflection = !state.show_inflection; });
-      addPill("inc", "Creciente", () => state.highlight_region === "increasing", () => { state.highlight_region = state.highlight_region === "increasing" ? "none" : "increasing"; });
-      addPill("dec", "Decreciente", () => state.highlight_region === "decreasing", () => { state.highlight_region = state.highlight_region === "decreasing" ? "none" : "decreasing"; });
 
       sliders.append(createMountedSlider({
-        key: "x0", label: "Punto x₀", min: state.xmin, max: state.xmax, step: 0.02,
+        key: "x0", label: "Punto de análisis", min: state.xmin, max: state.xmax, step: 0.01,
         getVal: () => state.x0, setVal: (v) => { state.x0 = v; },
       }));
       if (state.show_secant) {
         sliders.append(createMountedSlider({
-          key: "h", label: "Incremento |h| (escala log)", min: 0.0005, max: 3.0, step: 0.01,
+          key: "h", label: "Incremento |h|", min: 0.0005, max: 3.0, step: 0.01,
           getVal: () => state.h, setVal: (v) => { state.h = v; }, isLog: true, signedLog: true,
         }));
       }
@@ -1726,14 +2058,50 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
       }));
     }
 
-    controlsMount.append(toggles, sliders);
+    // Controles rápidos de Zoom y Animación siempre accesibles en la barra persistente
+    const zoomBy = (factor) => {
+      const cx = (state.xmin + state.xmax) / 2;
+      const curYmin = state.ymin ?? lastGeom?.ymin ?? -5;
+      const curYmax = state.ymax ?? lastGeom?.ymax ?? 5;
+      const cy = (curYmin + curYmax) / 2;
+      const halfX = ((state.xmax - state.xmin) / 2) * factor;
+      const halfY = ((curYmax - curYmin) / 2) * factor;
+      if (halfX * 2 > 1e-4 && halfX * 2 < 1e5) {
+        state.xmin = Number((cx - halfX).toFixed(5));
+        state.xmax = Number((cx + halfX).toFixed(5));
+        state.ymin = Number((cy - halfY).toFixed(5));
+        state.ymax = Number((cy + halfY).toFixed(5));
+        syncSliderValuesFromState();
+        scheduleDraw();
+        scheduleSymbolicSync(280);
+      }
+    };
+    const zoomInBtn = el("button", "Zoom +", "calc-pill");
+    zoomInBtn.type = "button";
+    zoomInBtn.onclick = () => zoomBy(0.76);
+    const zoomOutBtn = el("button", "Zoom −", "calc-pill");
+    zoomOutBtn.type = "button";
+    zoomOutBtn.onclick = () => zoomBy(1.32);
+    const animToggleBtn = el("button", animDrawerOpen || animator.active ? "Animación ▾" : "▶ Animar", "calc-pill" + (animDrawerOpen || animator.active ? " active" : ""));
+    animToggleBtn.type = "button";
+    animToggleBtn.dataset.pillId = "animDrawer";
+    animToggleBtn.onclick = () => {
+      animDrawerOpen = !animDrawerOpen;
+      animBarMount.hidden = !animDrawerOpen;
+      animToggleBtn.classList.toggle("active", animDrawerOpen || animator.active);
+      animToggleBtn.textContent = animDrawerOpen ? "Animación ▾" : "▶ Animar";
+      scheduleDraw();
+    };
+    toggles.append(zoomInBtn, zoomOutBtn, animToggleBtn);
+
+    controlsMount.append(sliders, toggles);
     syncToggleStates();
     buildAnimBar();
   }
 
   function syncToggleStates() {
-    for (const [mid, btn] of modeBtns.entries()) {
-      btn.classList.toggle("active", (state.lab_mode || "explore") === mid);
+    if (subModeSel && state.lab_mode && state.lab_mode !== "multivariable") {
+      subModeSel.value = state.lab_mode;
     }
     const map = {
       d1: Boolean(state.show_derivative),
@@ -1776,6 +2144,34 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
     if (!payload) return;
     sideMeta.textContent = `${payload.verification_method || "SymPy + NumPy"} · ${payload.compute_ms ?? 0} ms`;
     sideBody.replaceChildren();
+
+    const sym = payload.symbolic || {};
+    const v = state.var || "x";
+    // Bloques principales siempre claros y legibles (sin desbordar horizontalmente la aplicación)
+    if (!symbolicExpanded && state.lab_mode !== "limits" && state.lab_mode !== "transformations" && state.lab_mode !== "multivariable") {
+      const coreCards = [];
+      if (sym.expr_latex) coreCards.push({ title: "Función original", latex: `f(${v}) = ${sym.expr_latex}` });
+      if (sym.derivative_latex) coreCards.push({ title: "Primera derivada", latex: `f'(${v}) = ${sym.derivative_latex}` });
+      if (sym.second_derivative_latex) coreCards.push({ title: "Segunda derivada", latex: `f''(${v}) = ${sym.second_derivative_latex}` });
+      const tan = payload.numeric?.tangent;
+      if (state.show_tangent && tan && tan.slope != null && tan.y0 != null) {
+        const x0s = fmtNum(Number(tan.x0), precision);
+        const y0s = fmtNum(Number(tan.y0), precision);
+        const ms = fmtNum(Number(tan.slope), precision);
+        coreCards.push({ title: "Recta tangente", latex: `L(${v}) = ${y0s} + (${ms})(${v} - ${x0s})` });
+      }
+      if (coreCards.length) {
+        for (const c of coreCards) {
+          const box = el("div", undefined, "calc-step-box calc-step-compact");
+          box.append(el("div", c.title, "calc-step-title"));
+          const mathEl = el("div", undefined, "calc-step-math");
+          void renderLatexInto(mathEl, c.latex, true);
+          box.append(mathEl);
+          sideBody.append(box);
+        }
+        return;
+      }
+    }
 
     for (const step of payload.steps || []) {
       const box = el("div", undefined, "calc-step-box");
@@ -2008,12 +2404,14 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
       }
     }
 
-    // Paneo libre al arrastrar el fondo
+    // Paneo libre al arrastrar el fondo (si solo fue un clic < 5 px, selecciona el punto x0 directamente!)
     dragMode = "pan";
     isDraggingControl = true;
     dragStart = {
       x: e.clientX,
       y: e.clientY,
+      wx: pt.wx,
+      moved: false,
       xmin: state.xmin,
       xmax: state.xmax,
       ymin: state.ymin ?? g.ymin,
@@ -2051,12 +2449,15 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
       return;
     }
     if (dragMode === "pan" && dragStart && lastGeom?.W) {
+      if (Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y) >= 5) dragStart.moved = true;
+      if (!dragStart.moved) return;
       const dxWorld = ((e.clientX - dragStart.x) / lastGeom.W) * (dragStart.xmax - dragStart.xmin);
       const dyWorld = ((e.clientY - dragStart.y) / lastGeom.H) * (dragStart.ymax - dragStart.ymin);
       state.xmin = Number((dragStart.xmin - dxWorld).toFixed(4));
       state.xmax = Number((dragStart.xmax - dxWorld).toFixed(4));
       state.ymin = Number((dragStart.ymin + dyWorld).toFixed(4));
       state.ymax = Number((dragStart.ymax + dyWorld).toFixed(4));
+      syncSliderValuesFromState();
       scheduleDraw();
       return;
     }
@@ -2066,9 +2467,16 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
   const endCanvasDrag = () => {
     if (!dragMode) return;
     const was = dragMode;
+    const startSnap = dragStart;
     dragMode = null;
     dragStart = null;
     isDraggingControl = false;
+    // Si fue un clic limpio en la gráfica (sin arrastrar), seleccionar ese punto x0 de inmediato
+    if (was === "pan" && startSnap && !startSnap.moved && state.lab_mode !== "limits") {
+      state.x0 = Number(startSnap.wx.toFixed(4));
+      syncSliderValuesFromState();
+      scheduleDraw();
+    }
     if (was !== "rot3d") void syncSymbolicNow({ syncWs: true });
   };
   canvas.addEventListener("pointerup", endCanvasDrag);
@@ -2099,6 +2507,9 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
     animator.pause();
     const nextExpr = exprInput.value.trim();
     if (!nextExpr) return;
+    if (activeDomain !== "differential" && activeDomain !== "multivariable") {
+      selectDomain(nextExpr.includes("y") ? "multivariable" : "differential");
+    }
     state.expr = nextExpr;
     state.ymin = null;
     state.ymax = null;
@@ -2108,20 +2519,15 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
   };
   snapBtn.onclick = () => {
     snapEnabled = !snapEnabled;
-    snapBtn.textContent = snapEnabled ? "Ajuste: Snap ✓" : "Ajuste: Libre";
+    snapBtn.textContent = snapEnabled ? "Snap ✓" : "Snap";
     snapBtn.classList.toggle("active", snapEnabled);
     scheduleDraw();
   };
   resetViewBtn.onclick = () => {
     state.xmin = -5; state.xmax = 5; state.ymin = null; state.ymax = null;
     rot3D = { yaw: 0.72, pitch: 0.56 };
+    syncSliderValuesFromState();
     void syncSymbolicNow({ syncWs: true });
-  };
-  cleanBtn.onclick = () => {
-    cleanView = !cleanView;
-    wb.classList.toggle("calc-clean-view", cleanView);
-    cleanBtn.classList.toggle("active", cleanView);
-    scheduleDraw();
   };
   toggleSideBtn.onclick = () => {
     sidebarCollapsed = !sidebarCollapsed;
@@ -2143,24 +2549,6 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
     setTimeout(scheduleDraw, 60);
   };
   document.addEventListener("fullscreenchange", onFsChange);
-  resetAllBtn.onclick = () => {
-    animator.reset();
-    state = {
-      ...state,
-      expr: "x**2", lab_mode: "explore", x0: 1, h: 0.8, xmin: -5, xmax: 5, ymin: null, ymax: null,
-      show_derivative: true, show_second_derivative: false, show_tangent: true, show_secant: false,
-      show_critical: true, show_inflection: false, taylor_order: 0, taylor_orders: [],
-      highlight_region: "none", compare_exprs: [], mvt_interval: null, opt_interval: null,
-      transform_enabled: false, transform_kind: "affine", transform_A: 1, transform_B: 1, transform_H: 0, transform_K: 0,
-      limit_point: "0", limit_delta_left: 0.5, limit_delta_right: 0.5, epsilon_delta_enabled: false,
-      params: {},
-    };
-    exprInput.value = state.expr;
-    localEval = compileSafeEvaluator(state.expr, state.var);
-    ensureContextualControls();
-    updateLegend();
-    void syncSymbolicNow({ syncWs: true });
-  };
 
   const ro = new ResizeObserver(() => scheduleDraw());
   ro.observe(canvasWrap);
@@ -2169,10 +2557,13 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
   applyLayoutSplit();
   ensureContextualControls();
   updateLegend();
+  syncTeachingUi();
   if (payload) {
     updateSidebar();
     scheduleDraw();
     if (payload?.state?.animation?.active) {
+      animDrawerOpen = true;
+      animBarMount.hidden = false;
       animator.configure(payload.state.animation);
       animator.play();
       updateAnimBarState();
@@ -2182,16 +2573,31 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
   }
 
   return {
+    syncTeachingUi,
+    selectDomain,
+    getSim3DSlot: () => sim3DSlot,
     updatePayload(nextPayload) {
       if (!nextPayload || typeof nextPayload !== "object") return;
       payload = nextPayload;
       if (nextPayload.state) {
+        const exprChanged = nextPayload.state.expr && nextPayload.state.expr !== state.expr;
+        const prevDomain = { xmin: state.xmin, xmax: state.xmax, ymin: state.ymin, ymax: state.ymax };
         state = { ...state, ...nextPayload.state };
+        // No reiniciar zoom/escala si la expresión es la misma y el servidor no solicitó explícitamente otro dominio
+        if (!exprChanged && nextPayload.state.xmin === -5 && nextPayload.state.xmax === 5 && (prevDomain.xmin !== -5 || prevDomain.xmax !== 5)) {
+          state.xmin = prevDomain.xmin;
+          state.xmax = prevDomain.xmax;
+          state.ymin = prevDomain.ymin;
+          state.ymax = prevDomain.ymax;
+        }
         if (state.ymin == null && nextPayload.plot_data?.ymin != null) state.ymin = nextPayload.plot_data.ymin;
         if (state.ymax == null && nextPayload.plot_data?.ymax != null) state.ymax = nextPayload.plot_data.ymax;
         exprInput.value = state.expr || exprInput.value;
         localEval = compileSafeEvaluator(state.expr, state.var);
         auxEval = compileSafeEvaluator(state.transform_aux_expr, state.var);
+      }
+      if (activeDomain !== "differential" && activeDomain !== "multivariable") {
+        selectDomain(state.lab_mode === "multivariable" ? "multivariable" : "differential");
       }
       ensureContextualControls();
       syncSliderValuesFromState();
@@ -2199,6 +2605,8 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
       updateSidebar();
       scheduleDraw();
       if (nextPayload?.state?.animation?.active) {
+        animDrawerOpen = true;
+        animBarMount.hidden = false;
         animator.configure(nextPayload.state.animation);
         animator.play();
         updateAnimBarState();
@@ -2209,6 +2617,8 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
     },
     destroy() {
       animator.destroy();
+      try { sim3DCtrl?.destroy?.(); } catch {}
+      sim3DCtrl = null;
       clearTimeout(symDebounce);
       if (inflightCtrl) inflightCtrl.abort();
       ro.disconnect();

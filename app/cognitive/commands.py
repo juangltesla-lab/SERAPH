@@ -160,6 +160,26 @@ def parse_voice_command(text: str) -> dict | None:
             ),
         }
 
+    # 13. Modo docente del Laboratorio de Cálculo (clase presencial, alta legibilidad, sin monólogos)
+    if re.fullmatch(
+        r"(?:activa|activar|enciende|encender|pon|poner|abre|abrir|entra(?:\s+en)?|pasa(?:\s+a)?)\s+(?:el\s+)?modo\s+docente|modo\s+docente",
+        q,
+    ):
+        return {
+            "action": "teaching_mode",
+            "enabled": True,
+            "reply": "Modo docente activado.",
+        }
+    if re.fullmatch(
+        r"(?:desactiva|desactivar|apaga|apagar|quita|quitar|sal(?:\s+del)?|cerrar|cierra)\s+(?:el\s+)?modo\s+docente|salir\s+del\s+modo\s+docente",
+        q,
+    ):
+        return {
+            "action": "teaching_mode",
+            "enabled": False,
+            "reply": "Modo docente desactivado.",
+        }
+
     return None
 
 

@@ -85,6 +85,10 @@ export function getMode() {
   return currentMode;
 }
 
+export function setRendererSuspended(flag) {
+  if (engine?.setSuspended) engine.setSuspended(Boolean(flag));
+}
+
 export function toggleSheet(name, forceOpen) {
   const sheets = document.querySelectorAll(".sheet");
   let opened = null;

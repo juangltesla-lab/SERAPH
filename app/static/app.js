@@ -1,7 +1,7 @@
 import { notebook } from "./notebook.js";
 import { createLabController } from "./lab.js";
 import { cancelBrowserFallback, detectBrowserVoices, player, speakBrowserFallback } from "./player.js";
-import { applyAppearance, configureGraphics, getMode, setBootProgress, setExpression, setMeter, setMode, setVisualState, toggleSheet } from "./droid.js";
+import { applyAppearance, configureGraphics, getMode, setBootProgress, setExpression, setMeter, setMode, setRendererSuspended, setVisualState, toggleSheet } from "./droid.js";
 import { configureCamera } from "./camera.js";
 import { renderRichMath, renderUniversalContent } from "./markdown_math.js";
 
@@ -485,11 +485,35 @@ function report(event) {
   if (ready) socket.send(JSON.stringify({ type: "playback", gen, event }));
 }
 
+let teachingModeActive = false;
+
+function setTeachingMode(enabled, { switchToLab = true, notifyServer = true } = {}) {
+  const next = Boolean(enabled);
+  teachingModeActive = next;
+  document.body.classList.toggle("teaching-mode", next);
+  setRendererSuspended(next);
+  if (next && switchToLab) {
+    toggleSheet(null, false);
+    setMode("lab");
+    lab.openCalculus?.();
+  }
+  lab.setTeachingModeState?.(next);
+  if (notifyServer && ready && socket?.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ type: "teaching_mode", enabled: next }));
+  }
+}
+
 const lab = createLabController(el("lab-host"), {
   onBack: () => {
+    if (teachingModeActive) setTeachingMode(false, { switchToLab: false });
     lab.leaveLabView();
     setMode(book.getActiveCard() ? "pedagogy" : "entity");
   },
+  isTeachingMode: () => teachingModeActive,
+  onToggleTeachingMode: (forceVal) => {
+    setTeachingMode(forceVal !== undefined ? Boolean(forceVal) : !teachingModeActive, { switchToLab: true });
+  },
+  onSetRendererSuspended: (flag) => setRendererSuspended(Boolean(flag) || teachingModeActive),
   onReplay: async (response_id, step_id) => {
     if (!ready) return;
     await unlockAudio();
@@ -672,7 +696,14 @@ function addUserMessage(text) {
 // ---------- Comandos operativos y herramientas autónomas recibidas desde backend ----------
 async function handleUiCommand(cmd) {
   const action = cmd.action;
+  if (action === "teaching_mode") {
+    setTeachingMode(cmd.enabled !== false, { switchToLab: cmd.enabled !== false, notifyServer: false });
+    return;
+  }
   if (action === "mode") {
+    if (cmd.mode !== "lab" && teachingModeActive) {
+      setTeachingMode(false, { switchToLab: false, notifyServer: true });
+    }
     toggleSheet(null, false);
     if (cmd.mode !== "lab" && getMode() === "lab") lab.leaveLabView();
     if (cmd.mode === "lab") {

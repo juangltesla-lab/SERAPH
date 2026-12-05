@@ -764,7 +764,7 @@ const TAB_SESSION_ID = (() => {
   }
 })();
 
-export function createLabController(container, { onBack, onReplay, onNotice, onCatalogChange, onAstroLayerConfirmed, onAstroStateSync, onFluidStateSync, onCalculusStateSync } = {}) {
+export function createLabController(container, { onBack, onReplay, onNotice, onCatalogChange, onAstroLayerConfirmed, onAstroStateSync, onFluidStateSync, onCalculusStateSync, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended } = {}) {
   let activeSimulation = null;
   let currentCard = null;
   let currentFocusedEq = null;
@@ -776,7 +776,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
   let activeAbortCtrl = null;
   let liveParamValues = {};
   let liveRefs = {};
-  let activeTab = "sim"; // sim | calculus | fluids | hil | astro | web
+  let activeTab = "calculus"; // calculus | sim | fluids | hil | astro | web
   let activePlayback = null;
   let calculusPayload = null;
   let calculusCtrl = null;
@@ -2147,14 +2147,15 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       calculusCtrl = null;
     }
     container.replaceChildren();
+    container.classList.toggle("lab-host-calculus", activeTab === "calculus");
     stopPlayback();
 
-    // Encabezado del laboratorio (nunca muestra instrucciones conversacionales de estilo como tema científico)
-    const header = el("div", undefined, "lab-head");
+    // Encabezado del laboratorio (compacto; se oculta automáticamente en Modo docente para maximizar la gráfica)
+    const header = el("div", undefined, "lab-head" + (activeTab === "calculus" ? " lab-head-compact" : ""));
     const titleWrap = el("div");
     const hdrTitle =
       activeTab === "calculus"
-        ? "Motor Interactivo de Cálculo Diferencial"
+        ? "SERAPH Calculus Laboratory"
         : activeTab === "hil" ? "Banco de robótica HIL" : activeTab === "fluids"
           ? "Mecánica de Fluidos · Hidráulica 1D y Navier–Stokes 2D"
           : activeTab === "astro"
@@ -2163,14 +2164,14 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
               ? "Búsqueda Web Verificable y Navegador Controlado"
               : (activeSimulation?.title || activeScientificTopic || "Laboratorio generativo y análisis científico");
     titleWrap.append(
-      el("span", "SERAPH · LABORATORIO E INVESTIGACIÓN", "eyebrow"),
+      el("span", activeTab === "calculus" ? "SERAPH · LABORATORIO MATEMÁTICO" : "SERAPH · LABORATORIO E INVESTIGACIÓN", "eyebrow"),
       el("h2", hdrTitle)
     );
     const actions = el("div", undefined, "lab-actions");
 
-    // Pestañas integradas (Simulación | Cálculo | Fluidos | Robótica HIL | Astronomía | Web)
+    // Pestañas integradas (Cálculo | Simulación | Fluidos | Robótica HIL | Astronomía | Web)
     const tabs = el("div", undefined, "lab-tabs");
-    for (const [tid, tlabel] of [["sim", "Simulación"], ["calculus", "Cálculo"], ["fluids", "Fluidos"], ["hil", "Robótica HIL"], ["astro", "Astronomía"], ["web", "Web"]]) {
+    for (const [tid, tlabel] of [["calculus", "Cálculo"], ["sim", "Simulación"], ["fluids", "Fluidos"], ["hil", "Robótica HIL"], ["astro", "Astronomía"], ["web", "Web"]]) {
       const tb = el("button", tlabel, "lab-tab-btn" + (activeTab === tid ? " active" : ""));
       tb.type = "button";
       tb.dataset.labTab = tid;
@@ -2200,12 +2201,19 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     header.append(titleWrap, actions);
     container.append(header);
 
-    // ===== PESTAÑA CÁLCULO DIFERENCIAL INTERACTIVO (SERAPH DIFFERENTIAL CALCULUS ENGINE) =====
+    // ===== SERAPH CALCULUS LABORATORY (Diferencial, Multivariable, 3D + Módulos futuros) =====
     if (activeTab === "calculus") {
       calculusCtrl = renderCalculusWorkbench(container, {
         api,
         initialPayload: calculusPayload,
         onNotice,
+        isTeachingMode: () => Boolean(isTeachingMode?.()),
+        onToggleTeachingMode: (val) => onToggleTeachingMode?.(val),
+        onSetRendererSuspended: (flag) => onSetRendererSuspended?.(flag),
+        onBack: () => {
+          releaseHeavyResources();
+          if (onBack) onBack();
+        },
         onStateSync: (data) => {
           calculusPayload = data;
           if (onCalculusStateSync && data?.state) {
@@ -3984,6 +3992,20 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       }
       activeTab = "calculus";
       render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
+    },
+    openCalculus() {
+      if (activeTab === "calculus" && calculusCtrl && container.querySelector(".calc-workbench")) {
+        calculusCtrl.syncTeachingUi?.();
+        return;
+      }
+      activeTab = "calculus";
+      render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
+    },
+    setTeachingModeState(enabled) {
+      calculusCtrl?.syncTeachingUi?.(Boolean(enabled));
+    },
+    getCalculusCtrl() {
+      return calculusCtrl;
     },
     getCalculusStateSnapshot() {
       return calculusPayload?.state || null;

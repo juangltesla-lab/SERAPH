@@ -656,64 +656,231 @@ body[data-bg-theme="minimal"]{background:#071016!important}
 .kronox-det-btn.active{background:rgba(69,196,176,.32);border-color:#45c4b0;color:#fff}
 .kronox-det-btn.missing{opacity:.55;border-style:dashed}
 
-/* ===== SERAPH DIFFERENTIAL CALCULUS BOARD (60 FPS Interactive Scientific UI) ===== */
-.calc-workbench{display:flex;flex-direction:column;gap:.55rem;padding:.15rem 0 .7rem;background:transparent}
-.calc-workbench:fullscreen,.calc-workbench.calc-expanded{position:fixed;inset:0;z-index:120;background:var(--bg);padding:.8rem 1rem;overflow:auto;display:flex;flex-direction:column}
-.calc-topbar{display:flex;flex-wrap:wrap;gap:.45rem;align-items:center;justify-content:space-between;background:rgba(10,23,31,.88);border:1px solid rgba(125,197,189,.24);border-radius:12px;padding:.45rem .65rem}
-.calc-expr-form{display:flex;flex:1 1 320px;gap:.4rem;align-items:center;min-width:240px}
-.calc-expr-input{flex:1 1 auto;font-family:var(--mono);font-size:.93rem;background:#07131a;border-color:rgba(125,197,189,.34);color:#eef8f7;min-height:38px;padding:.42rem .7rem}
-.calc-btn-sm{min-height:38px;padding:.38rem .85rem;font-size:.84rem}
-.calc-top-tools{display:flex;flex-wrap:wrap;gap:.32rem;align-items:center}
-.calc-mode-bar{display:flex;flex-wrap:wrap;gap:.35rem;padding:.1rem 0}
-.calc-mode-btn{min-height:34px;padding:.28rem .72rem;border-radius:9px;font-size:.8rem;background:rgba(12,28,38,.78);border:1px solid rgba(125,197,189,.2);color:#b9d7dc}
-.calc-mode-btn.active{background:rgba(231,191,124,.18);border-color:var(--gold);color:#fff6e2;font-weight:600}
-.calc-split{display:grid;grid-template-columns:minmax(0,74%) 8px minmax(260px,26%);gap:0;align-items:stretch;width:100%}
+/* ===== SERAPH CALCULUS LABORATORY (Responsive Classroom 5-Region Architecture + Modo Docente) ===== */
+.lab-host.lab-host-calculus{padding:.42rem .65rem;gap:.32rem;overflow:hidden}
+.lab-head.lab-head-compact{padding-right:0;gap:.35rem;flex-shrink:0}
+.lab-head.lab-head-compact h2{font-size:.98rem;margin:0}
+.lab-head.lab-head-compact .eyebrow{display:none}
+.lab-head.lab-head-compact .lab-tab-btn{min-height:28px;padding:.18rem .58rem;font-size:.74rem}
+.lab-head.lab-head-compact .secondary{min-height:28px;padding:.18rem .6rem;font-size:.75rem}
+
+/* Ocultar esfera flotante del avatar en el Laboratorio de Cálculo y en Modo docente para que jamás tape botones ni gráficas */
+.viewport[data-mode=lab]:has(.lab-host-calculus) .entity-host,
+body.teaching-mode .entity-host{display:none!important}
+
+/* Modo docente: máxima legibilidad de aula, sin scroll vertical, sin navegación secundaria */
+body.teaching-mode{--topbar-h:38px;--dock-h:0px}
+body.teaching-mode .topbar{height:38px;padding:0 .75rem;background:rgba(5,12,17,.96)}
+body.teaching-mode .brand-tagline,
+body.teaching-mode #core-info-btn{display:none}
+body.teaching-mode .dock,
+body.teaching-mode .dock-reopen{display:none!important}
+body.teaching-mode .viewport{top:38px;bottom:4px}
+body.teaching-mode .viewport[data-mode=lab] .lab-view{inset:.25rem .45rem}
+body.teaching-mode .lab-head{display:none!important}
+body.teaching-mode .lab-host.lab-host-calculus{padding:.45rem .65rem;border-color:rgba(110,231,183,.25)}
+
+.calc-workbench{
+  flex:1 1 0;
+  min-height:0;
+  height:100%;
+  display:grid;
+  grid-template-rows:auto auto minmax(0,1fr) auto;
+  gap:.4rem;
+  overflow:hidden;
+  background:transparent;
+}
+.calc-workbench:fullscreen,.calc-workbench.calc-expanded{
+  position:fixed;inset:0;z-index:120;background:var(--bg);padding:.6rem .85rem;height:100vh;width:100vw;overflow:hidden;
+}
+
+/* Región 1: Encabezado compacto + Dominios + Entrada de función */
+.calc-region-top{display:flex;flex-direction:column;gap:.35rem;min-width:0}
+.calc-brand-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.4rem .65rem}
+.calc-brand-left{display:flex;align-items:baseline;gap:.55rem;flex-shrink:0}
+.calc-brand-mark{font:700 1.02rem var(--mono);letter-spacing:.14em;color:var(--gold)}
+.calc-brand-sub{font:500 .78rem var(--mono);letter-spacing:.1em;color:#8bb3bc}
+.calc-domain-bar{display:flex;flex-wrap:wrap;gap:.28rem;align-items:center;flex:1 1 auto}
+.calc-domain-btn{
+  display:inline-flex;align-items:center;gap:.32rem;
+  min-height:30px;padding:.2rem .66rem;border-radius:8px;
+  font-size:.78rem;font-weight:500;
+  background:rgba(10,24,33,.82);border:1px solid rgba(125,197,189,.2);color:#b9d7dc;cursor:pointer;
+  transition:border-color .15s ease,background .15s ease,color .15s ease;
+}
+.calc-domain-btn:hover{border-color:rgba(125,197,189,.5);color:#eff9f8}
+.calc-domain-btn.active{background:rgba(231,191,124,.16);border-color:var(--gold);color:#fff6e2;font-weight:600}
+.calc-domain-btn.pending{opacity:.78;border-style:dashed}
+.calc-domain-badge{font:.62rem var(--mono);text-transform:uppercase;color:#89aeb8;background:rgba(125,197,189,.1);padding:.05rem .3rem;border-radius:999px}
+.calc-brand-right{display:flex;align-items:center;gap:.35rem;flex-shrink:0}
+.calc-teaching-btn{
+  display:inline-flex;align-items:center;gap:.4rem;
+  min-height:30px;padding:.2rem .72rem;border-radius:999px;
+  font-size:.78rem;font-weight:600;
+  background:rgba(12,28,36,.88);border:1px solid rgba(110,231,183,.34);color:#c7ece0;cursor:pointer;
+}
+.calc-teaching-btn .dot{width:8px;height:8px;border-radius:50%;background:#6b8a91;display:inline-block}
+.calc-teaching-btn.active{background:rgba(52,211,153,.18);border-color:#4ade80;color:#eafff6;box-shadow:0 0 12px rgba(74,222,128,.2)}
+.calc-teaching-btn.active .dot{background:#4ade80;box-shadow:0 0 7px #4ade80}
+.calc-exit-teaching-btn{display:none}
+body.teaching-mode .calc-exit-teaching-btn{display:inline-flex}
+.calc-prec-select{min-height:30px;padding:.15rem .42rem;font-size:.74rem}
+
+.calc-topbar{
+  display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;justify-content:space-between;
+  background:rgba(9,22,30,.9);border:1px solid rgba(125,197,189,.24);border-radius:10px;padding:.32rem .5rem;
+}
+.calc-expr-form{display:flex;flex:1 1 320px;gap:.38rem;align-items:center;min-width:220px}
+.calc-expr-prefix{font:600 .88rem var(--mono);color:var(--aqua);white-space:nowrap;padding-left:.2rem}
+.calc-expr-input{
+  flex:1 1 auto;font-family:var(--mono);font-size:.92rem;
+  background:#061118;border:1px solid rgba(125,197,189,.32);border-radius:8px;
+  color:#eef9f8;min-height:34px;padding:.28rem .65rem;min-width:0;
+}
+.calc-btn-sm{min-height:34px;padding:.28rem .82rem;font-size:.82rem;white-space:nowrap}
+.calc-top-tools{display:flex;flex-wrap:wrap;gap:.28rem;align-items:center}
+.calc-submode-select{min-height:32px;font-size:.76rem}
+
+/* Región 2: Tarjetas KPI numéricas en tiempo real */
+.calc-kpi-bar{
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(145px,1fr));
+  gap:.38rem;
+  min-width:0;
+}
+.calc-kpi-card{
+  background:rgba(8,21,29,.92);
+  border:1px solid rgba(125,197,189,.22);
+  border-radius:10px;
+  padding:.35rem .65rem;
+  display:flex;flex-direction:column;gap:.08rem;min-width:0;
+}
+.calc-kpi-card.kpi-cyan{border-color:rgba(94,234,212,.32)}
+.calc-kpi-card.kpi-gold{border-color:rgba(231,191,124,.32)}
+.calc-kpi-card.kpi-violet{border-color:rgba(192,132,252,.32)}
+.calc-kpi-lbl{font:600 .64rem var(--mono);letter-spacing:.08em;text-transform:uppercase;color:#8cb0ba}
+.calc-kpi-val{font:700 clamp(.92rem,1.4vw,1.12rem) var(--mono);color:#eef9f8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.calc-kpi-card.kpi-cyan .calc-kpi-val{color:#7cf0de}
+.calc-kpi-card.kpi-gold .calc-kpi-val{color:var(--gold)}
+.calc-kpi-card.kpi-violet .calc-kpi-val{color:#d8b4fe}
+.calc-kpi-sub{font:.68rem var(--mono);color:#8eb2bc;min-height:.85em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body.teaching-mode .calc-kpi-card{padding:.44rem .75rem}
+body.teaching-mode .calc-kpi-val{font-size:clamp(1.06rem,1.6vw,1.28rem)}
+
+/* Región 3 + 4: Área gráfica central + Panel simbólico plegable y redimensionable */
+.calc-split{
+  display:grid;
+  grid-template-columns:minmax(0,72%) 8px minmax(240px,28%);
+  gap:0;
+  align-items:stretch;
+  width:100%;
+  height:100%;
+  min-height:0;
+  overflow:hidden;
+}
 .calc-splitter{cursor:col-resize;position:relative;display:flex;align-items:center;justify-content:center;user-select:none;touch-action:none}
-.calc-splitter::after{content:"";width:3px;height:46px;border-radius:999px;background:rgba(125,197,189,.32);transition:background .15s ease,height .15s ease}
+.calc-splitter::after{content:"";width:3px;height:44px;border-radius:999px;background:rgba(125,197,189,.32);transition:background .15s ease,height .15s ease}
 .calc-splitter:hover::after{background:var(--gold);height:72px}
 .calc-side-collapsed .calc-side-card,.calc-side-collapsed .calc-splitter{display:none}
-.calc-clean-view .calc-controls,.calc-clean-view .calc-anim-bar,.calc-clean-view .calc-mode-bar{display:none}
-@media (max-width:980px){.calc-split{grid-template-columns:1fr!important;gap:.7rem}.calc-splitter{display:none}}
-.calc-stage-card{display:flex;flex-direction:column;gap:.55rem;background:rgba(8,19,26,.92);border:1px solid rgba(125,197,189,.24);border-radius:14px;padding:.65rem;min-width:0}
-.calc-canvas-wrap{position:relative;width:100%;height:clamp(460px,58vh,740px);min-height:380px}
-.calc-clean-view .calc-canvas-wrap{height:clamp(540px,72vh,840px)}
-.calc-workbench:fullscreen .calc-canvas-wrap,.calc-workbench.calc-expanded .calc-canvas-wrap{height:calc(100vh - 265px);min-height:460px}
-.calc-workbench:fullscreen.calc-clean-view .calc-canvas-wrap,.calc-workbench.calc-expanded.calc-clean-view .calc-canvas-wrap{height:calc(100vh - 135px)}
-.calc-canvas{width:100%;height:100%;display:block;border-radius:11px;border:1px solid rgba(125,197,189,.22);background:#061016;cursor:crosshair;touch-action:none}
-.calc-legend{display:flex;flex-wrap:wrap;align-items:center;gap:.42rem .75rem;font-size:.78rem;color:#c2dde0}
-.calc-chip{display:inline-flex;align-items:center;gap:.35rem}
-.calc-chip i{display:inline-block;width:10px;height:10px;border-radius:999px}
-.calc-readout{margin-left:auto;font-family:var(--mono);font-size:.77rem;color:var(--gold);background:rgba(231,191,124,.1);border:1px solid rgba(231,191,124,.28);padding:.2rem .55rem;border-radius:999px}
-.calc-controls{display:flex;flex-direction:column;gap:.55rem;border-top:1px solid rgba(125,197,189,.14);padding-top:.55rem}
-.calc-toggles{display:flex;flex-wrap:wrap;gap:.36rem;align-items:center}
-.calc-inline-form{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.35rem}
-.calc-aux-input{width:220px;min-height:34px;padding:.24rem .5rem;font-family:var(--mono);font-size:.8rem}
-.calc-pill{min-height:32px;padding:.24rem .62rem;border-radius:999px;font-size:.78rem;background:rgba(15,34,44,.84);border:1px solid rgba(125,197,189,.24);color:#cbe5e8}
-.calc-pill.active{background:rgba(103,232,249,.19);border-color:#67e8f9;color:#ffffff}
-.calc-sliders{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:.65rem}
-.calc-slider{display:flex;flex-direction:column;gap:.34rem;background:rgba(9,22,30,.82);border:1px solid rgba(125,197,189,.2);border-radius:10px;padding:.52rem .72rem;font-size:.79rem;color:#c4dfe2}
-.calc-slider-head{display:flex;justify-content:space-between;align-items:center;gap:.45rem}
-.calc-slider-lbl{font-weight:500;color:#d6ecee}
-.calc-slider-numgroup{display:inline-flex;align-items:center;gap:.32rem}
-.calc-num-input{width:78px;min-height:28px;padding:.18rem .4rem;font-family:var(--mono);font-size:.78rem;text-align:right;background:#07131a;border:1px solid rgba(125,197,189,.32);border-radius:6px;color:var(--gold)}
-.calc-sign-btn{min-height:28px;padding:.15rem .45rem;font-size:.74rem;border-radius:6px;background:rgba(251,146,60,.16);border:1px solid rgba(251,146,60,.45);color:#ffd8b5}
-.calc-range{width:100%;height:26px;margin:0;cursor:pointer;accent-color:var(--gold);touch-action:none}
-.calc-anim-bar{border-top:1px solid rgba(125,197,189,.12);padding-top:.45rem}
-.calc-anim-row{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem}
-.calc-anim-lbl{font-size:.76rem;color:#9bc0c7;font-weight:500}
-.calc-select-sm{width:auto;min-height:32px;padding:.22rem .5rem;font-size:.78rem;background:#091720;border:1px solid rgba(125,197,189,.28);border-radius:8px;color:#e5f4f5}
-.calc-anim-progress{flex:1 1 130px;min-width:110px;height:22px;accent-color:#67e8f9}
-.calc-side-card{display:flex;flex-direction:column;gap:.5rem;background:rgba(8,19,26,.9);border:1px solid rgba(125,197,189,.24);border-radius:14px;padding:.72rem .8rem;max-height:clamp(600px,78vh,900px);overflow-y:auto;min-width:0}
-.calc-side-head{display:flex;flex-direction:column;gap:.18rem;border-bottom:1px solid rgba(125,197,189,.14);padding-bottom:.4rem}
-.calc-side-title{font-size:.84rem;letter-spacing:.06em;text-transform:uppercase;color:var(--gold);font-weight:600}
-.calc-meta{font-family:var(--mono);font-size:.72rem;color:#8cb3bc;line-height:1.35}
-.calc-steps{display:flex;flex-direction:column;gap:.5rem}
-.calc-step-box{background:rgba(12,27,37,.78);border:1px solid rgba(125,197,189,.18);border-radius:10px;padding:.52rem .65rem;display:flex;flex-direction:column;gap:.28rem}
-.calc-step-title{font-size:.77rem;font-weight:600;color:#8ad8cc;letter-spacing:.02em}
-.calc-step-math{overflow-x:auto;overflow-y:hidden;padding:.32rem 0;color:#f1f7f6;font-size:.94rem;line-height:1.4}
-.calc-step-exp{font-size:.78rem;color:#b8d2d8;line-height:1.42}
-.calc-mini-table{width:100%;border-collapse:collapse;font-family:var(--mono);font-size:.74rem;margin-top:.2rem}
-.calc-mini-table th,.calc-mini-table td{padding:.24rem .38rem;border-bottom:1px solid rgba(125,197,189,.12);text-align:right;color:#d6ecee}
+@media (max-width:920px){
+  .calc-split{grid-template-columns:1fr!important;grid-template-rows:minmax(220px,1fr) auto;gap:.45rem}
+  .calc-splitter{display:none}
+  .calc-side-card{max-height:210px}
+}
+
+.calc-stage-card{
+  display:flex;flex-direction:column;gap:.28rem;
+  background:rgba(7,18,25,.94);border:1px solid rgba(125,197,189,.24);border-radius:12px;
+  padding:.42rem;min-width:0;min-height:0;height:100%;overflow:hidden;
+}
+.calc-canvas-wrap{position:relative;flex:1 1 0;width:100%;min-height:160px;overflow:hidden}
+.calc-canvas{width:100%;height:100%;display:block;border-radius:9px;border:1px solid rgba(125,197,189,.22);background:#061017;cursor:crosshair;touch-action:none}
+.calc-pending-overlay{flex:1 1 0;display:grid;place-items:center;padding:1rem;min-height:180px}
+.calc-pending-card{max-width:480px;text-align:center;background:rgba(10,25,34,.92);border:1px dashed rgba(231,191,124,.45);border-radius:14px;padding:1.2rem 1.4rem;display:flex;flex-direction:column;align-items:center;gap:.55rem}
+.calc-pending-eyebrow{font:600 .7rem var(--mono);letter-spacing:.1em;color:var(--gold)}
+.calc-pending-card h3{margin:0;color:#eff9f8;font-size:1.12rem}
+.calc-pending-card p{margin:0;font-size:.86rem;color:#b2cfd6;line-height:1.45}
+.calc-sim3d-slot{flex:1 1 0;min-height:0;width:100%;height:100%;display:flex;flex-direction:column;overflow:hidden}
+.calc-legend{display:flex;flex-wrap:wrap;align-items:center;gap:.25rem .65rem;font-size:.73rem;color:#c2dde0;flex-shrink:0}
+.calc-chip{display:inline-flex;align-items:center;gap:.3rem}
+.calc-chip i{display:inline-block;width:9px;height:9px;border-radius:999px}
+.calc-readout{margin-left:auto;font-family:var(--mono);font-size:.72rem;color:var(--gold);background:rgba(231,191,124,.09);border:1px solid rgba(231,191,124,.25);padding:.12rem .48rem;border-radius:999px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+
+/* Panel simbólico lateral */
+.calc-side-card{
+  display:flex;flex-direction:column;gap:.42rem;
+  background:rgba(8,20,28,.94);border:1px solid rgba(125,197,189,.24);border-radius:12px;
+  padding:.55rem .68rem;height:100%;min-height:0;min-width:0;overflow:hidden;
+}
+.calc-side-head{display:flex;flex-direction:column;gap:.12rem;border-bottom:1px solid rgba(125,197,189,.15);padding-bottom:.32rem;flex-shrink:0}
+.calc-side-title-row{display:flex;align-items:center;justify-content:space-between;gap:.4rem}
+.calc-side-title{font-size:.79rem;letter-spacing:.08em;text-transform:uppercase;color:var(--gold);font-weight:700;margin:0}
+.calc-mini-icon{min-height:24px;min-width:24px;padding:0 .35rem;border-radius:6px;background:transparent;border:1px solid rgba(125,197,189,.25);color:#9cc2ca;font-size:.72rem;cursor:pointer}
+.calc-mini-icon:hover{border-color:var(--gold);color:var(--gold)}
+.calc-meta{font-family:var(--mono);font-size:.68rem;color:#8cb3bc;line-height:1.3}
+.calc-steps{flex:1 1 0;min-height:0;display:flex;flex-direction:column;gap:.4rem;overflow-y:auto;overflow-x:hidden;padding-right:.12rem}
+.calc-step-box{background:rgba(11,26,36,.82);border:1px solid rgba(125,197,189,.18);border-radius:9px;padding:.45rem .58rem;display:flex;flex-direction:column;gap:.2rem;min-width:0;flex-shrink:0}
+.calc-step-compact .calc-step-math{text-align:center;font-size:1.02rem}
+body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
+.calc-step-title{font-size:.74rem;font-weight:600;color:#8ad8cc;letter-spacing:.02em}
+.calc-step-math{overflow-x:auto;overflow-y:hidden;max-width:100%;padding:.24rem 0;color:#f1f7f6;font-size:.94rem;line-height:1.4}
+.calc-step-exp{font-size:.76rem;color:#b8d2d8;line-height:1.38;margin:0}
+.calc-expand-btn{
+  flex-shrink:0;width:100%;min-height:32px;padding:.26rem .6rem;border-radius:8px;
+  font-size:.78rem;font-weight:500;background:rgba(16,38,48,.9);border:1px solid rgba(125,197,189,.32);color:#d9f1ee;cursor:pointer;
+}
+.calc-expand-btn:hover{border-color:var(--gold);color:var(--gold)}
+.calc-mini-table{width:100%;border-collapse:collapse;font-family:var(--mono);font-size:.72rem;margin-top:.15rem}
+.calc-mini-table th,.calc-mini-table td{padding:.2rem .34rem;border-bottom:1px solid rgba(125,197,189,.12);text-align:right;color:#d6ecee}
 .calc-mini-table th{color:var(--gold);font-weight:600}
+
+/* Región 5: Barra inferior persistente de sliders y controles rápidos */
+.calc-bottom-bar{
+  background:rgba(8,21,29,.95);
+  border:1px solid rgba(125,197,189,.26);
+  border-radius:11px;
+  padding:.38rem .58rem;
+  display:flex;flex-direction:column;gap:.34rem;
+  flex-shrink:0;min-width:0;
+}
+.calc-controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.42rem .7rem;min-width:0}
+.calc-sliders{display:flex;flex:1 1 280px;flex-wrap:wrap;gap:.45rem;align-items:center;min-width:220px}
+.calc-slider{
+  flex:1 1 240px;display:flex;flex-direction:column;gap:.16rem;
+  background:rgba(6,16,23,.82);border:1px solid rgba(125,197,189,.2);border-radius:8px;
+  padding:.26rem .55rem;font-size:.76rem;color:#c4dfe2;min-width:200px;
+}
+.calc-slider-head{display:flex;justify-content:space-between;align-items:center;gap:.4rem}
+.calc-slider-lbl{font-weight:600;color:#d6ecee;font-size:.75rem}
+.calc-slider-numgroup{display:inline-flex;align-items:center;gap:.28rem}
+.calc-num-input{width:76px;min-height:26px;padding:.12rem .38rem;font-family:var(--mono);font-size:.8rem;font-weight:600;text-align:right;background:#07131a;border:1px solid rgba(125,197,189,.35);border-radius:6px;color:var(--gold)}
+.calc-sign-btn{min-height:26px;padding:.12rem .4rem;font-size:.72rem;border-radius:6px;background:rgba(251,146,60,.16);border:1px solid rgba(251,146,60,.45);color:#ffd8b5}
+.calc-range{width:100%;height:20px;margin:0;cursor:pointer;accent-color:var(--gold);touch-action:none}
+.calc-toggles{display:flex;flex-wrap:wrap;gap:.28rem;align-items:center}
+.calc-inline-form{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.3rem}
+.calc-aux-input{width:190px;min-height:30px;padding:.2rem .45rem;font-family:var(--mono);font-size:.78rem}
+.calc-pill{min-height:30px;padding:.2rem .58rem;border-radius:8px;font-size:.76rem;font-weight:500;background:rgba(14,32,42,.88);border:1px solid rgba(125,197,189,.24);color:#cbe5e8;cursor:pointer;white-space:nowrap}
+.calc-pill:hover{border-color:rgba(125,197,189,.55);color:#fff}
+.calc-pill.active{background:rgba(74,222,128,.16);border-color:#4ade80;color:#effef6}
+.calc-anim-bar{border-top:1px solid rgba(125,197,189,.14);padding-top:.32rem}
+.calc-anim-row{display:flex;flex-wrap:wrap;align-items:center;gap:.34rem}
+.calc-anim-lbl{font-size:.74rem;color:#9bc0c7;font-weight:500}
+.calc-select-sm{width:auto;min-height:30px;padding:.16rem .46rem;font-size:.76rem;background:#08161f;border:1px solid rgba(125,197,189,.28);border-radius:7px;color:#e5f4f5}
+.calc-anim-progress{flex:1 1 110px;min-width:95px;height:20px;accent-color:#67e8f9}
+
+/* Ajuste extra para pantallas de baja altura útil (1280×720 / 1366×768 en navegador) */
+@media (max-height: 760px) {
+  .calc-workbench{gap:.28rem}
+  .calc-brand-bar{gap:.25rem .45rem}
+  .calc-domain-btn{min-height:26px;padding:.14rem .52rem;font-size:.74rem}
+  .calc-topbar{padding:.24rem .42rem}
+  .calc-expr-input,.calc-btn-sm{min-height:30px;font-size:.84rem}
+  .calc-kpi-card{padding:.26rem .52rem}
+  .calc-kpi-sub{display:none}
+  .calc-bottom-bar{padding:.28rem .48rem}
+  .calc-slider{padding:.18rem .46rem}
+  .calc-pill{min-height:27px;padding:.14rem .48rem;font-size:.73rem}
+}
+
 .md-link{color:#7de2d1;text-decoration:underline;text-underline-offset:2px}
 .md-link:hover{color:#a8f3e5}

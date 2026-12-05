@@ -239,6 +239,7 @@ class Session:
         self.fluid_current_2d: dict | None = None
         self.calculus_state = None
         self.calculus_payload: dict | None = None
+        self.teaching_mode: bool = False
         self.privacy_local_only: bool = False
         self.played_segments: list[str] = []
         self._audio_emitted_in_turn: bool = False
@@ -820,6 +821,10 @@ class Session:
                 await self.send("ui_command", action="focus_step", card_id=self.last_card["id"], step_index=idx)
             else:
                 reply = "Todavía no hay una ecuación en pantalla."
+
+        elif action == "teaching_mode":
+            self.teaching_mode = bool(cmd.get("enabled", True))
+            await self.send("ui_command", action="teaching_mode", enabled=self.teaching_mode)
 
         elif action == "voice_test":
             disp_md = str(cmd.get("display_text") or reply).strip()
@@ -1479,6 +1484,12 @@ class Session:
                 calc_ctx_block = self.build_calculus_prompt_context(text)
                 if calc_ctx_block:
                     llm_question = f"{llm_question}\n\n{calc_ctx_block}"
+                if self.teaching_mode:
+                    llm_question = (
+                        f"{llm_question}\n\n"
+                        "[Modo docente activo en clase presencial: responde de forma ultra directa, clara y breve "
+                        "(1 a 3 frases clave); evita monólogos no solicitados.]"
+                    )
 
                 # Construcción paralela de simulación si ya es deterministamente inferible (Sección 12)
                 parallel_lab_task: asyncio.Task | None = None
@@ -2352,6 +2363,9 @@ class Session:
         if op == "calculus_state_sync":
             state_payload = msg.get("state") if isinstance(msg.get("state"), dict) else {k: v for k, v in msg.items() if k != "type"}
             self.update_calculus_state(state_payload)
+            return
+        if op == "teaching_mode":
+            self.teaching_mode = msg.get("enabled") is True
             return
         if op == "astro_layer_confirmed":
             # Confirmación visual de bucle cerrado desde el navegador (Aladin Lite FITS/WCS renderizado)

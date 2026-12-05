@@ -802,9 +802,11 @@ export function mountOphanim(canvas, readVisualState, readMeter, options = {}) {
     }
   }
 
+  let manualSuspended = false;
+
   function tick(now) {
     scheduled = 0;
-    if (failed || document.hidden || !visible) return;
+    if (failed || document.hidden || !visible || manualSuspended) return;
     const cadence = reduced.matches ? 55 : activeProfile.cadenceMs;
     if (now - last >= cadence - 2) {
       const before = performance.now();
@@ -834,7 +836,7 @@ export function mountOphanim(canvas, readVisualState, readMeter, options = {}) {
   }
 
   function start() {
-    if (!scheduled && !failed && !document.hidden && visible) {
+    if (!scheduled && !failed && !document.hidden && visible && !manualSuspended) {
       scheduled = requestAnimationFrame(tick);
     }
   }
@@ -921,6 +923,15 @@ export function mountOphanim(canvas, readVisualState, readMeter, options = {}) {
       blinkCount++;
     },
     resize,
+    setSuspended(flag) {
+      manualSuspended = Boolean(flag);
+      if (manualSuspended && scheduled) {
+        cancelAnimationFrame(scheduled);
+        scheduled = 0;
+      } else if (!manualSuspended) {
+        start();
+      }
+    },
     snapshot() {
       return {
         framesRendered,
