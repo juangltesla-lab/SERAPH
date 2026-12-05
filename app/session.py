@@ -55,6 +55,7 @@ from .cognitive.fast_router import (
     spot_fast_command_vosk,
 )
 from .cognitive.math_repr import represent
+from .cognitive.math_scene_dsl import compose_dsl_from_prompt
 from .cognitive.math_studio import math_scene_registry
 from .cognitive.pedagogy import classify_pedagogy
 from .cognitive.sipe import process_tool_result
@@ -247,6 +248,8 @@ class Session:
         self.calculus_state = None
         self.calculus_payload: dict | None = None
         self.math_studio_scene: dict | None = None
+        self.studio_lifecycle_log: list[dict] = []
+        self._pending_visible_events: dict[str, asyncio.Future] = {}
         self.teaching_mode: bool = False
         self.silence_timeout_secs: float = DEFAULT_SILENCE_SECS
         self._pending_acks: dict[str, asyncio.Future] = {}
@@ -637,6 +640,7 @@ class Session:
                 "highlight_code_lines": item.get("highlight_code_lines") or [],
                 "lab_focus": item.get("lab_focus") or "",
                 "expression_cue": item.get("expression_cue") or None,
+                "narration_sync": item.get("narration_sync") or None,
             }
 
             try:
@@ -778,6 +782,82 @@ class Session:
         finally:
             self._pending_acks.pop(ack_id, None)
 
+    async def _wait_scene_visible(self, req_id: str, *, timeout_s: float = 1.8) -> tuple[bool, float, dict]:
+        """Espera confirmación real SCENE_VISIBLE del navegador para un request_id concreto."""
+        fut = self._pending_visible_events.get(req_id)
+        if fut is None:
+            return True, 0.0, {}
+        t0 = time.perf_counter()
+        try:
+            ev = await asyncio.wait_for(fut, timeout=timeout_s)
+            ms = (time.perf_counter() - t0) * 1000.0
+            ok = isinstance(ev, dict) and ev.get("stage") == "SCENE_VISIBLE"
+            return ok, ms, ev if isinstance(ev, dict) else {}
+        except asyncio.TimeoutError:
+            return False, (time.perf_counter() - t0) * 1000.0, {"stage": "TIMEOUT"}
+        finally:
+            self._pending_visible_events.pop(req_id, None)
+
+    async def _run_synced_narration(self, scene: dict, *, speak: bool, from_time: float = 0.0) -> None:
+        """Ejecuta narración audiovisual sincronizada segmento por segmento sobre la línea de tiempo continua."""
+        if not isinstance(scene, dict):
+            return
+        segs = list(scene.get("narration_segments") or [])
+        if not segs:
+            # Respaldo desde markers pedagógicos
+            markers = scene.get("markers") or []
+            dur = float(scene.get("duration") or 5.0)
+            for idx, m in enumerate(markers):
+                t0 = float(m.get("t", 0.0))
+                t1 = float(markers[idx + 1].get("t", dur)) if idx + 1 < len(markers) else dur
+                txt = str(m.get("brief") or m.get("label") or "").strip()
+                if txt:
+                    segs.append({"id": f"m-{idx+1}", "t_start": t0, "t_end": t1, "text": txt})
+        segs = [s for s in segs if float(s.get("t_end", 0.0)) > from_time - 0.05]
+        if not segs:
+            return
+
+        scene_id = str(scene.get("scene_id") or "")
+        await self.send(
+            "ui_command",
+            action="math_studio_narrate_sync",
+            phase="prepare",
+            scene_id=scene_id,
+            t_start=float(segs[0].get("t_start", 0.0)),
+            segments=segs,
+        )
+
+        if not speak:
+            # Modo solo texto: reproducir línea de tiempo continua y mostrar resumen de narración
+            await self.send("ui_command", action="math_studio_timeline", command="play")
+            full_text = " ".join(str(s.get("text") or "").strip() for s in segs if s.get("text"))
+            if full_text:
+                await self.send("subtitle", text=full_text)
+            return
+
+        queue: asyncio.Queue = asyncio.Queue()
+        for idx, seg in enumerate(segs):
+            txt = str(seg.get("text") or "").strip()
+            if not txt:
+                continue
+            queue.put_nowait(
+                {
+                    "id": f"{self.turn}-nar-{idx + 1}",
+                    "step_id": str(seg.get("id") or f"nar-{idx + 1}"),
+                    "spoken": txt,
+                    "brief": txt,
+                    "warning": "",
+                    "narration_sync": {
+                        "id": str(seg.get("id") or f"nar-{idx + 1}"),
+                        "scene_id": scene_id,
+                        "t_start": float(seg.get("t_start", 0.0)),
+                        "t_end": float(seg.get("t_end", 1.5)),
+                    },
+                }
+            )
+        queue.put_nowait(None)
+        await self.speak_steps(queue, self.turn, False)
+
     async def execute_fast_command(self, cmd: dict, text: str, speak: bool, marks: dict[str, float]) -> bool:
         """Ejecuta comandos deterministas del FastCommandRouter sin LLM y confirma solo tras ACK del frontend."""
         action = str(cmd.get("action") or "")
@@ -820,14 +900,85 @@ class Session:
             except Exception:
                 return False
 
+        elif action == "open_dsl_scene":
+            payload = cmd.get("scene")
+            if not isinstance(payload, dict) or not payload.get("ok"):
+                return False
+            req_id = f"dsl-{uuid4().hex[:10]}"
+            payload = dict(payload, request_id=req_id)
+            self.math_studio_scene = payload
+            loop = asyncio.get_running_loop()
+            self._pending_visible_events[req_id] = loop.create_future()
+            wants_narrate = bool(cmd.get("narrate_after"))
+            ui_payload = {
+                "action": "math_studio_open",
+                "payload": payload,
+                "request_id": req_id,
+                "open_lab": True,
+                "preserve_time": False,
+                "morph": False,
+                "auto_play": not wants_narrate,
+            }
+
+        elif action == "mutate_dsl_scene":
+            payload = cmd.get("scene")
+            if not isinstance(payload, dict) or not payload.get("ok"):
+                return False
+            req_id = f"mut-{uuid4().hex[:10]}"
+            payload = dict(payload, request_id=req_id)
+            self.math_studio_scene = payload
+            loop = asyncio.get_running_loop()
+            self._pending_visible_events[req_id] = loop.create_future()
+            ui_payload = {
+                "action": "math_studio_open",
+                "payload": payload,
+                "request_id": req_id,
+                "open_lab": True,
+                "preserve_time": bool(cmd.get("preserve_time", True)),
+                "morph": bool(cmd.get("morph", True)),
+                "seek_to_new_action": bool(cmd.get("seek_to_new_action", False)),
+                "auto_play": True,
+            }
+
+        elif action == "math_studio_timeline":
+            req_id = f"tl-{uuid4().hex[:10]}"
+            ui_payload = {
+                "action": "math_studio_timeline",
+                "request_id": req_id,
+                **{k: v for k, v in cmd.items() if k not in {"action", "reply", "intent_class", "requires_ack", "silent"}},
+            }
+
+        elif action == "narrate_active_scene":
+            if not self.math_studio_scene:
+                return False
+            marks["tool_exec_ms"] = (time.perf_counter() - t_tool0) * 1000.0
+            await self._run_synced_narration(self.math_studio_scene, speak=speak)
+            total_ms = (time.perf_counter() - self.started) * 1000.0
+            marks["total_turn_ms"] = total_ms
+            record_turn_pipeline(
+                self.turn,
+                route="fast_command",
+                intent_class=intent_class,
+                stages_ms=marks,
+                total_ms=total_ms,
+                detail="narrate_active_scene",
+            )
+            await self.emit_state("listo")
+            await self.send("done")
+            return True
+
         elif action == "open_math_scene":
             scene_id = str(cmd.get("scene_id") or "")
             params = cmd.get("parameters") if isinstance(cmd.get("parameters"), dict) else {}
             payload = await asyncio.to_thread(math_scene_registry.build_scene, scene_id, params, step=0)
             if not payload.get("ok"):
                 return False
+            req_id = f"ms-{uuid4().hex[:10]}"
+            payload = dict(payload, request_id=req_id)
             self.math_studio_scene = payload
-            ui_payload = {"action": "math_studio_open", "payload": payload, "open_lab": True}
+            loop = asyncio.get_running_loop()
+            self._pending_visible_events[req_id] = loop.create_future()
+            ui_payload = {"action": "math_studio_open", "payload": payload, "request_id": req_id, "open_lab": True}
 
         elif action == "studio_or_card_step":
             delta = int(cmd.get("delta", 1))
@@ -894,10 +1045,16 @@ class Session:
         ack_detail = ""
         if ui_payload is not None:
             if cmd.get("requires_ack", True):
-                ack_timeout = 14.0 if action == "astro_analyze_pointer" else (4.0 if action == "astro_fast_goto" else 1.4)
+                ack_timeout = 14.0 if action == "astro_analyze_pointer" else (4.0 if action == "astro_fast_goto" else 1.8)
                 ack_ok, ack_ms, ack_detail = await self.send_ui_with_ack(ui_payload, timeout_s=ack_timeout)
                 marks["frontend_ack_ms"] = ack_ms
                 record(self.turn, "frontend_ack", ack_ms, "ok" if ack_ok else "timeout", f"{action}:{ack_detail}")
+                if action in {"open_dsl_scene", "mutate_dsl_scene", "open_math_scene"} and ui_payload.get("request_id"):
+                    vis_ok, vis_ms, vis_ev = await self._wait_scene_visible(str(ui_payload["request_id"]), timeout_s=1.8)
+                    marks["scene_visible_ms"] = vis_ms
+                    record(self.turn, "scene_visible_wait", vis_ms, "ok" if vis_ok else "timeout", str(vis_ev.get("stage") or ""))
+                    if not vis_ok and not ack_ok:
+                        ack_ok = False
                 if action == "astro_analyze_pointer" and ack_ok and ack_detail:
                     reply = ack_detail
                 elif action == "astro_fast_goto" and ack_ok and ack_detail:
@@ -910,7 +1067,9 @@ class Session:
         if not ack_ok and ack_detail == "error":
             reply = "No se pudo confirmar la acción en pantalla."
 
-        if reply:
+        if action == "open_dsl_scene" and cmd.get("narrate_after") and self.math_studio_scene and not cmd.get("silent"):
+            await self._run_synced_narration(self.math_studio_scene, speak=speak)
+        elif reply and not cmd.get("silent"):
             clean_reply, _ = validate_speech_text(reply)
             await self.send("subtitle", text=clean_reply)
             if speak and clean_reply:
@@ -1442,7 +1601,7 @@ class Session:
                 await self.send("transcript", text=text)
 
             t_int0 = time.perf_counter()
-            fast_cmd = fast_command_router.route(text)
+            fast_cmd = fast_command_router.route(text, active_scene=self.math_studio_scene)
             edu_mode_now = getattr(education_manager.mode, "value", "") if hasattr(education_manager, "mode") else ""
             teaching_active = bool(self.teaching_mode or edu_mode_now == "docente_asistente")
             intent_class = classify_teaching_intent(text, fast_match=fast_cmd, teaching_mode=teaching_active)
@@ -1755,21 +1914,31 @@ class Session:
                 executed_tool_records: list[dict] = []
                 # Apertura determinista anticipada de SERAPH Math Studio incluso cuando el usuario pide
                 # explicación extensa + simulación (garantiza que la escena SIEMPRE aparezca sin depender del LLM).
-                pre_scene = detect_math_studio_scene(text)
-                if pre_scene is not None:
-                    try:
-                        pre_payload = await asyncio.to_thread(
-                            math_scene_registry.build_scene,
-                            str(pre_scene.get("scene_id") or ""),
-                            pre_scene.get("parameters") or {},
-                            step=0,
-                        )
-                        if pre_payload.get("ok"):
-                            self.math_studio_scene = pre_payload
-                            executed_tools_in_turn.append("math_studio.open_math_scene")
-                            await self.send("ui_command", action="math_studio_open", payload=pre_payload, open_lab=True)
-                    except Exception:
-                        pass
+                pre_dsl = compose_dsl_from_prompt(text)
+                if pre_dsl is not None and pre_dsl.get("ok"):
+                    req_id = f"dsl-{uuid4().hex[:10]}"
+                    pre_dsl["request_id"] = req_id
+                    self.math_studio_scene = pre_dsl
+                    executed_tools_in_turn.append("math_studio.compose_scene")
+                    await self.send("ui_command", action="math_studio_open", payload=pre_dsl, request_id=req_id, open_lab=True, auto_play=True)
+                else:
+                    pre_scene = detect_math_studio_scene(text)
+                    if pre_scene is not None:
+                        try:
+                            pre_payload = await asyncio.to_thread(
+                                math_scene_registry.build_scene,
+                                str(pre_scene.get("scene_id") or ""),
+                                pre_scene.get("parameters") or {},
+                                step=0,
+                            )
+                            if pre_payload.get("ok"):
+                                req_id = f"ms-{uuid4().hex[:10]}"
+                                pre_payload["request_id"] = req_id
+                                self.math_studio_scene = pre_payload
+                                executed_tools_in_turn.append("math_studio.open_math_scene")
+                                await self.send("ui_command", action="math_studio_open", payload=pre_payload, request_id=req_id, open_lab=True)
+                        except Exception:
+                            pass
                 voz_cue_filter = StreamingCueFilter()
                 speech_cue_filter = StreamingCueFilter()
                 latest_expr_cue: dict | None = None
@@ -2625,6 +2794,45 @@ class Session:
             if fut and not fut.done():
                 fut.set_result({"ok": msg.get("ok") is not False, "detail": str(msg.get("detail") or "")})
             return
+        if op == "studio_lifecycle":
+            stage = str(msg.get("stage") or "").strip().upper()
+            req_id = str(msg.get("request_id") or "")
+            scene_id = str(msg.get("scene_id") or "")
+            ev = {
+                "stage": stage,
+                "request_id": req_id,
+                "scene_id": scene_id,
+                "ts_ms": msg.get("ts_ms") or int(time.time() * 1000),
+                "received_at": time.time(),
+                "width": msg.get("width"),
+                "height": msg.get("height"),
+                "engine": msg.get("engine", ""),
+                "detail": str(msg.get("error") or msg.get("title") or msg.get("action") or ""),
+            }
+            self.studio_lifecycle_log.append(ev)
+            if len(self.studio_lifecycle_log) > 250:
+                self.studio_lifecycle_log = self.studio_lifecycle_log[-250:]
+            app_st = getattr(self, "app_state", None)
+            if app_st is not None:
+                log_list = getattr(app_st, "studio_lifecycle_log", None)
+                if log_list is None:
+                    log_list = []
+                    app_st.studio_lifecycle_log = log_list
+                log_list.append(ev)
+                if len(log_list) > 300:
+                    del log_list[:-300]
+            record(
+                req_id or self.turn,
+                f"studio_{stage.lower()}" if stage else "studio_lifecycle",
+                0.0,
+                "error" if stage == "COMMAND_FAILED" else "ok",
+                f"{scene_id} {ev['detail']}".strip(),
+            )
+            if req_id and stage in {"SCENE_VISIBLE", "COMMAND_FAILED"}:
+                vis_fut = self._pending_visible_events.get(req_id)
+                if vis_fut and not vis_fut.done():
+                    vis_fut.set_result(ev)
+            return
         if op == "sensor_status":
             payload = msg.get("sensors") if isinstance(msg.get("sensors"), dict) else {k: v for k, v in msg.items() if k != "type"}
             self.sensor_state.update(payload)
@@ -2792,7 +3000,7 @@ class Session:
             spotted = await asyncio.to_thread(spot_fast_command_vosk, pcm, extended=is_ext)
             spot_ms = (time.perf_counter() - t_spot0) * 1000.0
             if spotted:
-                fast_match = fast_command_router.route(spotted)
+                fast_match = fast_command_router.route(spotted, active_scene=self.math_studio_scene)
                 if fast_match is not None:
                     self.microphone.flush()
                     self._cancel_pending_voice_timer(clear_buffer=True)

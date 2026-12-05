@@ -1068,6 +1068,26 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
   background:#061119;border:1px solid rgba(125,197,189,.22);border-radius:10px;padding:.34rem;overflow:hidden;
 }
 .ms-svg{flex:1 1 0;width:100%;height:100%;min-height:0;display:block}
+.ms-svg[hidden]{display:none!important}
+.ms-dsl-canvas{
+  flex:1 1 0;width:100%;height:100%;min-height:220px;display:block;
+  border-radius:8px;background:#07131c;
+}
+.ms-dsl-canvas[hidden]{display:none!important}
+.ms-timeline-row{
+  display:flex;align-items:center;gap:.45rem;width:100%;
+  padding:.14rem .22rem;background:rgba(5,14,21,.82);
+  border:1px solid rgba(125,197,189,.2);border-radius:8px;
+}
+.ms-timeline-row[hidden]{display:none!important}
+.ms-timeline-scrubber{flex:1 1 180px;min-width:120px;accent-color:#38bdf8;cursor:pointer}
+.ms-time-readout{
+  font:600 .73rem var(--mono);color:#7cf0de;white-space:nowrap;
+  min-width:118px;text-align:right;
+}
+.ms-speed-select{min-width:60px;font-size:.73rem;padding:.15rem .32rem}
+.ms-mini-pill{padding:.16rem .46rem!important;font-size:.75rem!important;min-width:28px}
+.ms-params-row[hidden]{display:none!important}
 .ms-brief-bar{
   font-size:.82rem;color:#d6ecee;background:rgba(10,26,36,.92);
   border-top:1px solid rgba(125,197,189,.16);padding:.32rem .55rem;border-radius:7px;flex-shrink:0;

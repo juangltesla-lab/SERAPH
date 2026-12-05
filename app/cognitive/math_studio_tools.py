@@ -18,6 +18,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from uuid import uuid4
+
+from .math_scene_dsl import (
+    compose_dsl_from_prompt,
+    mutate_active_dsl_scene,
+    validate_and_compile_dsl,
+)
 from .math_studio import math_scene_registry
 
 
@@ -108,6 +115,29 @@ def register_math_studio_tools(registry, ToolSpec):
         scene = _get_session_scene(ctx)
         if not name:
             return {"ok": False, "error": "Indica el nombre del parámetro."}
+        if scene and scene.get("engine") == "dsl_continuous":
+            mut = mutate_active_dsl_scene(scene, f"cambia {name} por {value} sin reiniciar")
+            if mut and mut.get("scene"):
+                req_id = f"mut-{uuid4().hex[:10]}"
+                mut["scene"]["request_id"] = req_id
+                _set_session_scene(ctx, mut["scene"])
+                return {
+                    "ok": True,
+                    "data": {"scene": mut["scene"]},
+                    "summary": mut.get("reply") or f"Parámetro {name} actualizado a {value}.",
+                    "ui_events": [
+                        {
+                            "type": "ui_command",
+                            "action": "math_studio_open",
+                            "payload": mut["scene"],
+                            "request_id": req_id,
+                            "preserve_time": True,
+                            "morph": True,
+                            "auto_play": True,
+                            "open_lab": True,
+                        }
+                    ],
+                }
         if scene and scene.get("scene_id"):
             next_params = dict(scene.get("parameters") or {})
             next_params[name] = value
@@ -124,6 +154,94 @@ def register_math_studio_tools(registry, ToolSpec):
             "ok": True,
             "summary": f"Parámetro {name} ajustado a {value}.",
             "ui_events": [{"type": "ui_command", "action": "math_studio_param", "name": name, "value": value}],
+        }
+
+    async def compose_scene(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        dsl_raw = args.get("dsl")
+        prompt = str(args.get("prompt") or "").strip()
+        compiled: dict[str, Any] | None = None
+        if isinstance(dsl_raw, dict) and dsl_raw.get("objects"):
+            compiled = validate_and_compile_dsl(dsl_raw)
+        elif prompt:
+            compiled = compose_dsl_from_prompt(prompt)
+        if not compiled or not compiled.get("ok"):
+            return {
+                "ok": False,
+                "error": (compiled or {}).get("error", "Especificación MathSceneDSL vacía o inválida."),
+            }
+        req_id = f"dsl-{uuid4().hex[:10]}"
+        compiled["request_id"] = req_id
+        _set_session_scene(ctx, compiled)
+        return {
+            "ok": True,
+            "data": {"scene": compiled},
+            "summary": compiled.get("brief_explanation") or f"Escena «{compiled.get('title', 'MathSceneDSL')}» lista.",
+            "ui_events": [
+                {
+                    "type": "ui_command",
+                    "action": "math_studio_open",
+                    "payload": compiled,
+                    "request_id": req_id,
+                    "open_lab": True,
+                    "auto_play": True,
+                }
+            ],
+        }
+
+    async def mutate_scene(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        scene = _get_session_scene(ctx)
+        if not scene:
+            return {"ok": False, "error": "No hay una escena activa en Math Studio para modificar."}
+        instruction = str(args.get("instruction") or "").strip()
+        mut = mutate_active_dsl_scene(scene, instruction) if instruction else None
+        if not mut:
+            return {"ok": False, "error": "No se reconoció una modificación incremental aplicable a la escena activa."}
+        req_id = f"mut-{uuid4().hex[:10]}"
+        if mut.get("kind") == "timeline_control":
+            tl_cmd = {k: v for k, v in mut.items() if k not in {"kind", "reply", "request_id"}}
+            return {
+                "ok": True,
+                "summary": mut.get("reply") or "Listo.",
+                "ui_events": [{"type": "ui_command", "action": "math_studio_timeline", "request_id": req_id, **tl_cmd}],
+            }
+        new_scene = mut["scene"]
+        new_scene["request_id"] = req_id
+        _set_session_scene(ctx, new_scene)
+        return {
+            "ok": True,
+            "data": {"scene": new_scene},
+            "summary": mut.get("reply") or "Escena actualizada.",
+            "ui_events": [
+                {
+                    "type": "ui_command",
+                    "action": "math_studio_open",
+                    "payload": new_scene,
+                    "request_id": req_id,
+                    "preserve_time": bool(mut.get("preserve_time", True)),
+                    "morph": bool(mut.get("morph", True)),
+                    "seek_to_new_action": bool(mut.get("seek_to_new_action", False)),
+                    "auto_play": True,
+                    "open_lab": True,
+                }
+            ],
+        }
+
+    async def control_timeline(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        command = str(args.get("command") or "play").strip().lower()
+        req_id = f"tl-{uuid4().hex[:10]}"
+        ev: dict[str, Any] = {
+            "type": "ui_command",
+            "action": "math_studio_timeline",
+            "request_id": req_id,
+            "command": command,
+        }
+        for k in ("time", "speed", "delta", "factor"):
+            if args.get(k) is not None:
+                ev[k] = args[k]
+        return {
+            "ok": True,
+            "summary": f"Control temporal aplicado: {command}.",
+            "ui_events": [ev],
         }
 
     async def highlight_element(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -301,6 +419,57 @@ def register_math_studio_tools(registry, ToolSpec):
             permission="reversible",
             parameters={"type": "object", "properties": {}},
             handler=reset_view,
+        ),
+        ToolSpec(
+            name="math_studio.compose_scene",
+            family="calculus",
+            description=(
+                "Construye y ejecuta una escena matemática animada continua 60 FPS en Math Studio usando el lenguaje declarativo seguro MathSceneDSL "
+                "(primitivas autorizadas: number_line, axes_2d, grid, point, segment, vector, arrow, polygon, rect, circle, arc, curve, surface_3d, solid_3d, latex, label, shaded_region, distance_indicator; "
+                "acciones timeline: create, fade_in, fade_out, move, transform, highlight, scale, rotate, draw_path, update_value, camera_move). "
+                "Úsalo para cualquier construcción matemática personalizada o no catalogada sin ejecutar código arbitrario."
+            ),
+            permission="reversible",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string"},
+                    "dsl": {"type": "object"},
+                },
+            },
+            handler=compose_scene,
+        ),
+        ToolSpec(
+            name="math_studio.mutate_scene",
+            family="calculus",
+            description="Modifica incrementalmente la escena matemática activa sin reiniciarla (ej. cambiar un parámetro, agregar desplazamiento, invertir flecha, mostrar distancia al origen, añadir punto o cuadrícula).",
+            permission="reversible",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "instruction": {"type": "string"},
+                },
+                "required": ["instruction"],
+            },
+            handler=mutate_scene,
+        ),
+        ToolSpec(
+            name="math_studio.control_timeline",
+            family="calculus",
+            description="Controla la línea de tiempo continua de Math Studio: play, pause, restart, seek (en segundos), set_speed, rewind, forward, prev_marker, next_marker, zoom, reset_camera.",
+            permission="reversible",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "time": {"type": "number"},
+                    "speed": {"type": "number"},
+                    "delta": {"type": "number"},
+                    "factor": {"type": "number"},
+                },
+                "required": ["command"],
+            },
+            handler=control_timeline,
         ),
     ]
     for sp_item in specs:

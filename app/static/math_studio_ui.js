@@ -9,6 +9,8 @@
  * - Sincronizado bidireccionalmente con FastCommandRouter y herramientas del asistente.
  */
 import { appendSafeMathML } from "./markdown_math.js";
+import { createMathDslEngine } from "./math_dsl_engine.js";
+import { studioStore } from "./studio_store.js";
 
 function el(tag, text, cls) {
   const n = document.createElement(tag);
@@ -629,36 +631,43 @@ function renderBalance(svg, spec, stage) {
 // MONTAJE PRINCIPAL DE SERAPH MATH STUDIO
 // =========================================================================
 
-export function mountMathStudio(container, { api, onBridgeDomain, onNotice } = {}) {
+export function mountMathStudio(container, { api, onBridgeDomain, onNotice, onAudioInterrupt } = {}) {
   container.replaceChildren();
 
   let catalog = null;
   let activeScene = null;
+  let activeRequestId = "";
   let currentStep = 0;
   let playing = false;
   let playTimer = 0;
-  let presentationMode = false;
+  let presentationMode = Boolean(studioStore.presentationMode);
   let highlightOverride = "";
   let paramDebounce = 0;
   let paramSeq = 0;
   let equationVisible = true;
+  let isDslMode = false;
+  let lastStoreSyncMs = 0;
+  let scrubberDragging = false;
+  let destroyed = false;
 
   const root = el("div", undefined, "ms-workbench");
+  if (presentationMode) root.classList.add("ms-presentation");
 
-  // --- Barra superior del Math Studio (Selector, Catálogo 11 Niveles, Modo presentación, Pantalla completa) ---
+  // --- Barra superior del Math Studio (Biblioteca opcional, Catálogo 11 Niveles, Modo presentación, Pantalla completa) ---
   const topBar = el("div", undefined, "ms-topbar");
   const sceneSelect = document.createElement("select");
   sceneSelect.id = "ms-scene-select";
   sceneSelect.className = "ms-select";
-  sceneSelect.setAttribute("aria-label", "Elegir escena matemática");
+  sceneSelect.setAttribute("aria-label", "Biblioteca opcional de escenas matemáticas");
 
-  const catalogBtn = el("button", "Catálogo (11 niveles)", "calc-pill");
+  const catalogBtn = el("button", "Biblioteca (11 niveles)", "calc-pill");
   catalogBtn.id = "ms-catalog-btn";
   catalogBtn.type = "button";
 
   const presentBtn = el("button", "Modo presentación", "calc-pill");
   presentBtn.id = "ms-presentation-btn";
   presentBtn.type = "button";
+  if (presentationMode) presentBtn.classList.add("active");
 
   const fsBtn = el("button", "⛶ Pantalla completa", "calc-pill");
   fsBtn.id = "ms-fullscreen-btn";
@@ -666,25 +675,33 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice } = {
 
   topBar.append(sceneSelect, catalogBtn, presentBtn, fsBtn);
 
-  // --- Barra de expresión matemática y paso actual ---
+  // --- Barra de expresión matemática y momento pedagógico actual ---
   const eqStrip = el("div", undefined, "ms-eq-strip");
   eqStrip.id = "ms-eq-strip";
-  const stepBadge = el("span", "Paso 1 / 1", "ms-step-badge");
+  const stepBadge = el("span", "t = 0.00 s", "ms-step-badge");
   stepBadge.id = "ms-step-badge";
-  const stepTitle = el("strong", "Cargando escena…", "ms-step-title");
+  const stepTitle = el("strong", "Listo para escena matemática…", "ms-step-title");
   stepTitle.id = "ms-step-title";
   const eqMath = el("div", "", "ms-eq-math");
   eqMath.id = "ms-eq-math";
   eqStrip.append(stepBadge, stepTitle, eqMath);
 
-  // --- Área central: Representación SVG + Panel lateral simbólico/explicativo ---
+  // --- Área central: Lienzo continuo MathSceneDSL (60 FPS) + SVG legacy + Panel simbólico ---
   const mainGrid = el("div", undefined, "ms-main-grid");
   const stageBox = el("div", undefined, "ms-stage-box");
+
+  const dslCanvas = document.createElement("canvas");
+  dslCanvas.id = "ms-dsl-canvas";
+  dslCanvas.className = "ms-dsl-canvas";
+  dslCanvas.setAttribute("aria-label", "Lienzo animado continuo de Math Studio");
+  dslCanvas.hidden = true;
+
   const svg = svgEl("svg", { viewBox: "0 0 680 390", class: "ms-svg", preserveAspectRatio: "xMidYMid meet" });
   svg.id = "ms-stage-svg";
+
   const briefBar = el("div", "", "ms-brief-bar");
   briefBar.id = "ms-brief-bar";
-  stageBox.append(svg, briefBar);
+  stageBox.append(dslCanvas, svg, briefBar);
 
   const sideInfo = el("aside", undefined, "ms-side-info");
   const sideExprWrap = el("div", undefined, "ms-side-block");
@@ -706,33 +723,139 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice } = {
   sideInfo.append(sideExprWrap, domainWrap, metaWrap);
   mainGrid.append(stageBox, sideInfo);
 
-  // --- Panel catálogo desplegable (11 niveles completos con estado honesto) ---
+  // --- Panel catálogo desplegable (biblioteca opcional) ---
   const catalogDrawer = el("div", undefined, "ms-catalog-drawer");
   catalogDrawer.id = "ms-catalog-drawer";
   catalogDrawer.hidden = true;
 
-  // --- Barra inferior persistente: Controles de reproducción + Sliders paramétricos en tiempo real ---
+  // --- Barra inferior persistente: Línea de tiempo continua + Controles + Parámetros ---
   const bottomBar = el("div", undefined, "ms-bottom-bar");
+
+  // Fila de línea de tiempo continua (scrubber float, velocidad, zoom, lectura FPS)
+  const timelineRow = el("div", undefined, "ms-timeline-row");
+  timelineRow.id = "ms-timeline-row";
+  timelineRow.hidden = true;
+
+  const scrubber = document.createElement("input");
+  scrubber.type = "range";
+  scrubber.id = "ms-timeline-scrubber";
+  scrubber.className = "ms-timeline-scrubber calc-range";
+  scrubber.min = "0";
+  scrubber.max = "5";
+  scrubber.step = "0.01";
+  scrubber.value = "0";
+  scrubber.setAttribute("aria-label", "Línea de tiempo continua de la animación");
+
+  const timeReadout = el("span", "0.00 / 5.00 s", "ms-time-readout");
+  timeReadout.id = "ms-time-readout";
+
+  const speedSelect = document.createElement("select");
+  speedSelect.id = "ms-speed-select";
+  speedSelect.className = "calc-select-sm ms-speed-select";
+  speedSelect.setAttribute("aria-label", "Velocidad de reproducción");
+  for (const sp of [0.5, 0.75, 1.0, 1.5, 2.0]) {
+    const o = new Option(`${sp}×`, String(sp));
+    if (Math.abs(sp - (studioStore.playbackSpeed || 1.0)) < 0.01) o.selected = true;
+    speedSelect.append(o);
+  }
+
+  const btnZoomOut = el("button", "−", "calc-pill ms-mini-pill");
+  btnZoomOut.id = "ms-zoom-out-btn"; btnZoomOut.type = "button"; btnZoomOut.title = "Alejar";
+  const btnZoomIn = el("button", "+", "calc-pill ms-mini-pill");
+  btnZoomIn.id = "ms-zoom-in-btn"; btnZoomIn.type = "button"; btnZoomIn.title = "Acercar";
+  const btnZoomReset = el("button", "1:1", "calc-pill ms-mini-pill");
+  btnZoomReset.id = "ms-zoom-reset-btn"; btnZoomReset.type = "button"; btnZoomReset.title = "Restablecer vista";
+
+  timelineRow.append(scrubber, timeReadout, speedSelect, btnZoomOut, btnZoomIn, btnZoomReset);
+
   const playbackRow = el("div", undefined, "ms-playback-row");
   const btnPrev = el("button", "◀ Anterior", "calc-pill");
   btnPrev.id = "ms-prev-btn"; btnPrev.type = "button";
-  const btnNext = el("button", "Siguiente ▶", "calc-pill");
-  btnNext.id = "ms-next-btn"; btnNext.type = "button";
+  const btnRewind = el("button", "⏪ −1s", "calc-pill");
+  btnRewind.id = "ms-rewind-btn"; btnRewind.type = "button";
   const btnPlay = el("button", "▶ Reproducir", "calc-pill");
   btnPlay.id = "ms-play-btn"; btnPlay.type = "button";
   const btnPause = el("button", "⏸ Pausar", "calc-pill");
   btnPause.id = "ms-pause-btn"; btnPause.type = "button";
+  const btnForward = el("button", "+1s ⏩", "calc-pill");
+  btnForward.id = "ms-forward-btn"; btnForward.type = "button";
+  const btnNext = el("button", "Siguiente ▶", "calc-pill");
+  btnNext.id = "ms-next-btn"; btnNext.type = "button";
   const btnRestart = el("button", "↺ Reiniciar", "calc-pill");
   btnRestart.id = "ms-restart-btn"; btnRestart.type = "button";
-  playbackRow.append(btnPrev, btnNext, btnPlay, btnPause, btnRestart);
+  playbackRow.append(btnPrev, btnRewind, btnPlay, btnPause, btnForward, btnNext, btnRestart);
 
   const paramsRow = el("div", undefined, "ms-params-row");
   paramsRow.id = "ms-params-row";
 
-  bottomBar.append(playbackRow, paramsRow);
+  bottomBar.append(timelineRow, playbackRow, paramsRow);
 
   root.append(topBar, eqStrip, mainGrid, catalogDrawer, bottomBar);
   container.append(root);
+
+  // Motor continuo 60 FPS para MathSceneDSL
+  const dslEngine = createMathDslEngine(dslCanvas, {
+    onTimeUpdate: (t, dur, isNowPlaying) => {
+      playing = isNowPlaying;
+      btnPlay.classList.toggle("active", isNowPlaying);
+      if (!scrubberDragging) {
+        scrubber.max = String(Number(dur).toFixed(2));
+        scrubber.value = String(Number(t).toFixed(2));
+      }
+      const fps = dslEngine?.getState?.().perf?.measuredFps || 0;
+      const fpsTag = fps >= 10 ? ` · ${fps} fps` : "";
+      timeReadout.textContent = `${t.toFixed(2)} / ${dur.toFixed(2)} s${fpsTag}`;
+      if (isDslMode && activeScene) {
+        const markers = activeScene.markers || [];
+        let mIdx = 0;
+        for (let i = 0; i < markers.length; i++) {
+          if (t + 0.02 >= Number(markers[i].t || 0)) mIdx = i;
+        }
+        currentStep = mIdx;
+        stepBadge.textContent = markers.length
+          ? `t = ${t.toFixed(2)} s · ${mIdx + 1}/${markers.length}`
+          : `t = ${t.toFixed(2)} / ${dur.toFixed(2)} s`;
+        btnPrev.disabled = mIdx <= 0 && t <= 0.05;
+        btnNext.disabled = mIdx >= Math.max(0, markers.length - 1) && t >= dur - 0.05;
+      }
+      const now = performance.now();
+      if (!isNowPlaying || (now - lastStoreSyncMs) >= 140) {
+        lastStoreSyncMs = now;
+        studioStore.saveSceneState({
+          currentTime: t,
+          duration: dur,
+          isPlaying: isNowPlaying,
+        });
+      }
+    },
+    onMarkerChange: (marker) => {
+      if (!isDslMode || !marker) return;
+      stepTitle.textContent = marker.title || marker.label || activeScene?.title || activeScene?.name || "Escena";
+      const briefTxt = marker.narration || marker.brief || "";
+      if (briefTxt) briefBar.textContent = briefTxt;
+      const mLatex = marker.latex || marker.equation_latex || "";
+      if (mLatex) {
+        void renderLatex(eqMath, mLatex, false);
+      }
+    },
+    onCompleted: (endT) => {
+      playing = false;
+      btnPlay.classList.remove("active");
+      studioStore.saveSceneState({ currentTime: endT, isPlaying: false });
+      studioStore.emitLifecycle("ANIMATION_COMPLETED", activeRequestId, {
+        scene_id: activeScene?.scene_id || "",
+        end_t: Number(endT.toFixed(3)),
+      });
+    },
+  });
+
+  if (studioStore.playbackSpeed) dslEngine.setSpeed(studioStore.playbackSpeed);
+  if (studioStore.camera) dslEngine.setCamera(studioStore.camera);
+
+  const stageResizeObserver = new ResizeObserver(() => {
+    if (isDslMode && !destroyed) dslEngine.renderNow();
+  });
+  stageResizeObserver.observe(stageBox);
 
   function stopPlayTimer() {
     playing = false;
@@ -740,11 +863,53 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice } = {
       clearInterval(playTimer);
       playTimer = 0;
     }
+    if (isDslMode) dslEngine.pause();
     btnPlay.classList.remove("active");
+  }
+
+  function confirmStageVisible(reqId, sceneId, attempt = 0) {
+    if (destroyed) return;
+    const checkNow = () => {
+      if (destroyed) return false;
+      const targetEl = isDslMode ? dslCanvas : svg;
+      const rect = targetEl.getBoundingClientRect();
+      if (rect.width >= 60 && rect.height >= 40) {
+        if (isDslMode) dslEngine.renderNow();
+        studioStore.emitLifecycle("SCENE_VISIBLE", reqId, {
+          scene_id: sceneId,
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          engine: isDslMode ? "dsl_continuous" : "legacy_svg",
+        });
+        return true;
+      }
+      return false;
+    };
+    if (attempt === 0 && checkNow()) return;
+    requestAnimationFrame(() => {
+      if (checkNow()) return;
+      if (attempt < 4) {
+        setTimeout(() => confirmStageVisible(reqId, sceneId, attempt + 1), 45);
+      } else {
+        const targetEl = isDslMode ? dslCanvas : svg;
+        const rect = targetEl.getBoundingClientRect();
+        studioStore.emitLifecycle("COMMAND_FAILED", reqId, {
+          scene_id: sceneId,
+          error: "stage_not_visible",
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        });
+      }
+    });
   }
 
   function renderStepOnly() {
     if (!activeScene) return;
+    if (isDslMode) {
+      eqStrip.hidden = !equationVisible;
+      dslEngine.renderNow();
+      return;
+    }
     const steps = activeScene.steps || [];
     currentStep = Math.max(0, Math.min(Math.max(0, steps.length - 1), currentStep));
     const st = steps[currentStep] || {};
@@ -764,14 +929,20 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice } = {
 
   function rebuildParamControls(scene) {
     paramsRow.replaceChildren();
-    const schema = scene?.parameters_schema || [];
+    const schema = scene?.parameters_schema || scene?.parameter_defs || [];
     const vals = scene?.parameters || {};
     if (!schema.length) {
+      if (scene?.engine === "dsl_continuous") {
+        paramsRow.hidden = true;
+        return;
+      }
+      paramsRow.hidden = false;
       paramsRow.append(el("span", "Escena demostrativa paso a paso sin parámetros libres.", "ms-no-params"));
       return;
     }
+    paramsRow.hidden = false;
     for (const p of schema) {
-      const curVal = vals[p.name] ?? p.default;
+      const curVal = vals[p.name] ?? p.value ?? p.default ?? 0;
       const box = el("label", undefined, "ms-param-box");
       if (p.type === "select") {
         box.append(el("span", p.label, "ms-param-lbl"));
@@ -832,36 +1003,154 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice } = {
 
   function renderSidePanels(scene) {
     verifiedList.replaceChildren();
-    for (const ex of scene.verified_expressions || []) {
+    let verList = scene.verified_expressions || scene.verified_math?.expressions || [];
+    if (!verList.length && scene.verified_math) {
+      const vm = scene.verified_math;
+      verList = [];
+      if (vm.latex) verList.push({ label: "Identidad verificada (SymPy)", latex: vm.latex });
+      if (vm.final_position !== undefined) {
+        verList.push({ label: "Posición final", latex: `x_{\\text{final}} = ${vm.final_position}` });
+      }
+      if (vm.distance_to_origin !== undefined) {
+        verList.push({ label: "Distancia al origen", latex: `|x| = ${vm.distance_to_origin}` });
+      }
+      if (vm.total_area !== undefined && Array.isArray(vm.areas)) {
+        verList.push({ label: "Áreas parciales", latex: `${vm.areas.join(" + ")} = ${vm.total_area}` });
+      }
+      if (vm.with_parentheses !== undefined && vm.without_parentheses !== undefined) {
+        verList.push({ label: "Con vs sin paréntesis", latex: `${vm.with_parentheses} \\neq ${vm.without_parentheses}` });
+      }
+      if (vm.area !== undefined) {
+        verList.push({ label: "Área exacta", latex: `A \\approx ${vm.area}` });
+      }
+    }
+    for (const ex of verList) {
       const row = el("div", undefined, "ms-ver-item");
-      row.append(el("small", ex.label, "ms-ver-lbl"));
+      row.append(el("small", ex.label || "Verificación", "ms-ver-lbl"));
       const m = el("div", "", "ms-ver-math");
-      void renderLatex(m, ex.latex, false);
+      void renderLatex(m, ex.latex || ex.plain || "", false);
       row.append(m);
       verifiedList.append(row);
     }
     domainList.replaceChildren();
-    for (const r of scene.domain_restrictions || []) {
+    const doms = scene.domain_restrictions || [];
+    domainWrap.hidden = !doms.length;
+    for (const r of doms) {
       domainList.append(el("p", r, "ms-domain-line"));
     }
-    metaText.textContent = `${scene.level_title || ""} · ${scene.educational_level || ""} · Prerrequisitos: ${(scene.prerequisites || []).join(", ") || "Ninguno"}`;
+    if (scene.engine === "dsl_continuous") {
+      const nObj = (scene.objects || []).length;
+      const nTr = (scene.timeline || []).length;
+      metaText.textContent = `Motor continuo MathSceneDSL · ${nObj} primitivas · ${nTr} pistas · duración ${Number(scene.duration || 5).toFixed(1)} s`;
+    } else {
+      metaText.textContent = `${scene.level_title || ""} · ${scene.educational_level || ""} · Prerrequisitos: ${(scene.prerequisites || []).join(", ") || "Ninguno"}`;
+    }
   }
 
-  function applyBuiltScene(scene, { preserveParamsDom = false } = {}) {
-    if (!scene || !scene.ok) return;
+  function applyBuiltScene(scene, {
+    preserveParamsDom = false,
+    preserveTime = false,
+    morph = false,
+    autoPlay = true,
+    startTime = null,
+    request_id = "",
+    seekToNewAction = false,
+  } = {}) {
+    if (!scene || scene.ok === false) return;
     if (scene.bridge_domain && onBridgeDomain) {
       onBridgeDomain(scene.bridge_domain);
       return;
     }
+    const reqId = String(request_id || scene.request_id || studioStore.requestId || `ms-${Date.now().toString(36)}`);
+    activeRequestId = reqId;
     activeScene = scene;
     highlightOverride = "";
-    currentStep = Number.isInteger(scene.current_step) ? scene.current_step : 0;
+    isDslMode = scene.engine === "dsl_continuous";
+
+    if (isDslMode) {
+      svg.hidden = true;
+      dslCanvas.hidden = false;
+      timelineRow.hidden = false;
+      btnRewind.hidden = false;
+      btnForward.hidden = false;
+      const dur = Math.max(1.0, Number(scene.duration) || 5.0);
+      scrubber.max = String(dur.toFixed(2));
+      const firstMarker = (scene.markers || [])[0];
+      stepTitle.textContent = scene.title || scene.name || firstMarker?.title || firstMarker?.label || "Escena matemática";
+      briefBar.textContent = scene.brief_explanation || firstMarker?.narration || firstMarker?.brief || "";
+      const eqLatex = scene.latex || scene.equation_latex || firstMarker?.latex || firstMarker?.equation_latex || "";
+      eqStrip.hidden = !equationVisible;
+      if (eqLatex) void renderLatex(eqMath, eqLatex, false);
+      else eqMath.textContent = scene.verified_math?.summary || "";
+
+      if (scene.camera && typeof scene.camera === "object") {
+        dslEngine.setCamera(scene.camera);
+      }
+      if (Number.isFinite(Number(scene.playback_speed))) {
+        const sp = dslEngine.setSpeed(Number(scene.playback_speed));
+        speedSelect.value = String(sp);
+      }
+
+      let resolvedStart = startTime;
+      if (seekToNewAction && Number.isFinite(Number(scene.mutation_t_start))) {
+        resolvedStart = Number(scene.mutation_t_start);
+      }
+
+      dslEngine.setScene(scene, {
+        preserveTime: Boolean(preserveTime),
+        morph: Boolean(morph),
+        autoPlay: Boolean(autoPlay),
+        startTime: resolvedStart,
+      });
+
+      const engSt = dslEngine.getState();
+      studioStore.saveSceneState({
+        activeScene: scene,
+        requestId: reqId,
+        currentTime: engSt.currentTime,
+        duration: engSt.duration,
+        isPlaying: engSt.playing,
+        playbackSpeed: engSt.speed,
+        camera: engSt.camera,
+      });
+    } else {
+      svg.hidden = false;
+      dslCanvas.hidden = true;
+      timelineRow.hidden = true;
+      btnRewind.hidden = true;
+      btnForward.hidden = true;
+      currentStep = Number.isInteger(scene.current_step) ? scene.current_step : 0;
+      studioStore.saveSceneState({
+        activeScene: scene,
+        requestId: reqId,
+        currentTime: currentStep,
+        duration: Math.max(1, (scene.steps || []).length),
+        isPlaying: false,
+      });
+    }
+
     if (sceneSelect.value !== scene.scene_id && Array.from(sceneSelect.options).some((o) => o.value === scene.scene_id)) {
       sceneSelect.value = scene.scene_id;
     }
     if (!preserveParamsDom) rebuildParamControls(scene);
     renderSidePanels(scene);
-    renderStepOnly();
+    if (!isDslMode) renderStepOnly();
+
+    studioStore.emitLifecycle("SCENE_LOADED", reqId, {
+      scene_id: scene.scene_id || "",
+      engine: isDslMode ? "dsl_continuous" : "legacy_svg",
+      title: scene.title || scene.name || "",
+      preserve_time: Boolean(preserveTime),
+      morph: Boolean(morph),
+    });
+    confirmStageVisible(reqId, scene.scene_id || "");
+    if (isDslMode && autoPlay) {
+      studioStore.emitLifecycle("ANIMATION_STARTED", reqId, {
+        scene_id: scene.scene_id || "",
+        start_t: Number(dslEngine.getState().currentTime.toFixed(3)),
+        duration: Number(dslEngine.getState().duration.toFixed(3)),
+      });
+    }
   }
 
   async function loadSceneById(sceneId, parameters = {}, step = 0) {
@@ -887,6 +1176,22 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice } = {
     const seq = ++paramSeq;
     const nextParams = { ...(activeScene.parameters || {}), [name]: value };
     try {
+      if (isDslMode) {
+        const res = await api("/api/math-studio/mutate", "POST", {
+          scene: activeScene,
+          parameters: nextParams,
+          param_name: name,
+          param_value: value,
+        });
+        if (seq !== paramSeq || !res?.ok || !res.scene) return;
+        applyBuiltScene(res.scene, {
+          preserveParamsDom: true,
+          preserveTime: true,
+          morph: true,
+          autoPlay: dslEngine.getState().playing,
+        });
+        return;
+      }
       const res = await api("/api/math-studio/scene", "POST", {
         scene_id: activeScene.scene_id,
         parameters: nextParams,
@@ -947,13 +1252,15 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice } = {
       const data = await api("/api/math-studio/catalog", "GET");
       catalog = data;
       sceneSelect.replaceChildren();
+      sceneSelect.append(new Option("Biblioteca opcional (manual)…", ""));
       for (const s of (data.scenes || []).filter((x) => x.implemented)) {
         sceneSelect.append(new Option(`N${s.level} · ${s.name}`, s.scene_id));
       }
       buildCatalogDrawer(data);
-      if (!activeScene) {
+      // Nunca sobrescribir una escena activa ya restaurada o recibida por voz/cola
+      if (!activeScene && !studioStore.activeScene && !studioStore.pendingQueue.length) {
         await loadSceneById(initialSceneId);
-      } else if (activeScene.scene_id) {
+      } else if (activeScene?.scene_id && Array.from(sceneSelect.options).some((o) => o.value === activeScene.scene_id)) {
         sceneSelect.value = activeScene.scene_id;
       }
     } catch (err) {
@@ -961,13 +1268,107 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice } = {
     }
   }
 
-  // Eventos de botones obligatorios (Sección 7)
-  sceneSelect.onchange = () => void loadSceneById(sceneSelect.value);
+  function jumpToMarker(delta) {
+    if (!isDslMode || !activeScene) return;
+    onAudioInterrupt?.({ reason: "marker_step" });
+    dslEngine.pause();
+    const markers = activeScene.markers || [];
+    if (!markers.length) {
+      dslEngine.seek(dslEngine.getState().currentTime + delta);
+      return;
+    }
+    const curT = dslEngine.getState().currentTime;
+    let targetT = curT;
+    if (delta < 0) {
+      for (let i = markers.length - 1; i >= 0; i--) {
+        if (Number(markers[i].t) < curT - 0.12) {
+          targetT = Number(markers[i].t);
+          break;
+        }
+      }
+      if (targetT === curT) targetT = Number(markers[0].t || 0);
+    } else {
+      for (let i = 0; i < markers.length; i++) {
+        if (Number(markers[i].t) > curT + 0.12) {
+          targetT = Number(markers[i].t);
+          break;
+        }
+      }
+      if (targetT === curT) targetT = dslEngine.getState().duration;
+    }
+    dslEngine.seek(targetT);
+  }
+
+  function handleQueuedCommand(cmd) {
+    if (!cmd || typeof cmd !== "object") return { ok: false, error: "empty_cmd" };
+    if (cmd._seq && !studioStore.isSeqCurrent(cmd._seq)) {
+      return { ok: true, superseded: true, request_id: cmd.request_id };
+    }
+    if (cmd.action === "open_scene" && cmd.payload) {
+      applyBuiltScene(cmd.payload, {
+        preserveTime: Boolean(cmd.preserve_time || cmd.preserveTime),
+        morph: Boolean(cmd.morph),
+        autoPlay: cmd.auto_play !== false && cmd.autoPlay !== false,
+        startTime: cmd.start_time ?? cmd.startTime ?? null,
+        request_id: cmd.request_id || "",
+        seekToNewAction: Boolean(cmd.seek_to_new_action || cmd.seekToNewAction),
+      });
+      return { ok: true, scene_id: cmd.payload.scene_id || "", request_id: cmd.request_id };
+    }
+    if (cmd.action === "timeline") {
+      const sub = cmd.command || "";
+      if (sub === "play") btnPlay.click();
+      else if (sub === "pause") btnPause.click();
+      else if (sub === "restart") btnRestart.click();
+      else if (sub === "rewind") {
+        onAudioInterrupt?.({ reason: "rewind" });
+        if (isDslMode) dslEngine.seek(dslEngine.getState().currentTime - (Number(cmd.delta) || 1.2));
+        else { stopPlayTimer(); currentStep--; renderStepOnly(); }
+      } else if (sub === "forward") {
+        onAudioInterrupt?.({ reason: "forward" });
+        if (isDslMode) dslEngine.seek(dslEngine.getState().currentTime + (Number(cmd.delta) || 1.2));
+        else { stopPlayTimer(); currentStep++; renderStepOnly(); }
+      } else if (sub === "seek" && cmd.time !== undefined) {
+        onAudioInterrupt?.({ reason: "seek", t: Number(cmd.time) });
+        if (isDslMode) dslEngine.seek(Number(cmd.time));
+      } else if (sub === "set_speed" && cmd.speed !== undefined) {
+        const sp = dslEngine.setSpeed(Number(cmd.speed));
+        speedSelect.value = String(sp);
+        studioStore.saveSceneState({ playbackSpeed: sp });
+      } else if (sub === "prev_marker") {
+        if (isDslMode) jumpToMarker(-1);
+        else { stopPlayTimer(); currentStep--; renderStepOnly(); }
+      } else if (sub === "next_marker") {
+        if (isDslMode) jumpToMarker(1);
+        else { stopPlayTimer(); currentStep++; renderStepOnly(); }
+      } else if (sub === "zoom") {
+        if (isDslMode) {
+          const z = dslEngine.zoomBy(Number(cmd.factor) || 1.3);
+          studioStore.saveSceneState({ camera: { ...dslEngine.getState().camera, zoom: z } });
+        }
+      } else if (sub === "reset_camera") {
+        if (isDslMode) {
+          dslEngine.resetCamera();
+          studioStore.saveSceneState({ camera: dslEngine.getState().camera });
+        }
+      }
+      return { ok: true, command: sub, request_id: cmd.request_id };
+    }
+    return { ok: true, request_id: cmd.request_id };
+  }
+
+  // Eventos de barra superior
+  sceneSelect.onchange = () => {
+    if (!sceneSelect.value) return;
+    onAudioInterrupt?.({ reason: "manual_scene_select" });
+    void loadSceneById(sceneSelect.value);
+  };
   catalogBtn.onclick = () => { catalogDrawer.hidden = !catalogDrawer.hidden; };
   presentBtn.onclick = () => {
     presentationMode = !presentationMode;
     root.classList.toggle("ms-presentation", presentationMode);
     presentBtn.classList.toggle("active", presentationMode);
+    studioStore.saveSceneState({ presentationMode });
   };
   fsBtn.onclick = () => {
     if (document.fullscreenElement) {
@@ -977,11 +1378,93 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice } = {
     }
   };
 
-  btnPrev.onclick = () => { stopPlayTimer(); currentStep--; renderStepOnly(); };
-  btnNext.onclick = () => { stopPlayTimer(); currentStep++; renderStepOnly(); };
-  btnPause.onclick = () => stopPlayTimer();
-  btnRestart.onclick = () => { stopPlayTimer(); currentStep = 0; renderStepOnly(); };
+  // Eventos de línea de tiempo continua (Secciones 4 y 5: scrub/pause detiene audio y actualiza visual al instante)
+  scrubber.addEventListener("pointerdown", () => {
+    scrubberDragging = true;
+    onAudioInterrupt?.({ reason: "scrub_start", t: Number(scrubber.value) });
+    if (isDslMode) dslEngine.pause();
+  });
+  scrubber.addEventListener("input", () => {
+    const t = Number(scrubber.value) || 0;
+    onAudioInterrupt?.({ reason: "scrub_move", t });
+    if (isDslMode) {
+      dslEngine.pause();
+      dslEngine.seek(t);
+    }
+  });
+  scrubber.addEventListener("pointerup", () => { scrubberDragging = false; });
+  scrubber.addEventListener("change", () => {
+    scrubberDragging = false;
+    const t = Number(scrubber.value) || 0;
+    onAudioInterrupt?.({ reason: "scrub_end", t });
+    if (isDslMode) dslEngine.seek(t);
+  });
+
+  speedSelect.onchange = () => {
+    const sp = dslEngine.setSpeed(Number(speedSelect.value) || 1.0);
+    studioStore.saveSceneState({ playbackSpeed: sp });
+  };
+  btnZoomOut.onclick = () => {
+    if (!isDslMode) return;
+    dslEngine.zoomBy(0.8);
+    studioStore.saveSceneState({ camera: dslEngine.getState().camera });
+  };
+  btnZoomIn.onclick = () => {
+    if (!isDslMode) return;
+    dslEngine.zoomBy(1.25);
+    studioStore.saveSceneState({ camera: dslEngine.getState().camera });
+  };
+  btnZoomReset.onclick = () => {
+    if (!isDslMode) return;
+    dslEngine.resetCamera();
+    studioStore.saveSceneState({ camera: dslEngine.getState().camera });
+  };
+
+  btnPrev.onclick = () => {
+    if (isDslMode) { jumpToMarker(-1); return; }
+    onAudioInterrupt?.({ reason: "prev_step" });
+    stopPlayTimer(); currentStep--; renderStepOnly();
+  };
+  btnNext.onclick = () => {
+    if (isDslMode) { jumpToMarker(1); return; }
+    onAudioInterrupt?.({ reason: "next_step" });
+    stopPlayTimer(); currentStep++; renderStepOnly();
+  };
+  btnRewind.onclick = () => {
+    onAudioInterrupt?.({ reason: "rewind" });
+    if (isDslMode) dslEngine.seek(dslEngine.getState().currentTime - 1.0);
+  };
+  btnForward.onclick = () => {
+    onAudioInterrupt?.({ reason: "forward" });
+    if (isDslMode) dslEngine.seek(dslEngine.getState().currentTime + 1.0);
+  };
+  btnPause.onclick = () => {
+    onAudioInterrupt?.({ reason: "manual_pause" });
+    stopPlayTimer();
+  };
+  btnRestart.onclick = () => {
+    onAudioInterrupt?.({ reason: "manual_restart" });
+    if (isDslMode) {
+      dslEngine.restart();
+      studioStore.emitLifecycle("ANIMATION_STARTED", activeRequestId, {
+        scene_id: activeScene?.scene_id || "",
+        start_t: 0,
+        duration: dslEngine.getState().duration,
+      });
+      return;
+    }
+    stopPlayTimer(); currentStep = 0; renderStepOnly();
+  };
   btnPlay.onclick = () => {
+    if (isDslMode) {
+      dslEngine.play();
+      studioStore.emitLifecycle("ANIMATION_STARTED", activeRequestId, {
+        scene_id: activeScene?.scene_id || "",
+        start_t: Number(dslEngine.getState().currentTime.toFixed(3)),
+        duration: Number(dslEngine.getState().duration.toFixed(3)),
+      });
+      return;
+    }
     if (!activeScene?.steps?.length) return;
     stopPlayTimer();
     if (currentStep >= activeScene.steps.length - 1) currentStep = 0;
@@ -998,15 +1481,38 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice } = {
     }, 2400);
   };
 
+  // Restauración inmediata de estado persistente al remontar (Sección 6 · PRUEBA H)
+  if (studioStore.activeScene && !studioStore.pendingQueue.length) {
+    applyBuiltScene(studioStore.activeScene, {
+      preserveTime: true,
+      morph: false,
+      autoPlay: Boolean(studioStore.isPlaying),
+      startTime: studioStore.currentTime,
+      request_id: studioStore.requestId || "restore-state",
+    });
+  }
+
+  // Registrar receptor persistente en StudioStore (drena la cola de comandos pendientes)
+  studioStore.registerStudioReceiver(handleQueuedCommand);
   void initCatalog("binomial_square");
 
   return {
-    openScenePayload(payload) {
+    openScenePayload(payload, opts = {}) {
       stopPlayTimer();
-      applyBuiltScene(payload);
+      applyBuiltScene(payload, opts);
     },
     openSceneById: loadSceneById,
     step(delta, forcedIdx) {
+      if (isDslMode) {
+        if (Number.isInteger(forcedIdx) && activeScene?.markers?.[forcedIdx]) {
+          onAudioInterrupt?.({ reason: "forced_marker" });
+          dslEngine.pause();
+          dslEngine.seek(Number(activeScene.markers[forcedIdx].t) || 0);
+        } else {
+          jumpToMarker(Number(delta) || 1);
+        }
+        return;
+      }
       stopPlayTimer();
       if (Number.isInteger(forcedIdx)) currentStep = forcedIdx;
       else currentStep += Number(delta) || 0;
@@ -1014,8 +1520,20 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice } = {
     },
     playback(cmd) {
       if (cmd === "play") btnPlay.click();
-      else if (cmd === "pause") stopPlayTimer();
+      else if (cmd === "pause") btnPause.click();
       else if (cmd === "restart") btnRestart.click();
+    },
+    controlTimeline(cmd) {
+      return handleQueuedCommand({ action: "timeline", ...cmd });
+    },
+    syncNarrationHold(tStart) {
+      if (isDslMode) dslEngine.syncNarrationHold(tStart);
+    },
+    syncNarrationPlay(tStart, tEnd, audioDurationS) {
+      if (isDslMode) dslEngine.syncNarrationPlay(tStart, tEnd, audioDurationS);
+    },
+    clearNarrationSync() {
+      if (isDslMode) dslEngine.clearNarrationSync();
     },
     updateParameter: (name, value) => applyParameterChange(name, value),
     highlightElement(eid) {
@@ -1028,15 +1546,41 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice } = {
       renderStepOnly();
     },
     pauseAll: () => stopPlayTimer(),
-    getState: () => ({
-      scene_id: activeScene?.scene_id || "",
-      current_step: currentStep,
-      total_steps: activeScene?.steps?.length || 0,
-      parameters: activeScene?.parameters || {},
-      playing,
-    }),
+    getDslEngine: () => dslEngine,
+    getState: () => {
+      const eng = dslEngine.getState();
+      return {
+        scene_id: activeScene?.scene_id || "",
+        engine: isDslMode ? "dsl_continuous" : "legacy_svg",
+        current_step: currentStep,
+        total_steps: isDslMode ? (activeScene?.markers?.length || 1) : (activeScene?.steps?.length || 0),
+        current_time: Number(eng.currentTime.toFixed(3)),
+        duration: Number(eng.duration.toFixed(3)),
+        playing: isDslMode ? eng.playing : playing,
+        speed: eng.speed,
+        camera: eng.camera,
+        parameters: activeScene?.parameters || {},
+        verified_math: activeScene?.verified_math || null,
+        perf: eng.perf,
+      };
+    },
     destroy() {
-      stopPlayTimer();
+      destroyed = true;
+      if (isDslMode && activeScene) {
+        const eng = dslEngine.getState();
+        studioStore.saveSceneState({
+          activeScene,
+          currentTime: eng.currentTime,
+          duration: eng.duration,
+          isPlaying: eng.playing,
+          playbackSpeed: eng.speed,
+          camera: eng.camera,
+        });
+      }
+      studioStore.unregisterStudioReceiver(handleQueuedCommand);
+      stageResizeObserver.disconnect();
+      if (playTimer) { clearInterval(playTimer); playTimer = 0; }
+      dslEngine.destroy();
       clearTimeout(paramDebounce);
     },
   };

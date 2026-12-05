@@ -15,6 +15,7 @@
  */
 import { appendSafeMathML } from "./markdown_math.js";
 import { mountMathStudio } from "./math_studio_ui.js";
+import { studioStore } from "./studio_store.js";
 
 function el(tag, text, cls) {
   const n = document.createElement(tag);
@@ -1108,7 +1109,7 @@ const CALC_DOMAINS = [
   { id: "sim3d", label: "Simulación 3D", ready: true },
 ];
 
-export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync, onNotice, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended, onBack, onMountSim3D } = {}) {
+export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync, onNotice, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended, onBack, onMountSim3D, onAudioInterrupt } = {}) {
   const wb = el("div", undefined, "calc-workbench");
   let payload = initialPayload || null;
   let state = {
@@ -1160,7 +1161,7 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
   let symbolicExpanded = false;
   let animDrawerOpen = false;
   let precision = 3;
-  let activeDomain = state.lab_mode === "multivariable" ? "multivariable" : "differential";
+  let activeDomain = studioStore.activeCalcDomain || (state.lab_mode === "multivariable" ? "multivariable" : "differential");
   let splitRatio = 0.72;
   let pointer = { inside: false, wx: 0, wy: 0, curveY: NaN };
   let lastGeom = null;
@@ -1396,6 +1397,7 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
     const spec = CALC_DOMAINS.find((d) => d.id === domId);
     if (!spec) return;
     activeDomain = domId;
+    studioStore.saveSceneState({ activeCalcDomain: domId });
     for (const [id, btn] of domainBtns.entries()) {
       btn.classList.toggle("active", id === domId);
     }
@@ -1443,6 +1445,7 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
         mathStudioCtrl = mountMathStudio(mathStudioSlot, {
           api,
           onNotice,
+          onAudioInterrupt,
           onBridgeDomain: (targetDom) => selectDomain(targetDom || "differential"),
         });
       }
@@ -2600,12 +2603,14 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
   const ro = new ResizeObserver(() => scheduleDraw());
   ro.observe(canvasWrap);
 
-  // Arranque inicial
+  // Arranque inicial (restaurando dominio activo persistente, p.ej. Math Studio tras volver de otra pestaña)
   applyLayoutSplit();
   ensureContextualControls();
   updateLegend();
   syncTeachingUi();
-  if (payload) {
+  if (activeDomain === "math_studio" || activeDomain === "sim3d") {
+    selectDomain(activeDomain);
+  } else if (payload) {
     updateSidebar();
     scheduleDraw();
     if (payload?.state?.animation?.active) {
@@ -2629,10 +2634,10 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
       return sim3DCtrl;
     },
     getMathStudioCtrl: () => mathStudioCtrl,
-    openMathStudio(scenePayload = null) {
+    openMathStudio(scenePayload = null, opts = {}) {
       selectDomain("math_studio");
       if (scenePayload && mathStudioCtrl) {
-        mathStudioCtrl.openScenePayload(scenePayload);
+        mathStudioCtrl.openScenePayload(scenePayload, opts);
       }
       return mathStudioCtrl;
     },

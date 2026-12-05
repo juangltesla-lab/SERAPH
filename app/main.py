@@ -1007,6 +1007,67 @@ async def build_math_studio_scene(req: MathSceneRequest):
     return res
 
 
+class MathDslComposeRequest(BaseModel):
+    prompt: str = Field(default="", max_length=600)
+    dsl: dict[str, Any] | None = None
+
+
+@app.post("/api/math-studio/compose")
+async def compose_math_studio_dsl(req: MathDslComposeRequest):
+    from .cognitive.math_scene_dsl import compose_dsl_from_prompt, validate_and_compile_dsl
+
+    t0 = time.perf_counter()
+    if req.dsl and isinstance(req.dsl, dict):
+        res = await asyncio.to_thread(validate_and_compile_dsl, req.dsl)
+    else:
+        res = await asyncio.to_thread(compose_dsl_from_prompt, req.prompt)
+        if res is None:
+            res = {"ok": False, "error": "No se reconoció una construcción determinista; usa el agente conversacional o envía dsl."}
+    ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    res["compute_ms"] = ms
+    record("math_studio", "math_studio_compose", ms, "ok" if res.get("ok") else "error", str(res.get("scene_id") or ""))
+    return res
+
+
+class MathDslMutateRequest(BaseModel):
+    scene: dict[str, Any]
+    instruction: str = Field(default="", max_length=400)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    param_name: str = Field(default="", max_length=64)
+    param_value: Any = None
+
+
+@app.post("/api/math-studio/mutate")
+async def mutate_math_studio_dsl(req: MathDslMutateRequest):
+    from .cognitive.math_scene_dsl import mutate_active_dsl_scene
+
+    t0 = time.perf_counter()
+    instr = req.instruction.strip()
+    if not instr and req.param_name:
+        instr = f"cambia {req.param_name} por {req.param_value} sin reiniciar"
+    mut = await asyncio.to_thread(mutate_active_dsl_scene, req.scene, instr)
+    ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    if mut is None:
+        return {"ok": False, "error": "No se pudo mutar la escena activa con esos parámetros.", "compute_ms": ms}
+    record("math_studio", "math_studio_mutate", ms, "ok", str((mut.get("scene") or {}).get("scene_id") or ""))
+    return {"ok": True, **mut, "compute_ms": ms}
+
+
+@app.get("/api/math-studio/lifecycle")
+async def get_math_studio_lifecycle(limit: int = 80):
+    events = list(getattr(app.state, "studio_lifecycle_log", []) or [])
+    counts: dict[str, int] = {}
+    for ev in events:
+        st = str(ev.get("stage") or "UNKNOWN")
+        counts[st] = counts.get(st, 0) + 1
+    return {
+        "ok": True,
+        "total_events": len(events),
+        "stage_counts": counts,
+        "events": events[-max(1, min(limit, 300)):],
+    }
+
+
 @app.get("/api/observability/metrics")
 async def get_observability_metrics():
     """Métricas estructuradas de observabilidad (SERAPH V3 · Sec. 31)."""

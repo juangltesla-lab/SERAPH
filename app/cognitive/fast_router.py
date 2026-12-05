@@ -17,6 +17,11 @@ import unicodedata
 from typing import Any
 
 from .. import config
+from .math_scene_dsl import (
+    compose_dsl_from_prompt,
+    is_silent_only_request,
+    mutate_active_dsl_scene,
+)
 
 # ---------------------------------------------------------------------------
 # 1. Normalización y clasificación de intención docente (Sección 3)
@@ -341,10 +346,12 @@ def spoken_spanish_to_expr(raw: str) -> str:
 class FastCommandRouter:
     """Enrutador determinista de baja latencia para instrucciones frecuentes de aula."""
 
-    def route(self, text: str) -> dict[str, Any] | None:
+    def route(self, text: str, *, active_scene: dict[str, Any] | None = None) -> dict[str, Any] | None:
         q = _norm(text)
-        if not q or len(q) > 260:
+        if not q or len(q) > 420:
             return None
+
+        silent_only = is_silent_only_request(text)
 
         # A. STOP inmediato (máxima prioridad)
         if STOP_PATTERNS.fullmatch(q):
@@ -361,20 +368,65 @@ class FastCommandRouter:
                 "action": "high_five",
                 "intent_class": "ACTION",
                 "requires_ack": True,
-                "reply": "¡Choca esos cinco!",
+                "reply": "" if silent_only else "¡Choca esos cinco!",
             }
 
-        # B. Pausa / Continúa / Navegación de pasos / Reinicio
+        # A3. Narración audiovisual sincronizada de la escena activa ("Explícalo", "Nárralo")
+        if active_scene and active_scene.get("engine") == "dsl_continuous" and re.fullmatch(
+            r"(?:explicalo|explicamelo|explicala|explicamela|narralo|narra\s+la\s+escena|"
+            r"explica\s+(?:esta\s+escena|lo\s+que\s+vemos|esto|la\s+animacion|la\s+demostracion))(?:\s+paso\s+a\s+paso)?",
+            q,
+        ):
+            return {
+                "action": "narrate_active_scene",
+                "intent_class": "EXPLANATION",
+                "requires_ack": True,
+                "reply": "",
+            }
+
+        # A4. Mutación incremental contextual sobre escena MathSceneDSL activa (PRUEBA E y Secciones 7-8)
+        if active_scene and active_scene.get("engine") == "dsl_continuous":
+            mut = mutate_active_dsl_scene(active_scene, text)
+            if mut is not None:
+                if mut.get("kind") == "timeline_control":
+                    tl_extra = {k: v for k, v in mut.items() if k not in {"kind", "reply", "request_id"}}
+                    return {
+                        "action": "math_studio_timeline",
+                        **tl_extra,
+                        "intent_class": "ACTION",
+                        "requires_ack": True,
+                        "silent": silent_only,
+                        "reply": "" if silent_only else str(mut.get("reply") or "Listo."),
+                    }
+                return {
+                    "action": "mutate_dsl_scene",
+                    "scene": mut["scene"],
+                    "preserve_time": bool(mut.get("preserve_time", True)),
+                    "morph": True,
+                    "seek_to_new_action": bool(mut.get("seek_to_new_action", False)),
+                    "intent_class": "ACTION",
+                    "requires_ack": True,
+                    "silent": silent_only,
+                    "reply": "" if silent_only else str(mut.get("reply") or "Listo."),
+                }
+
+        # B. Pausa / Continúa / Navegación / Velocidad / Reinicio
         if re.fullmatch(r"pausa(?:r)?(?:\s+la\s+(?:animacion|explicacion|demostracion))?", q):
-            return {"action": "pause_all", "intent_class": "ACTION", "requires_ack": True, "reply": "Pausado."}
+            return {"action": "pause_all", "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Pausado."}
         if re.fullmatch(r"(?:continua|continuar|sigue|reanuda|reanudar|reproduce|reproducir)(?:\s+(?:la\s+(?:animacion|explicacion|demostracion)|desde\s+donde\s+quedamos))?", q):
-            return {"action": "resume_all", "intent_class": "ACTION", "requires_ack": True, "reply": "Continuamos."}
+            return {"action": "resume_all", "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Seguimos."}
         if re.fullmatch(r"(?:siguiente\s+paso|avanza(?:\s+un\s+paso|\s+al\s+siguiente\s+paso)?|paso\s+siguiente|siguiente\s+etapa)", q):
-            return {"action": "studio_or_card_step", "delta": 1, "intent_class": "ACTION", "requires_ack": True, "reply": "Siguiente paso."}
-        if re.fullmatch(r"(?:paso\s+anterior|retrocede(?:\s+un\s+paso)?|anterior\s+paso|etapa\s+anterior)", q):
-            return {"action": "studio_or_card_step", "delta": -1, "intent_class": "ACTION", "requires_ack": True, "reply": "Paso anterior."}
+            return {"action": "studio_or_card_step", "delta": 1, "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Siguiente."}
+        if re.fullmatch(r"(?:paso\s+anterior|retrocede(?:\s+un\s+paso)?|anterior\s+paso|etapa\s+anterior|regresa\s+al\s+momento\s+anterior)", q):
+            return {"action": "studio_or_card_step", "delta": -1, "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Anterior."}
         if re.fullmatch(r"(?:reinicia|reiniciar|empieza\s+de\s+nuevo|vuelve\s+al\s+inicio\s+de\s+la\s+animacion)(?:\s+(?:la\s+(?:animacion|escena|demostracion)))?", q):
-            return {"action": "studio_restart", "intent_class": "ACTION", "requires_ack": True, "reply": "Reiniciado."}
+            return {"action": "studio_restart", "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Reiniciado."}
+        if re.search(r"\b(?:reduce\s+la\s+velocidad|mas\s+lento|mas\s+despacio|baja\s+la\s+velocidad)\b", q):
+            return {"action": "math_studio_timeline", "command": "set_speed", "speed": 0.5, "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Velocidad a la mitad."}
+        if re.search(r"\b(?:aumenta\s+la\s+velocidad|mas\s+rapido|acelera\s+la\s+animacion)\b", q):
+            return {"action": "math_studio_timeline", "command": "set_speed", "speed": 1.5, "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Velocidad aumentada."}
+        if re.search(r"\bvelocidad\s+normal\b", q):
+            return {"action": "math_studio_timeline", "command": "set_speed", "speed": 1.0, "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Velocidad normal."}
 
         # C. Controles directos de cálculo (derivada, segunda derivada, tangente, secante, zoom, vista)
         if re.fullmatch(r"(?:activa|activar|muestra|mostrar|enciende|pon)\s+(?:la\s+)?(?:primera\s+)?derivada", q):
@@ -438,9 +490,40 @@ class FastCommandRouter:
                 "reply": f"Navegando hacia {m_astro.group(1).upper()}.",
             }
 
-        # F. Escenas de SERAPH Math Studio (prioridad ANTES que graficación genérica para que «hazme la simulación del binomio al cuadrado» jamás se pierda)
+        # F0. Motor dinámico paramétrico MathSceneDSL (Pruebas A, B, C, D, F, I y construcciones arbitrarias)
+        dsl_scene = compose_dsl_from_prompt(text)
+        if dsl_scene is not None and dsl_scene.get("ok"):
+            wants_narrate = (not silent_only) and bool(
+                re.search(r"\b(?:y\s+explica(?:lo|melo)?|explica(?:lo|melo)?\s+paso\s+a\s+paso|narra(?:lo)?)\b", q)
+            )
+            vm = dsl_scene.get("verified_math") or {}
+            if silent_only or wants_narrate:
+                short_reply = ""
+            elif "final_position" in vm:
+                dist = vm.get("distance_to_origin")
+                short_reply = f"Aquí está. Llegamos a {vm['final_position']}." if not dist else f"Aquí está. Llegamos a {vm['final_position']}; distancia al origen: {dist}."
+            elif "total_area" in vm:
+                tot = int(vm["total_area"]) if float(vm["total_area"]).is_integer() else vm["total_area"]
+                short_reply = f"Aquí está. Área total: {tot}."
+            elif "with_parentheses" in vm and "without_parentheses" in vm:
+                short_reply = "Aquí está la comparación con y sin paréntesis."
+            else:
+                short_reply = "Aquí está."
+            return {
+                "action": "open_dsl_scene",
+                "scene": dsl_scene,
+                "narrate_after": wants_narrate,
+                "silent": silent_only,
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": short_reply,
+            }
+
+        # F. Escenas de biblioteca SERAPH Math Studio (fallback para escenas aún en SVG legacy)
         scene_cmd = self._match_math_studio_scene(q)
         if scene_cmd is not None:
+            if silent_only:
+                scene_cmd = dict(scene_cmd, reply="", silent=True)
             return scene_cmd
 
         # G. Graficación rápida directa ("Grafica equis al cuadrado", "Hazme la gráfica de x^3 - 2x", "Simula la función seno de equis")

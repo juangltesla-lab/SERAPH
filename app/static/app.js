@@ -7,6 +7,7 @@ import { createGestureController } from "./gesture_controller.js";
 import { createHighFiveOverlay } from "./high_five_fx.js";
 import { mountSim3DStage } from "./sim3d_stage.js";
 import { renderRichMath, renderUniversalContent } from "./markdown_math.js";
+import { studioStore } from "./studio_store.js";
 
 const highFiveFx = createHighFiveOverlay();
 let labLockedForTurn = false;
@@ -555,6 +556,23 @@ const lab = createLabController(el("lab-host"), {
       socket.send(JSON.stringify({ type: "calculus_state_sync", state: snapshot }));
     }
   },
+  onAudioInterrupt: () => {
+    if (output.pending() || busy) {
+      silence();
+      if (ready && socket?.readyState === WebSocket.OPEN) {
+        try { control("interrupt"); } catch {}
+      }
+    }
+    lab.getMathStudioCtrl?.()?.clearNarrationSync?.();
+  },
+});
+
+studioStore.setWsEmitter((ev) => {
+  if (ready && socket?.readyState === WebSocket.OPEN) {
+    try {
+      socket.send(JSON.stringify({ type: "studio_lifecycle", ...ev }));
+    } catch {}
+  }
 });
 
 const output = player({
@@ -579,6 +597,16 @@ const output = player({
       presentAudioSubtitle(packet);
     }
     book.highlightAudioSync(packet);
+    if (packet.narration_sync && typeof packet.narration_sync === "object") {
+      const ns = packet.narration_sync;
+      const msCtrl = lab.getMathStudioCtrl?.();
+      if (msCtrl?.syncNarrationPlay) {
+        const span = Math.max(0.5, Number(ns.t_end || 1) - Number(ns.t_start || 0));
+        const textDur = Math.max(0.9, (String(packet.segment_text || "").length || 20) / 14.5);
+        const estDur = Number(packet.estimated_duration_s || 0) > 0.3 ? Number(packet.estimated_duration_s) : Math.max(span, textDur);
+        msCtrl.syncNarrationPlay(Number(ns.t_start || 0), Number(ns.t_end || span), estDur);
+      }
+    }
     // Sincronizar expresividad facial/anillos y dirección de mirada con el segmento reproducido
     const modeNow = getMode();
     const cue = packet.expression_cue || {};
@@ -596,6 +624,7 @@ const output = player({
   end: (event) => {
     book.highlightAudioSync(null);
     if (event === "cancelado") {
+      lab.getMathStudioCtrl?.()?.clearNarrationSync?.();
       setLifecycle("interrupcion");
       hideSubtitleImmediately();
       setExpression({ intent: "reposo", intensity: 0.45, gazeTarget: "front" });
@@ -603,6 +632,7 @@ const output = player({
     report(event);
   },
   failure: (err) => {
+    lab.getMathStudioCtrl?.()?.clearNarrationSync?.();
     setLifecycle("error_recuperable");
     report("error");
     if (err?.reason === "autoplay_blocked") {
@@ -613,6 +643,7 @@ const output = player({
   },
   drained: () => {
     subtitleDrivenByAudio = false;
+    lab.getMathStudioCtrl?.()?.clearNarrationSync?.();
     if (ready && micReady && socket?.readyState === WebSocket.OPEN) {
       try { socket.send(JSON.stringify({ type: "mic_flush" })); } catch {}
     }
@@ -749,6 +780,7 @@ async function handleUiCommand(cmd) {
   if (action === "hard_stop") {
     activeVisionRunId++;
     silence();
+    lab.getMathStudioCtrl?.()?.clearNarrationSync?.();
     lab.pauseAllAnimations?.();
     idle();
     showSystemToast("Interrupción ejecutada: voz y animaciones detenidas.", "info");
@@ -756,6 +788,7 @@ async function handleUiCommand(cmd) {
   }
   if (action === "pause_all") {
     if (!output.isPaused()) await output.togglePause();
+    lab.getMathStudioCtrl?.()?.clearNarrationSync?.();
     lab.pauseAllAnimations?.();
     return;
   }
@@ -814,9 +847,36 @@ async function handleUiCommand(cmd) {
       labLockedForTurn = true;
       setMode("lab");
     }
-    const msCtrl = lab.openMathStudio?.(cmd.payload);
+    const msCtrl = lab.openMathStudio?.(cmd.payload, {
+      request_id: cmd.request_id || cmd.payload?.request_id || "",
+      preserve_time: Boolean(cmd.preserve_time),
+      morph: Boolean(cmd.morph),
+      auto_play: cmd.auto_play !== false,
+      start_time: cmd.start_time ?? null,
+      seek_to_new_action: Boolean(cmd.seek_to_new_action),
+    });
     ackOk = Boolean(msCtrl);
     ackDetail = cmd.payload?.scene_id || "math_studio";
+    return;
+  }
+  if (action === "math_studio_timeline") {
+    const res = lab.controlMathTimeline?.(cmd);
+    ackOk = res?.ok !== false;
+    ackDetail = cmd.command || "timeline";
+    return;
+  }
+  if (action === "math_studio_narrate_sync") {
+    toggleSheet(null, false);
+    labLockedForTurn = true;
+    setMode("lab");
+    const msCtrl = lab.getMathStudioCtrl?.() || lab.openMathStudio?.(null, { request_id: cmd.request_id || "" });
+    if (cmd.phase === "prepare" && cmd.t_start !== undefined) {
+      msCtrl?.syncNarrationHold?.(Number(cmd.t_start) || 0);
+    } else if (cmd.phase === "clear") {
+      msCtrl?.clearNarrationSync?.();
+    }
+    ackOk = Boolean(msCtrl);
+    ackDetail = cmd.phase || "narrate_sync";
     return;
   }
   if (action === "high_five") {

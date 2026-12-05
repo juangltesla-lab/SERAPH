@@ -12,6 +12,7 @@ import { appendSafeMathML, appendSafeSvg, renderDefinitionSymbol } from "./markd
 import { renderFluidsWorkbench } from "./fluids_ui.js";
 import { renderCalculusWorkbench } from "./calculus_ui.js";
 import { createHilBench } from "./hil.js";
+import { studioStore } from "./studio_store.js";
 
 function el(tag, text, cls) {
   const n = document.createElement(tag);
@@ -764,7 +765,7 @@ const TAB_SESSION_ID = (() => {
   }
 })();
 
-export function createLabController(container, { onBack, onReplay, onNotice, onCatalogChange, onAstroLayerConfirmed, onAstroStateSync, onFluidStateSync, onCalculusStateSync, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended, onMountSim3D } = {}) {
+export function createLabController(container, { onBack, onReplay, onNotice, onCatalogChange, onAstroLayerConfirmed, onAstroStateSync, onFluidStateSync, onCalculusStateSync, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended, onMountSim3D, onAudioInterrupt } = {}) {
   let activeSimulation = null;
   let currentCard = null;
   let currentFocusedEq = null;
@@ -776,7 +777,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
   let activeAbortCtrl = null;
   let liveParamValues = {};
   let liveRefs = {};
-  let activeTab = "calculus"; // calculus | sim | fluids | hil | astro | web
+  let activeTab = studioStore.activeLabTab || "calculus"; // calculus | sim | fluids | hil | astro | web
   let activePlayback = null;
   let calculusPayload = null;
   let calculusCtrl = null;
@@ -2493,6 +2494,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         if (activeTab === tid) return;
         if (activeTab === "astro") releaseAladin();
         activeTab = tid;
+        studioStore.saveSceneState({ activeLabTab: tid });
         render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
       };
       tabs.append(tb);
@@ -2521,6 +2523,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         api,
         initialPayload: calculusPayload,
         onNotice,
+        onAudioInterrupt,
         isTeachingMode: () => Boolean(isTeachingMode?.()),
         onToggleTeachingMode: (val) => onToggleTeachingMode?.(val),
         onSetRendererSuspended: (flag) => onSetRendererSuspended?.(flag),
@@ -4396,12 +4399,34 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       }
       return calculusCtrl?.openSim3D?.() || null;
     },
-    openMathStudio(scenePayload = null) {
+    openMathStudio(scenePayload = null, opts = {}) {
+      const reqId = String(opts.request_id || scenePayload?.request_id || "");
+      studioStore.saveSceneState({ activeLabTab: "calculus", activeCalcDomain: "math_studio" });
+      studioStore.emitLifecycle("LAB_OPENED", reqId, { tab: "calculus", domain: "math_studio" });
       if (activeTab !== "calculus" || !calculusCtrl || !container.querySelector(".calc-workbench")) {
         activeTab = "calculus";
         render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
       }
-      return calculusCtrl?.openMathStudio?.(scenePayload) || null;
+      calculusCtrl?.selectDomain?.("math_studio");
+      if (scenePayload) {
+        studioStore.enqueueCommand({
+          action: "open_scene",
+          payload: scenePayload,
+          request_id: reqId,
+          preserve_time: Boolean(opts.preserve_time || opts.preserveTime),
+          morph: Boolean(opts.morph),
+          auto_play: opts.auto_play !== false && opts.autoPlay !== false,
+          start_time: opts.start_time ?? opts.startTime ?? null,
+          seek_to_new_action: Boolean(opts.seek_to_new_action || opts.seekToNewAction),
+        });
+      }
+      return calculusCtrl?.getMathStudioCtrl?.() || null;
+    },
+    controlMathTimeline(cmd = {}) {
+      return studioStore.enqueueCommand({ action: "timeline", ...cmd });
+    },
+    getMathStudioCtrl() {
+      return calculusCtrl?.getMathStudioCtrl?.() || null;
     },
     pauseAllAnimations() {
       stopPlayback();
@@ -4461,6 +4486,11 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       // Si ya estamos en Astronomía con Aladin vivo en el DOM, NO destruir la instancia; solo reactivar el estado
       if (activeTab === "astro" && aladinInstance && aladinHostEl && document.body.contains(aladinHostEl)) {
         captureLiveAladinSnapshot({ viewActive: true, flush: true });
+        return;
+      }
+      // Si ya estamos en Cálculo / Math Studio con el workbench vivo, NO destruirlo ni reiniciar estado
+      if (activeTab === "calculus" && calculusCtrl && container.querySelector(".calc-workbench")) {
+        calculusCtrl.syncTeachingUi?.();
         return;
       }
       render({ card, focusedEquation, simulation: activeSimulation });
