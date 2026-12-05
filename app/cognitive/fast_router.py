@@ -28,8 +28,201 @@ def _norm(text: str) -> str:
         if not unicodedata.combining(c)
     )
     clean = re.sub(r"^[¿¡\s]+", "", clean)
-    clean = re.sub(r"^(?:hola\s+|oye\s+|ok\s+)?seraph\s*[,.:;!¡¿?]*\s*", "", clean, flags=re.I)
+    clean = re.sub(r"^(?:hola\s+|oye\s+|ok\s+|bueno\s+|a\s+ver\s+)?seraph\s*[,.:;!¡¿?]*\s*", "", clean, flags=re.I)
+    clean = re.sub(r"^(?:por\s+favor\s*[,.:;]?\s*)+", "", clean, flags=re.I)
+    clean = re.sub(r"(?:\s*[,.:;]?\s*por\s+favor)+$", "", clean, flags=re.I)
     return re.sub(r"[¿?¡!.,;]+$", "", clean).strip().lower()
+
+
+HIGH_FIVE_PATTERNS = re.compile(
+    r"\b(?:high\s*five|hi\s*five|hai\s*faiv|jai\s*fai|choca(?:me)?\s+(?:las|los|esos)\s+cinco|"
+    r"chocalas|dame\s+(?:esos|los|las)?\s*cinco|choquemos\s+(?:los|las)\s+cinco|cinco\s+arriba)\b",
+    re.I,
+)
+
+ACTION_VERBS_RE = (
+    r"\b(?:demuestra|demostracion|muestra|muestrame|ilustra|abre|abreme|visualiza|visualizacion|"
+    r"representa|representacion|simula|simulame|simulacion|haz|hazme|pon|ponme|crea|construye|"
+    r"genera|ensename|quiero\s+ver|vamos\s+a\s+ver|puedes\s+(?:hacer|mostrar|simular|abrir|poner)|"
+    r"resuelve|suma|resta|grafica|dibuja|traza)\b"
+)
+
+
+def detect_math_studio_scene(text: str) -> dict[str, Any] | None:
+    """Detecta de forma determinista cualquier escena implementada de SERAPH Math Studio.
+
+    Funciona incluso con muletillas habladas («hazme la simulación, la representación del binomio al cuadrado»),
+    variantes de STT y solicitudes largas o explicativas (para garantizar que la pizarra SIEMPRE se abra).
+    """
+    q = _norm(text)
+    if not q:
+        return None
+    has_action = bool(re.search(ACTION_VERBS_RE, q))
+
+    # 1. Binomio al cuadrado (a+b)^2
+    if re.search(
+        r"\b(?:binomio\s+(?:al\s+)?cuadrado|cuadrado\s+de\s+un\s+binomio|"
+        r"(?:a\s*\+\s*b|a\s+mas\s+b)\s*(?:\^2|\*\*2|al\s+cuadrado))\b",
+        q,
+    ) or re.search(r"\(\s*a\s*\+\s*b\s*\)\s*(?:\^2|\*\*2|²|al\s+cuadrado)", q):
+        return {
+            "action": "open_math_scene",
+            "scene_id": "binomial_square",
+            "parameters": {"a": 3, "b": 2},
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Demostración geométrica del binomio al cuadrado lista en el primer paso.",
+        }
+
+    # 2. Binomio al cubo (a+b)^3
+    if re.search(
+        r"\b(?:binomio\s+(?:al\s+)?cubo|cubo\s+de\s+un\s+binomio|"
+        r"(?:a\s*\+\s*b|a\s+mas\s+b)\s*(?:\^3|\*\*3|al\s+cubo))\b",
+        q,
+    ) or re.search(r"\(\s*a\s*\+\s*b\s*\)\s*(?:\^3|\*\*3|³|al\s+cubo)", q):
+        return {
+            "action": "open_math_scene",
+            "scene_id": "binomial_cube",
+            "parameters": {"a": 2, "b": 1},
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Binomio al cubo cargado en su primera etapa.",
+        }
+
+    # 3. Teorema de Pitágoras
+    if re.search(r"\b(?:pitagoras|teorema\s+de\s+pitagoras)\b", q) and (has_action or len(q) <= 42):
+        return {
+            "action": "open_math_scene",
+            "scene_id": "pythagorean_rearrangement",
+            "parameters": {"a": 3, "b": 4},
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Demostración visual de Pitágoras abierta en el paso inicial.",
+        }
+
+    # 4. Diferencia de cuadrados
+    if re.search(r"\b(?:diferencia\s+de\s+cuadrados|a\^2\s*-\s*b\^2|a\s+al\s+cuadrado\s+menos\s+b\s+al\s+cuadrado)\b", q):
+        return {
+            "action": "open_math_scene",
+            "scene_id": "difference_of_squares",
+            "parameters": {"a": 5, "b": 2},
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Diferencia de cuadrados abierta en el paso inicial.",
+        }
+
+    # 5. Recta numérica y enteros negativos
+    if re.search(r"\b(?:enteros\s+negativos|recta\s+numerica)\b", q) and (has_action or len(q) <= 45):
+        return {
+            "action": "open_math_scene",
+            "scene_id": "number_line_integers",
+            "parameters": {"a": -3, "b": -5},
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Recta numérica con enteros negativos lista.",
+        }
+
+    # 6. Fracciones visuales / denominador común
+    if re.search(r"\b(?:1/2\s*\+\s*1/3|un\s+medio\s+mas\s+un\s+tercio|denominador\s+comun|suma\s+de\s+fracciones|fracciones)\b", q) and (has_action or len(q) <= 45):
+        return {
+            "action": "open_math_scene",
+            "scene_id": "fractions_visual",
+            "parameters": {"n1": 1, "d1": 2, "n2": 1, "d2": 3, "op": "add"},
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Escena de fracciones con denominador común lista.",
+        }
+
+    # 7. Jerarquía de operaciones / paréntesis
+    if re.search(r"\b(?:jerarquia\s+de\s+operaciones|orden\s+de\s+operaciones|uso\s+de\s+parentesis|parentesis\s+y\s+signos)\b", q):
+        return {
+            "action": "open_math_scene",
+            "scene_id": "order_of_operations",
+            "parameters": {"preset": "nested_neg"},
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Jerarquía de operaciones abierta en el paso inicial.",
+        }
+
+    # 8. Leyes de exponentes / potencias
+    if re.search(r"\b(?:ley(?:es)?\s+de\s+(?:los\s+)?exponentes|ley(?:es)?\s+de\s+potencias)\b", q):
+        return {
+            "action": "open_math_scene",
+            "scene_id": "exponent_laws",
+            "parameters": {"base": 2, "m": 3, "n": 2, "law": "product"},
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Escena de leyes de exponentes lista.",
+        }
+
+    # 9. Simplificación de radicales
+    m_rad = re.search(r"(?:simplifica\w*|radical\w*|escena|simula\w*|muestra\w*).*?(?:raiz(?:\s+cuadrada)?\s+de\s+|sqrt\s*\(\s*)(\d+)", q)
+    if m_rad:
+        return {
+            "action": "open_math_scene",
+            "scene_id": "radical_simplification",
+            "parameters": {"radicand": int(m_rad.group(1))},
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": f"Simplificación de raíz de {m_rad.group(1)} lista.",
+        }
+
+    # 10. Simplificación racional con hueco de dominio
+    if re.search(r"\(\s*x\s*(?:\^2|\*\*2|²)\s*-\s*9\s*\)\s*/\s*\(\s*x\s*-\s*3\s*\)|fraccion(?:es)?\s+algebraica|simplificacion\s+racional", q):
+        return {
+            "action": "open_math_scene",
+            "scene_id": "rational_simplification",
+            "parameters": {"a": 3},
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Simplificación racional con restricción de dominio lista.",
+        }
+
+    # 11. Balanza virtual de ecuaciones
+    if re.search(r"\b(?:balanza\s+(?:virtual|de\s+ecuaciones|algebraica)|despeje\s+de\s+variables)\b", q):
+        return {
+            "action": "open_math_scene",
+            "scene_id": "balance_equation",
+            "parameters": {"a": 2, "b": 3, "c": 11},
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Balanza virtual de ecuaciones lista.",
+        }
+
+    # 12. Primos / MCM / MCD
+    if re.search(r"\b(?:factorizacion\s+prima|minimo\s+comun\s+multiplo|maximo\s+comun\s+divisor|mcm\s+y\s+mcd)\b", q) and has_action:
+        return {
+            "action": "open_math_scene",
+            "scene_id": "primes_lcm_gcd",
+            "parameters": {"a": 12, "b": 18},
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Escena de factorización prima, MCM y MCD lista.",
+        }
+
+    # 13. Porcentajes y proporcionalidad
+    if re.search(r"\b(?:porcentajes?\s+y\s+proporcionalidad|cuadricula\s+de\s+porcentaje)\b", q) and has_action:
+        return {
+            "action": "open_math_scene",
+            "scene_id": "ratios_percentages",
+            "parameters": {"percent": 35, "base": 200},
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Escena visual de porcentajes y proporcionalidad lista.",
+        }
+
+    # 14. Multiplicación / factorización de polinomios (modelo de áreas)
+    if re.search(r"\b(?:factorizacion\s+de\s+polinomios|multiplicacion\s+de\s+polinomios|modelo\s+de\s+areas)\b", q) and has_action:
+        return {
+            "action": "open_math_scene",
+            "scene_id": "polynomial_ops",
+            "parameters": {"p": 2, "q": 3},
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Modelo geométrico de polinomios listo.",
+        }
+
+    return None
 
 
 STOP_PATTERNS = re.compile(
@@ -150,7 +343,7 @@ class FastCommandRouter:
 
     def route(self, text: str) -> dict[str, Any] | None:
         q = _norm(text)
-        if not q or len(q) > 160:
+        if not q or len(q) > 260:
             return None
 
         # A. STOP inmediato (máxima prioridad)
@@ -160,6 +353,15 @@ class FastCommandRouter:
                 "intent_class": "STOP",
                 "requires_ack": False,
                 "reply": "",
+            }
+
+        # A2. Gesto interactivo High Five ("high five", "choca las cinco", "dame esos cinco")
+        if HIGH_FIVE_PATTERNS.search(q):
+            return {
+                "action": "high_five",
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": "¡Choca esos cinco!",
             }
 
         # B. Pausa / Continúa / Navegación de pasos / Reinicio
@@ -220,14 +422,14 @@ class FastCommandRouter:
                 "requires_ack": True,
                 "reply": "Analizando la región celeste señalada.",
             }
-        m_astro = re.fullmatch(
-            r"(?:navega\s+a|ve\s+a|apunta\s+a|muestra|enfoca|centra\s+en)\s+"
+        m_astro = re.search(
+            r"\b(?:navega\s+a|ve\s+a|apunta\s+a|muestra(?:me)?|enfoca|centra\s+en|llevame\s+a|ir\s+a)\s+"
             r"(?:(?:la|el|las|los)\s+)?"
             r"(?:(?:nebulosa|galaxia|estrella(?:\s+(?:doble|binaria))?|cumulo|sistema)\s+(?:de\s+)?)?"
-            r"(m\s*\d+|albireo|andromeda|orion|mizar|alcor|sirio|sirius|pleyades|aguila|anillo|hercules|ic\s*\d+|ngc\s*\d+)",
+            r"(m\s*\d+|albireo|andromeda|orion|mizar|alcor|sirio|sirius|pleyades|aguila|anillo|hercules|ic\s*\d+|ngc\s*\d+)\b",
             q,
         )
-        if m_astro:
+        if m_astro and not EXPLANATION_PATTERNS.search(q):
             return {
                 "action": "astro_fast_goto",
                 "target": m_astro.group(1).strip(),
@@ -236,11 +438,19 @@ class FastCommandRouter:
                 "reply": f"Navegando hacia {m_astro.group(1).upper()}.",
             }
 
-        # F. Graficación rápida directa ("Grafica equis al cuadrado", "Grafica x^3 - 2x")
-        m_plot = re.match(r"^(?:grafica|graficar|dibuja|traza)\s+(.+)$", q)
+        # F. Escenas de SERAPH Math Studio (prioridad ANTES que graficación genérica para que «hazme la simulación del binomio al cuadrado» jamás se pierda)
+        scene_cmd = self._match_math_studio_scene(q)
+        if scene_cmd is not None:
+            return scene_cmd
+
+        # G. Graficación rápida directa ("Grafica equis al cuadrado", "Hazme la gráfica de x^3 - 2x", "Simula la función seno de equis")
+        m_plot = re.search(
+            r"(?:^|(?:hazme|ponme|muestrame|quiero\s+ver)\s+(?:la\s+)?)(?:grafica(?:me|r)?|dibuja(?:me)?|traza(?:me)?|(?:grafica|simulacion)\s+de(?:\s+la\s+funcion)?|simula(?:me)?\s+la\s+funcion)\s+(.+)$",
+            q,
+        )
         if m_plot and not re.search(r"\b(y\s+explica|detalladamente|paso\s+a\s+paso)\b", q):
             expr_cand = spoken_spanish_to_expr(m_plot.group(1))
-            if expr_cand and len(expr_cand) <= 80 and not re.search(r"\b(estrellas|galaxia|nebulosa|aladin|binomio|pitagoras)\b", expr_cand):
+            if expr_cand and len(expr_cand) <= 80 and not re.search(r"\b(estrellas|galaxia|nebulosa|aladin|binomio|pitagoras|fraccion|balanza|exponentes)\b", expr_cand):
                 return {
                     "action": "fast_plot_function",
                     "expr": expr_cand,
@@ -249,183 +459,128 @@ class FastCommandRouter:
                     "reply": "Listo.",
                 }
 
-        # F. Escenas de SERAPH Math Studio (apertura instantánea sin monólogo)
-        scene_cmd = self._match_math_studio_scene(q)
-        if scene_cmd is not None:
-            return scene_cmd
-
         return None
 
     def _match_math_studio_scene(self, q: str) -> dict[str, Any] | None:
-        # Si piden explícitamente explicación extensa/detallada, dejar que pase a EXPLANATION o ejecutar escena + explicar
+        # Si piden explícitamente explicación extensa/detallada, dejamos pasar al LLM
+        # (session.py igualmente abrirá la escena en Math Studio de forma determinista con detect_math_studio_scene)
         if EXPLANATION_PATTERNS.search(q):
             return None
-
-        if re.search(r"\b(binomio\s+al\s+cuadrado|\(\s*a\s*\+\s*b\s*\)\s*(?:\^2|\*\*2|al\s+cuadrado))\b", q):
-            return {
-                "action": "open_math_scene",
-                "scene_id": "binomial_square",
-                "parameters": {"a": 3, "b": 2},
-                "intent_class": "ACTION",
-                "requires_ack": True,
-                "reply": "Demostración geométrica del binomio al cuadrado lista en el primer paso.",
-            }
-        if re.search(r"\b(binomio\s+al\s+cubo|\(\s*a\s*\+\s*b\s*\)\s*(?:\^3|\*\*3|al\s+cubo))\b", q):
-            return {
-                "action": "open_math_scene",
-                "scene_id": "binomial_cube",
-                "parameters": {"a": 2, "b": 1},
-                "intent_class": "ACTION",
-                "requires_ack": True,
-                "reply": "Binomio al cubo cargado en su primera etapa.",
-            }
-        if re.search(r"\b(pitagoras|teorema\s+de\s+pitagoras)\b", q) and re.search(r"\b(demuestra|muestra|ilustra|abre|visualiza|representa)\b", q):
-            return {
-                "action": "open_math_scene",
-                "scene_id": "pythagorean_rearrangement",
-                "parameters": {"a": 3, "b": 4},
-                "intent_class": "ACTION",
-                "requires_ack": True,
-                "reply": "Demostración visual de Pitágoras abierta en el paso inicial.",
-            }
-        if re.search(r"\b(diferencia\s+de\s+cuadrados|a\^2\s*-\s*b\^2)\b", q) and re.search(r"\b(demuestra|muestra|ilustra|abre|representa)\b", q):
-            return {
-                "action": "open_math_scene",
-                "scene_id": "difference_of_squares",
-                "parameters": {"a": 5, "b": 2},
-                "intent_class": "ACTION",
-                "requires_ack": True,
-                "reply": "Diferencia de cuadrados abierta en el paso inicial.",
-            }
-        if re.search(r"\b(enteros\s+negativos|recta\s+numerica)\b", q) and re.search(r"\b(representa|muestra|ilustra|suma|resta|abre)\b", q):
-            return {
-                "action": "open_math_scene",
-                "scene_id": "number_line_integers",
-                "parameters": {"a": -3, "b": -5},
-                "intent_class": "ACTION",
-                "requires_ack": True,
-                "reply": "Recta numérica con enteros negativos lista.",
-            }
-        if re.search(r"\b(1/2\s*\+\s*1/3|un\s+medio\s+mas\s+un\s+tercio|denominador\s+comun|fracciones)\b", q) and re.search(r"\b(ilustra|muestra|representa|suma|abre)\b", q):
-            return {
-                "action": "open_math_scene",
-                "scene_id": "fractions_visual",
-                "parameters": {"n1": 1, "d1": 2, "n2": 1, "d2": 3, "op": "add"},
-                "intent_class": "ACTION",
-                "requires_ack": True,
-                "reply": "Escena de fracciones con denominador común lista.",
-            }
-        if re.search(r"\b(jerarquia\s+de\s+operaciones|parentesis|orden\s+de\s+operaciones)\b", q) and re.search(r"\b(resuelve|muestra|ilustra|abre|representa|paso)\b", q):
-            return {
-                "action": "open_math_scene",
-                "scene_id": "order_of_operations",
-                "parameters": {"preset": "nested_neg"},
-                "intent_class": "ACTION",
-                "requires_ack": True,
-                "reply": "Jerarquía de operaciones abierta en el paso inicial.",
-            }
-        if re.search(r"\b(ley(?:es)?\s+de\s+exponentes|ley\s+de\s+potencias)\b", q) and re.search(r"\b(demuestra|muestra|ilustra|abre|representa)\b", q):
-            return {
-                "action": "open_math_scene",
-                "scene_id": "exponent_laws",
-                "parameters": {"base": 2, "m": 3, "n": 2, "law": "product"},
-                "intent_class": "ACTION",
-                "requires_ack": True,
-                "reply": "Escena de leyes de exponentes lista.",
-            }
-        m_rad = re.search(r"(?:simplifica|radical)\s+(?:la\s+)?(?:raiz(?:\s+cuadrada)?\s+de\s+|sqrt\s*\(\s*)(\d+)", q)
-        if m_rad:
-            return {
-                "action": "open_math_scene",
-                "scene_id": "radical_simplification",
-                "parameters": {"radicand": int(m_rad.group(1))},
-                "intent_class": "ACTION",
-                "requires_ack": True,
-                "reply": f"Simplificación de raíz de {m_rad.group(1)} lista.",
-            }
-        if re.search(r"\(\s*x\s*(?:\^2|\*\*2|²)\s*-\s*9\s*\)\s*/\s*\(\s*x\s*-\s*3\s*\)|fraccion(?:es)?\s+algebraica", q):
-            return {
-                "action": "open_math_scene",
-                "scene_id": "rational_simplification",
-                "parameters": {"a": 3},
-                "intent_class": "ACTION",
-                "requires_ack": True,
-                "reply": "Simplificación racional con restricción de dominio lista.",
-            }
-        if re.search(r"\b(balanza\s+(?:virtual|de\s+ecuaciones)|despeje\s+de\s+variables)\b", q):
-            return {
-                "action": "open_math_scene",
-                "scene_id": "balance_equation",
-                "parameters": {"a": 2, "b": 3, "c": 11},
-                "intent_class": "ACTION",
-                "requires_ack": True,
-                "reply": "Balanza virtual de ecuaciones lista.",
-            }
-        return None
+        return detect_math_studio_scene(q)
 
 
 fast_command_router = FastCommandRouter()
 
 
 # ---------------------------------------------------------------------------
-# 4. Spotter rápido offline con Vosk (gramática acotada para interrupción < 500 ms)
+# 4. Spotter rápido offline con Vosk (gramática acotada para interrupción y comandos ágiles)
 # ---------------------------------------------------------------------------
 
 _VOSK_SPOT_LOCK = threading.Lock()
 _VOSK_SPOT_MODEL: Any = None
 _VOSK_SPOT_UNAVAILABLE = False
 
-_FAST_GRAMMAR = json.dumps(
-    [
-        "detente",
-        "para",
-        "silencio",
-        "pausa",
-        "callate",
-        "alto",
-        "continua",
-        "siguiente paso",
-        "paso anterior",
-        "reinicia",
-        "[unk]",
-    ],
-    ensure_ascii=False,
-)
+_FAST_WORDS = {
+    "detente",
+    "para",
+    "silencio",
+    "pausa",
+    "callate",
+    "alto",
+    "continua",
+    "siguiente paso",
+    "paso anterior",
+    "reinicia",
+    "high five",
+    "choca las cinco",
+    "choca esos cinco",
+    "dame esos cinco",
+    "chocalas",
+}
+
+_PHRASE_COMMANDS = {
+    "binomio al cuadrado",
+    "binomio al cubo",
+    "teorema de pitagoras",
+    "pitagoras",
+    "diferencia de cuadrados",
+    "recta numerica",
+    "fracciones",
+    "balanza virtual",
+    "leyes de exponentes",
+    "jerarquia de operaciones",
+    "navega a andromeda",
+    "navega a orion",
+    "navega a albireo",
+    "muestra andromeda",
+    "muestra orion",
+    "muestra albireo",
+    "grafica equis al cuadrado",
+    "grafica equis al cubo",
+    "grafica seno de equis",
+    "analiza lo que estoy senalando",
+    "high five",
+    "choca las cinco",
+    "choca esos cinco",
+    "dame esos cinco",
+}
+
+_FAST_GRAMMAR = json.dumps(sorted(_FAST_WORDS) + ["[unk]"], ensure_ascii=False)
+_PHRASE_GRAMMAR = json.dumps(sorted(_PHRASE_COMMANDS | _FAST_WORDS) + ["[unk]"], ensure_ascii=False)
 
 
-def spot_fast_command_vosk(pcm: bytes) -> str:
-    """Reconoce únicamente palabras clave de interrupción/control rápido en ~20–45 ms offline.
-
-    Devuelve el comando limpio si coincide de forma exacta (p. ej. 'detente', 'para', 'silencio')
-    o cadena vacía si el audio corresponde a una frase normal (`[unk]`).
-    """
+def _load_vosk_model():
     global _VOSK_SPOT_MODEL, _VOSK_SPOT_UNAVAILABLE
-    if _VOSK_SPOT_UNAVAILABLE or not pcm:
-        return ""
+    if _VOSK_SPOT_UNAVAILABLE:
+        return None
     try:
-        from vosk import KaldiRecognizer, Model, SetLogLevel
+        from vosk import Model, SetLogLevel
     except Exception:
         _VOSK_SPOT_UNAVAILABLE = True
-        return ""
-
+        return None
     with _VOSK_SPOT_LOCK:
         if _VOSK_SPOT_MODEL is None:
             if not (config.VOSK_PATH / "am/final.mdl").is_file():
                 _VOSK_SPOT_UNAVAILABLE = True
-                return ""
+                return None
             SetLogLevel(-1)
             _VOSK_SPOT_MODEL = Model(str(config.VOSK_PATH))
-        model = _VOSK_SPOT_MODEL
+        return _VOSK_SPOT_MODEL
 
+
+def spot_fast_command_vosk(pcm: bytes, *, extended: bool = False) -> str:
+    """Reconoce comandos rápidos de aula offline (~25–45 ms).
+
+    - `extended=False` (~0.51 s silencio): solo interrupción, navegación de pasos y High Five.
+    - `extended=True` (~1.09 s silencio): además escenas frecuentes de Math Studio, gráficas y Aladin Lite.
+    Devuelve cadena vacía si el audio contiene discurso libre (`[unk]`) para jamás cortar turnos normales.
+    """
+    if not pcm:
+        return ""
+    model = _load_vosk_model()
+    if model is None:
+        return ""
     try:
-        rec = KaldiRecognizer(model, 16000, _FAST_GRAMMAR)
+        from vosk import KaldiRecognizer
+        grammar = _PHRASE_GRAMMAR if extended else _FAST_GRAMMAR
+        rec = KaldiRecognizer(model, 16000, grammar)
         rec.AcceptWaveform(pcm)
         text = str(json.loads(rec.FinalResult()).get("text", "")).strip().lower()
     except Exception:
         return ""
 
-    if not text or "[unk]" in text:
+    if not text:
         return ""
-    if text in {"detente", "para", "silencio", "pausa", "callate", "alto", "continua", "siguiente paso", "paso anterior", "reinicia"}:
-        return text
+    if not extended:
+        if "[unk]" in text:
+            return ""
+        return text if text in _FAST_WORDS else ""
+
+    # En modo extendido permitimos prefijos de relleno («hazme la simulacion del» -> [unk])
+    # siempre que aparezca una frase de comando inequívoca completa.
+    cleaned = re.sub(r"\[unk\]", " ", text).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    for phrase in sorted(_PHRASE_COMMANDS | _FAST_WORDS, key=len, reverse=True):
+        if phrase in cleaned:
+            return phrase
     return ""

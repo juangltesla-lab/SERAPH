@@ -51,6 +51,7 @@ class Microphone:
         self._voiced_frames = 0
         self._quiet_tail_frames = 0
         self._fast_checked_burst = False
+        self._fast_checked_phrase = False
         # Marcas temporales de turno para telemetría de latencia
         self.speech_start_mono: float = 0.0
         self.speech_end_mono: float = 0.0
@@ -114,6 +115,7 @@ class Microphone:
         self._voiced_frames = 0
         self._quiet_tail_frames = 0
         self._fast_checked_burst = False
+        self._fast_checked_phrase = False
 
     def flush(self):
         """Limpia el buffer previo y reinicia el estado VAD tras terminar el altavoz o un stop rápido."""
@@ -124,6 +126,7 @@ class Microphone:
         self._voiced_frames = 0
         self._quiet_tail_frames = 0
         self._fast_checked_burst = False
+        self._fast_checked_phrase = False
         self._reset_vad_state()
 
     def last_turn_marks(self) -> dict[str, float]:
@@ -156,6 +159,7 @@ class Microphone:
                 self._voiced_frames = 3
                 self._quiet_tail_frames = 0
                 self._fast_checked_burst = False
+                self._fast_checked_phrase = False
                 self.speech_start_mono = now_m
                 self.speech_end_mono = now_m
                 self.silence_detected_mono = 0.0
@@ -168,21 +172,35 @@ class Microphone:
                 self._voiced_frames += 1
                 self._quiet_tail_frames = 0
                 self._fast_checked_burst = False
+                self._fast_checked_phrase = False
                 self.speech_end_mono = now_m
             else:
                 self._quiet_tail_frames += 1
 
-            # Ruta rápida de interrupción / comando corto (~0.51 s tras frase breve <= 1.45 s):
-            # NO espera los 4.0 s y NO destruye self.segment si no es comando rápido.
+            # Ruta rápida Nivel 1 (~0.51 s tras frase breve <= 1.65 s):
+            # Interrupción, pasos y High Five SIN esperar 4.0 s (no destructivo si no coincide).
             if (
                 not self._fast_checked_burst
-                and 4 <= self._voiced_frames <= 46
+                and 4 <= self._voiced_frames <= 52
                 and self._quiet_tail_frames == 16
                 and self.stop_secs >= 1.5
             ):
                 self._fast_checked_burst = True
                 snap = _SILENCE_PAD_BYTES + bytes(self.segment) + _SILENCE_PAD_BYTES
                 return "fast_check", snap
+
+            # Ruta ágil Nivel 2 (~1.09 s silencio tras comando de 0.6–4.6 s):
+            # Dispara escenas de Math Studio, gráficas y navegación Aladin sin esperar los 4.0 s;
+            # si el usuario está en una explicación normal, Vosk no coincide y sigue esperando 4.0 s.
+            if (
+                not self._fast_checked_phrase
+                and 18 <= self._voiced_frames <= 145
+                and self._quiet_tail_frames == 34
+                and self.stop_secs >= 1.8
+            ):
+                self._fast_checked_phrase = True
+                snap = _SILENCE_PAD_BYTES + bytes(self.segment) + _SILENCE_PAD_BYTES
+                return "fast_check_phrase", snap
 
             # Salvaguarda anti-atasco escalada al tiempo de silencio configurado (+1.4 s de holgura)
             quiet_limit_frames = max(70, int((self.stop_secs + 1.4) / 0.032))

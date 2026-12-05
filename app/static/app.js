@@ -4,8 +4,12 @@ import { cancelBrowserFallback, detectBrowserVoices, player, speakBrowserFallbac
 import { applyAppearance, configureGraphics, getMode, setBootProgress, setExpression, setMeter, setMode, setRendererSuspended, setVisualState, toggleSheet } from "./droid.js";
 import { configureCamera } from "./camera.js";
 import { createGestureController } from "./gesture_controller.js";
+import { createHighFiveOverlay } from "./high_five_fx.js";
 import { mountSim3DStage } from "./sim3d_stage.js";
 import { renderRichMath, renderUniversalContent } from "./markdown_math.js";
+
+const highFiveFx = createHighFiveOverlay();
+let labLockedForTurn = false;
 
 const el = (id) => document.getElementById(id);
 
@@ -659,6 +663,10 @@ const book = notebook({
     if (ready) socket.send(JSON.stringify({ type: "ui_step", step_index: stepIdx, visible_equation: visibleEq || null }));
   },
   onModeChange: (mode) => {
+    // Nunca permitir que una tarjeta pedagógica robe el foco cuando en este turno se abrió Math Studio / Laboratorio
+    if (mode === "pedagogy" && labLockedForTurn && getMode() === "lab") {
+      return;
+    }
     toggleSheet(null, false);
     setMode(mode);
   },
@@ -802,9 +810,40 @@ async function handleUiCommand(cmd) {
   }
   if (action === "math_studio_open" && cmd.payload) {
     toggleSheet(null, false);
-    if (cmd.open_lab !== false) setMode("lab");
+    if (cmd.open_lab !== false) {
+      labLockedForTurn = true;
+      setMode("lab");
+    }
     const msCtrl = lab.openMathStudio?.(cmd.payload);
     ackOk = Boolean(msCtrl);
+    ackDetail = cmd.payload?.scene_id || "math_studio";
+    return;
+  }
+  if (action === "high_five") {
+    const camOn = cameraControl.isActive();
+    setExpression({ intent: "entusiasmo", intensity: 0.92, gazeTarget: "front" });
+    if (camOn) {
+      if (!globalReflexCtrl.getState().enabled) {
+        void globalReflexCtrl.setEnabled(true, { openCameraIfNeeded: false });
+        if (el("reflex-toggle")) el("reflex-toggle").checked = true;
+      }
+      const pose = globalReflexCtrl.getLastHandPose?.();
+      if (pose?.detected && (performance.now() - (pose.tsMs || 0)) < 1400) {
+        highFiveFx.triggerHighFive({ handX: pose.x, handY: pose.y, withAudio: true });
+        ackDetail = "clapped_live";
+      } else {
+        globalReflexCtrl.armHighFive(7500);
+        highFiveFx.enterWaitingPose({ timeoutMs: 7500 });
+        ackDetail = "waiting_hand";
+      }
+    } else {
+      highFiveFx.triggerHighFive({
+        withAudio: true,
+        label: "✋ ¡CHOCA ESOS CINCO! · Enciende la cámara para chocar con tu mano",
+      });
+      ackDetail = "clapped_visual";
+    }
+    ackOk = true;
     return;
   }
   if (action === "math_studio_step") {
@@ -944,7 +983,7 @@ async function handleUiCommand(cmd) {
   if (action === "simulation_loaded" && cmd.simulation) {
     toggleSheet(null, false);
     lab.setSimulation(cmd.simulation);
-    if (cmd.open_lab !== false) setMode("lab");
+    if (cmd.open_lab !== false) { labLockedForTurn = true; setMode("lab"); }
     return;
   }
   if (action === "simulation_cleared") {
@@ -975,19 +1014,20 @@ async function handleUiCommand(cmd) {
   if (action === "calculus_update" && cmd.payload) {
     toggleSheet(null, false);
     lab.setCalculusView(cmd.payload);
-    if (cmd.open_lab !== false) setMode("lab");
+    if (cmd.open_lab !== false) { labLockedForTurn = true; setMode("lab"); }
     setExpression({ intent: "curiosidad", intensity: 0.72, gazeTarget: "lab" });
     return;
   }
   if (action === "astro_view" && cmd.data) {
     toggleSheet(null, false);
     lab.setAstroView(cmd.view || "resolve", cmd.data);
-    if (cmd.open_lab !== false) setMode("lab");
+    if (cmd.open_lab !== false) { labLockedForTurn = true; setMode("lab"); }
     setExpression({ intent: "curiosidad", intensity: 0.72, gazeTarget: "lab" });
     return;
   }
   if (action === "aladin_command") {
     toggleSheet(null, false);
+    labLockedForTurn = true;
     setMode("lab");
     const navRes = await lab.runAladinCommand(cmd);
     if (navRes && navRes.ok === false && !navRes.superseded) {
@@ -1206,6 +1246,7 @@ function connect() {
     }
     if (m.seq < seq || m.gen < gen) return;
     if (m.type === "reset") {
+      labLockedForTurn = false;
       activeVisionRunId++;
       silence();
       hideSubtitleImmediately();
@@ -1969,6 +2010,19 @@ function pushSensorStatus(partial = {}) {
 function handleLocalReflexGesture(ev) {
   if (!ev) return;
   const tStart = performance.now();
+  if (ev.type === "high_five") {
+    const res = highFiveFx.triggerHighFive({
+      handX: ev.x,
+      handY: ev.y,
+      withAudio: true,
+      label: "✋ ¡CHOCA ESOS CINCO!",
+    });
+    setExpression({ intent: "entusiasmo", intensity: 0.96, gazeTarget: "front" });
+    const st = el("reflex-status");
+    if (st) st.textContent = "✋ ¡High Five detectado en cámara! Mano 3D sincronizada.";
+    showSystemToast("✋ ¡Choca esos cinco! Gesto High Five reconocido en vivo.", "info");
+    return { ok: true, action: "high_five", ...res };
+  }
   if (ev.type === "palm_stop") {
     // Interrupción local inmediata (< 500 ms, CERO llamada al LLM)
     activeVisionRunId++;
@@ -2016,28 +2070,29 @@ const cameraControl = configureCamera({
   },
 });
 
-cameraControl.onStateChange((cam) => {
-  pushSensorStatus({
-    camera_available: Boolean(cam.available),
-    camera_active: Boolean(cam.active),
-    camera_authorized: Boolean(cam.authorized),
-    camera_device_label: cam.deviceLabel || "",
-    camera_width: cam.width || 0,
-    camera_height: cam.height || 0,
-    camera_error: cam.error ? `${cam.error.summary}: ${cam.error.message}` : "",
-    last_frame_at: cam.lastFrameAt || sensorStateCache.last_frame_at,
-  });
-});
+let userDisabledReflexManually = false;
 
-// Controlador global liviano de SERAPH Reflex (reutiliza el mismo <video> de cameraControl)
+// Controlador global liviano de SERAPH Vision + Reflex + High Five (reutiliza el mismo <video> de cameraControl)
 const globalReflexCtrl = createGestureController({
   cameraControl,
+  isBusyForStop: () => Boolean(output.pending() > 0 || busy),
+  onHandPose: (pose) => {
+    if (pose?.detected && highFiveFx.isActive()) {
+      highFiveFx.updateHandTarget(pose.x, pose.y);
+    }
+    const pillTxt = el("pill-camera-text");
+    if (pillTxt && cameraControl.isActive()) {
+      pillTxt.textContent = pose?.detected
+        ? (pose.isOpenPalm ? "Cámara · ✋ Palma lista" : "Cámara · Mano detectada")
+        : "Cámara · Visión activa";
+    }
+  },
   onReflex: (ev) => handleLocalReflexGesture(ev),
   onStateChange: (snap) => {
     const st = el("reflex-status");
     if (st) {
       st.textContent = snap.enabled
-        ? `SERAPH Reflex activo · ${snap.uiStatus} (${snap.executionMode}/${snap.delegate})`
+        ? `SERAPH Vision & High Five activos · ${snap.uiStatus} (${snap.executionMode}/${snap.delegate})`
         : "SERAPH Reflex inactivo · La cámara solo se enciende bajo tu autorización y no guarda imágenes.";
     }
     pushSensorStatus({
@@ -2050,10 +2105,44 @@ const globalReflexCtrl = createGestureController({
 });
 globalReflexCtrl.configure({ manipulationEnabled: false, reflexEnabled: true });
 
+cameraControl.onStateChange((cam) => {
+  pushSensorStatus({
+    camera_available: Boolean(cam.available),
+    camera_active: Boolean(cam.active),
+    camera_authorized: Boolean(cam.authorized),
+    camera_device_label: cam.deviceLabel || "",
+    camera_width: cam.width || 0,
+    camera_height: cam.height || 0,
+    camera_error: cam.error ? `${cam.error.summary}: ${cam.error.message}` : "",
+    last_frame_at: cam.lastFrameAt || sensorStateCache.last_frame_at,
+  });
+  // Privacidad intacta (inicia apagada); una vez el usuario enciende la cámara explícitamente,
+  // SERAPH Vision + High Five + Reflex quedan automáticamente activos ("en onda") sin pasos manuales extra.
+  if (cam.active) {
+    if (!userDisabledReflexManually && !globalReflexCtrl.getState().enabled) {
+      if (el("reflex-toggle")) el("reflex-toggle").checked = true;
+      void globalReflexCtrl.setEnabled(true, { openCameraIfNeeded: false });
+    }
+  } else if (globalReflexCtrl.getState().enabled) {
+    if (el("reflex-toggle")) el("reflex-toggle").checked = false;
+    void globalReflexCtrl.setEnabled(false);
+  }
+});
+
 const reflexChk = el("reflex-toggle");
 if (reflexChk) {
   reflexChk.onchange = async () => {
-    await globalReflexCtrl.setEnabled(Boolean(reflexChk.checked), { openCameraIfNeeded: true });
+    const want = Boolean(reflexChk.checked);
+    userDisabledReflexManually = !want;
+    await globalReflexCtrl.setEnabled(want, { openCameraIfNeeded: true });
+  };
+}
+const testHighFiveBtn = el("btn-test-high-five");
+if (testHighFiveBtn) {
+  testHighFiveBtn.onclick = () => {
+    toggleSheet(null, false);
+    highFiveFx.triggerHighFive({ withAudio: true, label: "✋ ¡CHOCA ESOS CINCO!" });
+    setExpression({ intent: "entusiasmo", intensity: 0.96, gazeTarget: "front" });
   };
 }
 window.__SERAPH_REFLEX__ = {
@@ -2061,6 +2150,7 @@ window.__SERAPH_REFLEX__ = {
   getSensorState: () => ({ ...sensorStateCache }),
   triggerSynthetic: (landmarks, ts) => globalReflexCtrl.processLandmarks(landmarks, ts, "Right"),
 };
+window.__SERAPH_HIGH_FIVE__ = highFiveFx;
 
 // ---------- Configuración de Motor Cognitivo Híbrido (Gemini + Local) ----------
 async function refreshAiStatus(discover = false) {

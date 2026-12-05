@@ -165,13 +165,56 @@ def _edge_tts_available() -> tuple[bool, str]:
     return True, f"Voz neuronal nativa lista ({config.EDGE_TTS_VOICE}, masculina en español, sin costo ni cuota)."
 
 
+_EDGE_TTS_MEM_CACHE: dict[str, bytes] = {}
+_EDGE_TTS_CACHE_DIR = config.DATA / "tts_cache"
+_EDGE_PREWARM_PHRASES = (
+    "Listo.",
+    "Pausado.",
+    "Continuamos.",
+    "Siguiente paso.",
+    "Paso anterior.",
+    "Reiniciado.",
+    "¡Choca esos cinco!",
+    "Demostración geométrica del binomio al cuadrado lista en el primer paso.",
+    "Demostración visual de Pitágoras abierta en el paso inicial.",
+    "Binomio al cubo cargado en su primera etapa.",
+    "Diferencia de cuadrados abierta en el paso inicial.",
+    "Recta numérica con enteros negativos lista.",
+    "Escena de fracciones con denominador común lista.",
+)
+
+
+def _edge_cache_key(voice: str, rate: str, volume: str, text: str) -> str:
+    import hashlib
+    raw = f"{voice}|{rate}|{volume}|{text.strip()}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+async def prewarm_fast_tts_cache() -> int:
+    """Pre-genera en segundo plano las confirmaciones cortas de aula en la misma voz Edge Neural (es-CL-LorenzoNeural)."""
+    ok, _ = _edge_tts_available()
+    if not ok:
+        return 0
+    warmed = 0
+    for phrase in _EDGE_PREWARM_PHRASES:
+        try:
+            await synthesize_edge_tts(phrase, lang="es")
+            warmed += 1
+        except Exception:
+            break
+    return warmed
+
+
 async def synthesize_edge_tts(
     text: str,
     voice_name: str | None = None,
     *,
     lang: str = "es",
 ) -> bytes:
-    """Sintetiza con voz neuronal nativa en español (Edge TTS: consonantes claras, volumen estable, sin alterar el tono)."""
+    """Sintetiza con voz neuronal nativa en español (Edge TTS: consonantes claras, volumen estable, sin alterar el tono).
+
+    Usa caché instantánea (RAM + disco) para confirmaciones cortas (<= 180 caracteres) con la misma voz exacta.
+    """
     try:
         import edge_tts
     except ImportError as exc:
@@ -184,9 +227,28 @@ async def synthesize_edge_tts(
     else:
         chosen = (voice_name or config.EDGE_TTS_VOICE or "es-CL-LorenzoNeural").strip()
 
+    clean_txt = (text or "").strip()
+    use_cache = 0 < len(clean_txt) <= 180
+    cache_key = _edge_cache_key(chosen, config.EDGE_TTS_RATE, config.EDGE_TTS_VOLUME, clean_txt) if use_cache else ""
+    if use_cache:
+        mem_hit = _EDGE_TTS_MEM_CACHE.get(cache_key)
+        if mem_hit:
+            return mem_hit
+        disk_path = _EDGE_TTS_CACHE_DIR / f"{cache_key}.mp3"
+        if disk_path.is_file():
+            try:
+                raw_disk = disk_path.read_bytes()
+                if len(raw_disk) >= 256:
+                    if len(_EDGE_TTS_MEM_CACHE) > 160:
+                        _EDGE_TTS_MEM_CACHE.clear()
+                    _EDGE_TTS_MEM_CACHE[cache_key] = raw_disk
+                    return raw_disk
+            except Exception:
+                pass
+
     try:
         comm = edge_tts.Communicate(
-            text,
+            clean_txt or text,
             voice=chosen,
             rate=config.EDGE_TTS_RATE,
             volume=config.EDGE_TTS_VOLUME,
@@ -199,7 +261,17 @@ async def synthesize_edge_tts(
                     chunks.extend(item["data"])
         if len(chunks) < 256:
             raise Fault("Edge Neural TTS devolvió un audio vacío.")
-        return bytes(chunks)
+        audio_bytes = bytes(chunks)
+        if use_cache:
+            if len(_EDGE_TTS_MEM_CACHE) > 160:
+                _EDGE_TTS_MEM_CACHE.clear()
+            _EDGE_TTS_MEM_CACHE[cache_key] = audio_bytes
+            try:
+                _EDGE_TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                (_EDGE_TTS_CACHE_DIR / f"{cache_key}.mp3").write_bytes(audio_bytes)
+            except Exception:
+                pass
+        return audio_bytes
     except TimeoutError as exc:
         fault = Fault("Edge Neural TTS agotó el tiempo de espera.")
         fault.provider_status = 504

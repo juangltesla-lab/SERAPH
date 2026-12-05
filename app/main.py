@@ -86,7 +86,7 @@ from .session import Session, _safe_represent
 from .storage import Profile
 from .telemetry import latency_report, log, metrics_snapshot, record, record_frontend_metrics, setup_log, timing
 from .tools import tool_registry
-from .tts_manager import tts_manager
+from .tts_manager import prewarm_fast_tts_cache, tts_manager
 from .cognitive.math_studio import math_scene_registry
 from .cognitive.manim_runner import manim_runner
 from .cognitive.capabilities import capability_registry, get_capability_snapshot
@@ -103,6 +103,7 @@ async def lifespan(app: FastAPI):
     async with httpx.AsyncClient(timeout=config.TIMEOUT, trust_env=False) as http:
         app.state.providers = Providers(http)
         discover_task = asyncio.create_task(cognitive_router.discover_gemini_models(http)) if config.GEMINI_API_KEY else None
+        prewarm_task = asyncio.create_task(prewarm_fast_tts_cache())
         if os.environ.get("SERAPH_ABRIR") == "1":
             asyncio.get_running_loop().call_later(0.5, webbrowser.open, f"http://127.0.0.1:{config.PORT}")
         try:
@@ -111,6 +112,8 @@ async def lifespan(app: FastAPI):
             await app.state.events.stop()
             if discover_task and not discover_task.done():
                 discover_task.cancel()
+            if prewarm_task and not prewarm_task.done():
+                prewarm_task.cancel()
             for handler in list(log.handlers):
                 log.removeHandler(handler)
                 handler.close()

@@ -99,6 +99,8 @@ export function createGestureController({
   cameraControl,
   onRotate,
   onReflex,
+  onHandPose,
+  isBusyForStop,
   onStateChange,
   onLandmarks,
   onTelemetry,
@@ -143,10 +145,15 @@ export function createGestureController({
   let lastLandmarks = null;
   let lastHandedness = null;
 
-  // Estado SERAPH Reflex (palma abierta = STOP local < 500 ms · descenso deliberado = bajar volumen)
+  // Estado SERAPH Reflex + High Five interactivo
   let palmStartMs = 0;
   let lastPalmFiredMs = -1e9;
   let lastSwipeFiredMs = -1e9;
+  let lastHighFiveFiredMs = -1e9;
+  let highFiveArmedUntilMs = 0;
+  let highFivePalmStartMs = 0;
+  let lastHandPose = null;   // { detected, isOpenPalm, upright, x, y, handScale, tsMs }
+  const scaleTrail = [];     // historial corto { scale, tsMs } para detectar acercamiento a cámara
   let lastCentroid = null;   // { x, y, tsMs }
   const palmTrail = [];      // historial corto { x, y, tsMs } para descenso deliberado
   let lastReflexEvent = null;
@@ -237,8 +244,10 @@ export function createGestureController({
     grabAnchor = null;
     prevFiltered = null;
     palmStartMs = 0;
+    highFivePalmStartMs = 0;
     lastCentroid = null;
     palmTrail.length = 0;
+    scaleTrail.length = 0;
     if (resetFilters) {
       filterX.reset();
       filterY.reset();
@@ -246,13 +255,20 @@ export function createGestureController({
     }
   }
 
+  function armHighFive(durationMs = 7500) {
+    highFiveArmedUntilMs = performance.now() + Math.max(1500, Number(durationMs) || 7500);
+    highFivePalmStartMs = 0;
+    return highFiveArmedUntilMs;
+  }
+
   /**
-   * Clasifica postura anatómica de palma abierta y descenso deliberado normalizados por tamaño de mano.
-   * Estrictamente disjunto de la pinza (exige pinchRatio > 0.62 para palma y > 0.55 para descenso).
+   * Clasifica postura anatómica de palma abierta, High Five y descenso deliberado normalizados por tamaño de mano.
+   * Estrictamente disjunto de la pinza (exige pinchRatio > 0.58 para palma/High Five y > 0.55 para descenso).
    */
   function evaluateReflexGestures(landmarks, handScale, pinchRatio, nowMs) {
     if (!config.reflexEnabled) return null;
     const wrist = landmarks[0];
+    const middleMcp = landmarks[9];
     const distW = (idx) => Math.hypot(landmarks[idx].x - wrist.x, landmarks[idx].y - wrist.y);
     const extendedCount = [
       [8, 6],   // índice
@@ -264,6 +280,7 @@ export function createGestureController({
 
     const cx = (landmarks[0].x + landmarks[5].x + landmarks[9].x + landmarks[17].x) * 0.25;
     const cy = (landmarks[0].y + landmarks[5].y + landmarks[9].y + landmarks[17].y) * 0.25;
+    const isUpright = middleMcp.y < wrist.y - 0.03 * Math.max(0.1, handScale);
     let speedNorm = 0;
     if (lastCentroid && nowMs > lastCentroid.tsMs) {
       const dtS = Math.max(0.01, (nowMs - lastCentroid.tsMs) / 1000.0);
@@ -271,9 +288,68 @@ export function createGestureController({
     }
     lastCentroid = { x: cx, y: cy, tsMs: nowMs };
 
+    const isOpenPalm = extendedCount === 4 && thumbSpread > 0.36 && pinchRatio > 0.58;
+    const poseObj = {
+      detected: true,
+      isOpenPalm,
+      upright: isUpright,
+      x: Number(cx.toFixed(4)),
+      y: Number(cy.toFixed(4)),
+      handScale: Number(handScale.toFixed(4)),
+      tsMs: nowMs,
+    };
+    lastHandPose = poseObj;
+    try { onHandPose?.(poseObj); } catch {}
+
+    // Rastrear crecimiento de tamaño de mano (acercamiento hacia la cámara para High Five)
+    scaleTrail.push({ scale: handScale, tsMs: nowMs });
+    while (scaleTrail.length > 0 && (nowMs - scaleTrail[0].tsMs) > 600) {
+      scaleTrail.shift();
+    }
+    const minRecentScale = scaleTrail.reduce((acc, s) => Math.min(acc, s.scale), handScale);
+    const scaleGrowth = minRecentScale > 0.04 ? handScale / minRecentScale : 1.0;
+
+    const isArmed = nowMs <= highFiveArmedUntilMs;
+    const busyNow = typeof isBusyForStop === "function" ? Boolean(isBusyForStop()) : true;
+
+    // A0. Gesto HIGH FIVE:
+    // - Si el usuario dijo «high five / choca las cinco» (armado): cualquier palma abierta vertical dispara rápido (>= 110 ms o acercamiento).
+    // - Si SERAPH está en reposo (!busyNow): palma abierta vertical prominente que se acerca (>= 1.13x) o se sostiene (>= 340 ms) dispara High Five.
+    if (isOpenPalm && isUpright && (isArmed || !busyNow)) {
+      if (!highFivePalmStartMs) highFivePalmStartMs = nowMs;
+      const hfHeldMs = nowMs - highFivePalmStartMs;
+      const cooldownOk = (nowMs - lastHighFiveFiredMs) >= 2200;
+      const shouldClap = isArmed
+        ? (hfHeldMs >= 110 || scaleGrowth >= 1.08)
+        : ((scaleGrowth >= 1.13 && handScale >= 0.13) || (hfHeldMs >= 340 && handScale >= 0.14 && speedNorm < 0.7));
+      if (shouldClap && cooldownOk) {
+        lastHighFiveFiredMs = nowMs;
+        highFiveArmedUntilMs = 0;
+        highFivePalmStartMs = 0;
+        palmStartMs = 0;
+        palmTrail.length = 0;
+        const ev = {
+          type: "high_five",
+          armed: isArmed,
+          heldMs: Math.round(hfHeldMs),
+          x: cx,
+          y: cy,
+          handScale: Number(handScale.toFixed(4)),
+          scaleGrowth: Number(scaleGrowth.toFixed(3)),
+          timestampMs: nowMs,
+        };
+        lastReflexEvent = ev;
+        try { onReflex?.(ev); } catch {}
+        return ev;
+      }
+    } else {
+      highFivePalmStartMs = 0;
+    }
+
     // A. Gesto de interrupción: PALMA ABIERTA orientada a la cámara (5 dedos extendidos, no pinza, mano estable)
-    const isOpenPalm = extendedCount === 4 && thumbSpread > 0.38 && pinchRatio > 0.62 && speedNorm < 0.65;
-    if (isOpenPalm) {
+    // Solo dispara `palm_stop` cuando SERAPH está ocupado/hablando (y no está armado High Five)
+    const isStableOpenPalm = isOpenPalm && pinchRatio > 0.62 && speedNorm < 0.65;
+    if (isStableOpenPalm && busyNow && !isArmed) {
       if (!palmStartMs) palmStartMs = nowMs;
       const heldMs = nowMs - palmStartMs;
       if (heldMs >= config.palmHoldMs && (nowMs - lastPalmFiredMs) >= config.palmCooldownMs) {
@@ -326,7 +402,9 @@ export function createGestureController({
   function handleCameraLost() {
     resetManipulationState({ resetFilters: true });
     lastLandmarks = null;
+    lastHandPose = null;
     hadHandRecently = false;
+    try { onHandPose?.({ detected: false, isOpenPalm: false, tsMs: performance.now() }); } catch {}
     if (!config.enabled) {
       setFsm(GESTURE_FSM.DISABLED, GESTURE_UI_STATUS.CAMERA_OFF);
     } else {
@@ -469,10 +547,17 @@ export function createGestureController({
                 emitState(true);
                 return true;
               } catch {
-                await initMainThread("CPU");
-                lastErrorText = `GPU no disponible; usando CPU en hilo principal.`;
-                emitState(true);
-                return true;
+                try {
+                  await initMainThread("CPU");
+                  lastErrorText = `GPU no disponible; usando CPU en hilo principal.`;
+                  emitState(true);
+                  return true;
+                } catch (cpuMainErr) {
+                  lastErrorText = cpuMainErr?.message || mainErr?.message || workerErr?.message || "No se pudo iniciar Hand Landmarker";
+                  try { onError?.(lastErrorText); } catch {}
+                  emitState(true);
+                  return false;
+                }
               }
             }
             lastErrorText = mainErr?.message || workerErr?.message || "No se pudo iniciar Hand Landmarker";
@@ -585,9 +670,9 @@ export function createGestureController({
     let dPitch = 0;
     let hadJumpGuard = false;
 
-    // 2.5 SERAPH REFLEX (interrupción palma abierta y volumen descendente — disjunto de pinza 3D)
+    // 2.5 SERAPH REFLEX & HIGH FIVE (disjuntos de pinza 3D)
     const reflexEvent = evaluateReflexGestures(landmarks, handScale, pinchRatio, nowMs);
-    if (reflexEvent?.type === "palm_stop") {
+    if (reflexEvent?.type === "palm_stop" || reflexEvent?.type === "high_five") {
       grabAnchor = null;
       prevFiltered = null;
       setFsm(GESTURE_FSM.TRACKING, GESTURE_UI_STATUS.DETECTED);
@@ -971,11 +1056,13 @@ export function createGestureController({
     setEnabled,
     setVisible,
     configure,
+    armHighFive,
     processLandmarks,
     benchmarkDelegates,
     getConfig: () => ({ ...config }),
     getState: snapshotState,
     getLastLandmarks: () => lastLandmarks,
+    getLastHandPose: () => lastHandPose,
     destroy,
   };
 }

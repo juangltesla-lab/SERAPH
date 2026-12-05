@@ -48,7 +48,12 @@ from .cognitive.channel_guard import (
     strip_tool_and_raw_artifacts,
 )
 from .cognitive.communication import build_dual_turn_response, extract_natural_narration_from_visual
-from .cognitive.fast_router import classify_teaching_intent, fast_command_router, spot_fast_command_vosk
+from .cognitive.fast_router import (
+    classify_teaching_intent,
+    detect_math_studio_scene,
+    fast_command_router,
+    spot_fast_command_vosk,
+)
 from .cognitive.math_repr import represent
 from .cognitive.math_studio import math_scene_registry
 from .cognitive.pedagogy import classify_pedagogy
@@ -871,6 +876,13 @@ class Session:
                 "open_lab": True,
             }
 
+        elif action == "high_five":
+            ui_payload = {
+                "action": "high_five",
+                "request_id": f"hf-{uuid4().hex[:10]}",
+                "source": "voice_or_text",
+            }
+
         elif action in {"pause_all", "resume_all", "calculus_toggle", "calculus_zoom", "reset_view", "volume_step", "rotate_3d"}:
             if action == "calculus_zoom":
                 await self.send("ui_command", action="mode", mode="lab", focus="visual")
@@ -890,6 +902,8 @@ class Session:
                     reply = ack_detail
                 elif action == "astro_fast_goto" and ack_ok and ack_detail:
                     reply = f"Centrado en {ui_payload.get('target', 'el objetivo')} ({ack_detail})."
+                elif action == "high_five" and ack_ok and ack_detail == "waiting_hand":
+                    reply = "¡Choca esos cinco! Muestra tu mano a la cámara."
             else:
                 await self.send("ui_command", **ui_payload)
 
@@ -1739,6 +1753,23 @@ class Session:
                 already_queued_final_speech = False
                 executed_tools_in_turn: list[str] = []
                 executed_tool_records: list[dict] = []
+                # Apertura determinista anticipada de SERAPH Math Studio incluso cuando el usuario pide
+                # explicación extensa + simulación (garantiza que la escena SIEMPRE aparezca sin depender del LLM).
+                pre_scene = detect_math_studio_scene(text)
+                if pre_scene is not None:
+                    try:
+                        pre_payload = await asyncio.to_thread(
+                            math_scene_registry.build_scene,
+                            str(pre_scene.get("scene_id") or ""),
+                            pre_scene.get("parameters") or {},
+                            step=0,
+                        )
+                        if pre_payload.get("ok"):
+                            self.math_studio_scene = pre_payload
+                            executed_tools_in_turn.append("math_studio.open_math_scene")
+                            await self.send("ui_command", action="math_studio_open", payload=pre_payload, open_lab=True)
+                    except Exception:
+                        pass
                 voz_cue_filter = StreamingCueFilter()
                 speech_cue_filter = StreamingCueFilter()
                 latest_expr_cue: dict | None = None
@@ -2189,7 +2220,7 @@ class Session:
                         meta["lab_spec"] = compile_visualization_spec(viz_json)
                     except Exception as exc:
                         record(self.turn, "laboratorio_viz", 0, "error", str(exc)[:140])
-                ran_specialized_lab_tool = any(t.startswith(("calculus.", "fluid.", "astro.")) for t in executed_tools_in_turn)
+                ran_specialized_lab_tool = any(t.startswith(("calculus.", "math_studio.", "fluid.", "astro.")) for t in executed_tools_in_turn)
                 if ran_specialized_lab_tool:
                     meta["lab_spec"] = None
                 elif parallel_lab_task is not None:
@@ -2206,12 +2237,12 @@ class Session:
                         record(self.turn, "laboratorio_viz", 0, "error", str(exc)[:140])
 
                 # Guardia contra falsa confirmación de simulación no ejecutada (Parte I, Sección 1)
-                ran_sim_tool = any(t.startswith(("simulation.", "calculus.", "fluid.")) for t in executed_tools_in_turn)
-                if any(t.startswith("calculus.") for t in executed_tools_in_turn) and meta["validation"] is None:
+                ran_sim_tool = any(t.startswith(("simulation.", "calculus.", "math_studio.", "fluid.")) for t in executed_tools_in_turn)
+                if any(t.startswith(("calculus.", "math_studio.")) for t in executed_tools_in_turn) and meta["validation"] is None:
                     meta["validation"] = ValidationReport(
                         status="verified",
                         verified=True,
-                        method="SERAPH Differential Calculus Engine (SymPy simbólico + NumPy)",
+                        method="SERAPH Math Studio & Differential Engine (SymPy simbólico)",
                     ).to_dict()
                 fake_sim_claim = bool(re.search(
                     r"\b(?:he\s+(?:construido|ejecutado|actualizado|convertido)\s+la\s+simulaci[oó]n|ya\s+est[aá]\s+corriendo\s+en\s+el\s+laboratorio)\b",
@@ -2754,10 +2785,11 @@ class Session:
             self._inflight_voice_pcm = b""
             await self.reset()
             await self.emit_state("escuchando", layer="percepcion")
-        elif event == "fast_check":
-            # Ruta rápida offline (~25 ms Vosk acotado): interrumpe o ejecuta comandos cortos SIN esperar 4.0 s
+        elif event in {"fast_check", "fast_check_phrase"}:
+            # Ruta rápida offline (~25–45 ms Vosk acotado): interrumpe o ejecuta comandos ágiles SIN esperar 4.0 s
+            is_ext = event == "fast_check_phrase"
             t_spot0 = time.perf_counter()
-            spotted = await asyncio.to_thread(spot_fast_command_vosk, pcm)
+            spotted = await asyncio.to_thread(spot_fast_command_vosk, pcm, extended=is_ext)
             spot_ms = (time.perf_counter() - t_spot0) * 1000.0
             if spotted:
                 fast_match = fast_command_router.route(spotted)

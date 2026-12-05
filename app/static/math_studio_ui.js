@@ -953,6 +953,8 @@ export function mountMathStudio(container, { api, onBridgeDomain, onNotice } = {
       buildCatalogDrawer(data);
       if (!activeScene) {
         await loadSceneById(initialSceneId);
+      } else if (activeScene.scene_id) {
+        sceneSelect.value = activeScene.scene_id;
       }
     } catch (err) {
       if (onNotice) onNotice("No se pudo cargar el catálogo de Math Studio: " + err.message, "warn");
