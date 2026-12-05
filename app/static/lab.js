@@ -4016,6 +4016,17 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       }
       return calculusCtrl?.openSim3D?.() || null;
     },
+    openMathStudio(scenePayload = null) {
+      if (activeTab !== "calculus" || !calculusCtrl || !container.querySelector(".calc-workbench")) {
+        activeTab = "calculus";
+        render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
+      }
+      return calculusCtrl?.openMathStudio?.(scenePayload) || null;
+    },
+    pauseAllAnimations() {
+      stopPlayback();
+      calculusCtrl?.pauseAllAnimations?.();
+    },
     getCalculusStateSnapshot() {
       return calculusPayload?.state || null;
     },

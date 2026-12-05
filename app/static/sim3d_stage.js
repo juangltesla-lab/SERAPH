@@ -822,6 +822,7 @@ export function mountSim3DStage(container, { cameraControl, onSetRendererSuspend
     setActive,
     setGestureEnabled: (enabled) => gestureCtrl.setEnabled(Boolean(enabled)),
     resetOrientation,
+    applyManualRotation: (delta) => applyGestureRotation(delta),
     setManipulationMode(m) {
       if (m === "object") btnObject.click();
       else btnOrbit.click();

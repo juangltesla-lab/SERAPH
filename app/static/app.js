@@ -664,6 +664,27 @@ const book = notebook({
 
 setMeter(output.amplitude);
 el("mute").onchange = el("volume").oninput = output.volume;
+const silenceSlider = el("silence-timeout");
+const silenceValLbl = el("silence-timeout-val");
+if (silenceSlider) {
+  const savedSil = Number(localStorage.getItem("seraph.silenceSecs") || "4");
+  if (Number.isFinite(savedSil) && savedSil >= 1 && savedSil <= 8) {
+    silenceSlider.value = String(savedSil);
+  }
+  if (silenceValLbl) silenceValLbl.textContent = `${Number(silenceSlider.value).toFixed(1)} s`;
+  silenceSlider.oninput = () => {
+    const v = Number(silenceSlider.value) || 4.0;
+    if (silenceValLbl) silenceValLbl.textContent = `${v.toFixed(1)} s`;
+    localStorage.setItem("seraph.silenceSecs", String(v));
+  };
+  silenceSlider.onchange = () => {
+    const v = Number(silenceSlider.value) || 4.0;
+    localStorage.setItem("seraph.silenceSecs", String(v));
+    if (ready && socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "set_silence_timeout", seconds: v }));
+    }
+  };
+}
 el("detail-reading").onchange = () => {
   if (ready) socket.send(JSON.stringify({ type: "reading", detailed: el("detail-reading").checked }));
 };
@@ -700,9 +721,118 @@ function addUserMessage(text) {
   el("feed")?.prepend(box);
 }
 
+function sendUiAck(ackId, ok = true, detail = "") {
+  if (!ackId || !ready || socket?.readyState !== WebSocket.OPEN) return;
+  try {
+    socket.send(JSON.stringify({ type: "ui_ack", ack_id: ackId, ok: Boolean(ok), detail: String(detail || "") }));
+  } catch {}
+}
+
 // ---------- Comandos operativos y herramientas autónomas recibidas desde backend ----------
 async function handleUiCommand(cmd) {
   const action = cmd.action;
+  const ackId = cmd.ack_id || "";
+  let ackOk = true;
+  let ackDetail = action || "";
+  try {
+  if (action === "hard_stop") {
+    activeVisionRunId++;
+    silence();
+    lab.pauseAllAnimations?.();
+    idle();
+    showSystemToast("Interrupción ejecutada: voz y animaciones detenidas.", "info");
+    return;
+  }
+  if (action === "pause_all") {
+    if (!output.isPaused()) await output.togglePause();
+    lab.pauseAllAnimations?.();
+    return;
+  }
+  if (action === "resume_all") {
+    if (output.isPaused()) await output.togglePause();
+    lab.getCalculusCtrl?.()?.getMathStudioCtrl?.()?.playback?.("play");
+    return;
+  }
+  if (action === "calculus_toggle") {
+    toggleSheet(null, false);
+    setMode("lab");
+    lab.openCalculus?.();
+    ackOk = Boolean(lab.getCalculusCtrl?.()?.toggleOverlay?.(cmd.field, cmd.value));
+    return;
+  }
+  if (action === "calculus_zoom") {
+    toggleSheet(null, false);
+    setMode("lab");
+    lab.openCalculus?.();
+    ackOk = Boolean(lab.getCalculusCtrl?.()?.zoomRelative?.(cmd.factor ?? 0.65));
+    return;
+  }
+  if (action === "reset_view") {
+    toggleSheet(null, false);
+    setMode("lab");
+    lab.openCalculus?.();
+    ackOk = Boolean(lab.getCalculusCtrl?.()?.resetView?.());
+    return;
+  }
+  if (action === "volume_step") {
+    const volEl = el("volume");
+    const muteEl = el("mute");
+    if (cmd.mute && muteEl) {
+      muteEl.checked = true;
+      output.volume();
+    } else if (volEl) {
+      if (muteEl) muteEl.checked = false;
+      const nextV = Math.max(0.05, Math.min(1.0, Number(volEl.value || 1) + Number(cmd.delta || -0.25)));
+      volEl.value = nextV.toFixed(2);
+      output.volume();
+    }
+    return;
+  }
+  if (action === "rotate_3d") {
+    toggleSheet(null, false);
+    setMode("lab");
+    const simCtrl = lab.openSim3D?.();
+    if (simCtrl?.applyManualRotation) {
+      simCtrl.applyManualRotation({ dYaw: Number(cmd.dYaw) || 0.4, dPitch: Number(cmd.dPitch) || 0 });
+    }
+    return;
+  }
+  if (action === "math_studio_open" && cmd.payload) {
+    toggleSheet(null, false);
+    if (cmd.open_lab !== false) setMode("lab");
+    const msCtrl = lab.openMathStudio?.(cmd.payload);
+    ackOk = Boolean(msCtrl);
+    return;
+  }
+  if (action === "math_studio_step") {
+    const msCtrl = lab.getCalculusCtrl?.()?.getMathStudioCtrl?.();
+    if (msCtrl) {
+      msCtrl.step(cmd.delta, cmd.step_index);
+    } else {
+      book.stepByDelta?.(Number(cmd.delta) || 1);
+    }
+    return;
+  }
+  if (action === "math_studio_playback") {
+    lab.getCalculusCtrl?.()?.getMathStudioCtrl?.()?.playback?.(cmd.command || "play");
+    return;
+  }
+  if (action === "math_studio_param") {
+    await lab.getCalculusCtrl?.()?.getMathStudioCtrl?.()?.updateParameter?.(cmd.name, cmd.value);
+    return;
+  }
+  if (action === "math_studio_highlight") {
+    lab.getCalculusCtrl?.()?.getMathStudioCtrl?.()?.highlightElement?.(cmd.element_id);
+    return;
+  }
+  if (action === "math_studio_equation") {
+    lab.getCalculusCtrl?.()?.getMathStudioCtrl?.()?.setEquationVisible?.(cmd.visible !== false, cmd.expression || "");
+    return;
+  }
+  if (action === "math_studio_viewport") {
+    if (cmd.zoom) lab.getCalculusCtrl?.()?.zoomRelative?.(cmd.zoom);
+    return;
+  }
   if (action === "teaching_mode") {
     setTeachingMode(cmd.enabled !== false, { switchToLab: cmd.enabled !== false, notifyServer: false });
     return;
@@ -953,6 +1083,12 @@ async function handleUiCommand(cmd) {
     void runLiveVisionQuery(cmd.question || "¿Qué ves ahora?", { speak: Boolean(el("read")?.checked) });
     return;
   }
+  } catch (err) {
+    ackOk = false;
+    ackDetail = err?.message || "error";
+  } finally {
+    if (ackId) sendUiAck(ackId, ackOk, ackDetail);
+  }
 }
 
 // ---------- WebSocket principal ----------
@@ -995,6 +1131,10 @@ function connect() {
       if (fsnap) socket.send(JSON.stringify({ type: "fluid_state_sync", state: fsnap }));
       const csnap = lab.getCalculusStateSnapshot?.();
       if (csnap) socket.send(JSON.stringify({ type: "calculus_state_sync", state: csnap }));
+      const savedSil = Number(localStorage.getItem("seraph.silenceSecs") || el("silence-timeout")?.value || 4.0);
+      if (Number.isFinite(savedSil)) {
+        socket.send(JSON.stringify({ type: "set_silence_timeout", seconds: savedSil }));
+      }
       if (wantsMic && reconnectMic) void openMic();
       return;
     }

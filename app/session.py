@@ -48,7 +48,9 @@ from .cognitive.channel_guard import (
     strip_tool_and_raw_artifacts,
 )
 from .cognitive.communication import build_dual_turn_response, extract_natural_narration_from_visual
+from .cognitive.fast_router import classify_teaching_intent, fast_command_router, spot_fast_command_vosk
 from .cognitive.math_repr import represent
+from .cognitive.math_studio import math_scene_registry
 from .cognitive.pedagogy import classify_pedagogy
 from .cognitive.sipe import process_tool_result
 from .cognitive.task_orchestrator import execute_task_plan, plan_composite_task
@@ -56,10 +58,10 @@ from .cognitive.usse import NarrationMode, audit_scientific_integrity, detect_na
 from .cognitive.validation import audit_llm_response
 from .cognitive.verbal import validate_speech_text
 from .config import Fault
-from .telemetry import record, set_runtime_state, timing
+from .telemetry import record, record_turn_pipeline, set_runtime_state, timing
 from .tools import tool_registry
 from .tts_manager import tts_manager
-from .voice import Microphone
+from .voice import DEFAULT_SILENCE_SECS, Microphone
 
 
 async def _safe_represent(
@@ -239,7 +241,10 @@ class Session:
         self.fluid_current_2d: dict | None = None
         self.calculus_state = None
         self.calculus_payload: dict | None = None
+        self.math_studio_scene: dict | None = None
         self.teaching_mode: bool = False
+        self.silence_timeout_secs: float = DEFAULT_SILENCE_SECS
+        self._pending_acks: dict[str, asyncio.Future] = {}
         self.privacy_local_only: bool = False
         self.played_segments: list[str] = []
         self._audio_emitted_in_turn: bool = False
@@ -745,6 +750,140 @@ class Session:
                 )
                 return
 
+    async def send_ui_with_ack(self, payload: dict, *, timeout_s: float = 1.5) -> tuple[bool, float, str]:
+        """Envía un ui_command con identificador único y espera confirmación real (`ui_ack`) del frontend."""
+        ack_id = f"ack-{uuid4().hex[:10]}"
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._pending_acks[ack_id] = fut
+        t0 = time.perf_counter()
+        try:
+            body = {k: v for k, v in payload.items() if k != "type"}
+            body["ack_id"] = ack_id
+            await self.send("ui_command", **body)
+            res = await asyncio.wait_for(fut, timeout=timeout_s)
+            ack_ms = (time.perf_counter() - t0) * 1000.0
+            if isinstance(res, dict):
+                return bool(res.get("ok", True)), ack_ms, str(res.get("detail") or "")
+            return True, ack_ms, ""
+        except asyncio.TimeoutError:
+            ack_ms = (time.perf_counter() - t0) * 1000.0
+            return False, ack_ms, "timeout_ui_ack"
+        finally:
+            self._pending_acks.pop(ack_id, None)
+
+    async def execute_fast_command(self, cmd: dict, text: str, speak: bool, marks: dict[str, float]) -> bool:
+        """Ejecuta comandos deterministas del FastCommandRouter sin LLM y confirma solo tras ACK del frontend."""
+        action = str(cmd.get("action") or "")
+        intent_class = str(cmd.get("intent_class") or "ACTION")
+        t_tool0 = time.perf_counter()
+
+        if action == "hard_stop":
+            # Interrupción absoluta: cancela tarea activa, vacía cola TTS e incrementa generación
+            self._cancel_pending_voice_timer(clear_buffer=True)
+            self._inflight_voice_pcm = b""
+            await self.cancel_job()
+            await self.reset()
+            await self.send("ui_command", action="hard_stop")
+            tool_ms = (time.perf_counter() - t_tool0) * 1000.0
+            marks["tool_exec_ms"] = tool_ms
+            record_turn_pipeline(
+                self.turn,
+                route="fast_stop",
+                intent_class="STOP",
+                stages_ms=marks,
+                total_ms=(time.perf_counter() - self.started) * 1000.0,
+                detail=text,
+            )
+            await self.emit_state("listo")
+            await self.send("done")
+            return True
+
+        ui_payload: dict | None = None
+        reply = str(cmd.get("reply") or "")
+
+        if action == "fast_plot_function":
+            from .cognitive.calculus_engine import CalculusWorkbenchState, analyze_and_build_workbench
+            expr = str(cmd.get("expr") or "x**2")
+            try:
+                st = CalculusWorkbenchState(expr=expr, x0=1.0, show_tangent=True, show_derivative=False)
+                payload = await asyncio.to_thread(analyze_and_build_workbench, st)
+                self.calculus_state = st
+                self.calculus_payload = payload
+                ui_payload = {"action": "calculus_update", "payload": payload, "open_lab": True}
+            except Exception:
+                return False
+
+        elif action == "open_math_scene":
+            scene_id = str(cmd.get("scene_id") or "")
+            params = cmd.get("parameters") if isinstance(cmd.get("parameters"), dict) else {}
+            payload = await asyncio.to_thread(math_scene_registry.build_scene, scene_id, params, step=0)
+            if not payload.get("ok"):
+                return False
+            self.math_studio_scene = payload
+            ui_payload = {"action": "math_studio_open", "payload": payload, "open_lab": True}
+
+        elif action == "studio_or_card_step":
+            delta = int(cmd.get("delta", 1))
+            if self.math_studio_scene and self.math_studio_scene.get("steps"):
+                nxt = max(0, min(len(self.math_studio_scene["steps"]) - 1, int(self.math_studio_scene.get("current_step", 0)) + delta))
+                self.math_studio_scene["current_step"] = nxt
+                step_title = self.math_studio_scene["steps"][nxt].get("title", "")
+                reply = f"Paso {nxt + 1}: {step_title}." if step_title else reply
+                ui_payload = {"action": "math_studio_step", "delta": delta, "step_index": nxt}
+            else:
+                ui_payload = {"action": "step_nav", "delta": delta}
+
+        elif action == "studio_restart":
+            if self.math_studio_scene:
+                self.math_studio_scene["current_step"] = 0
+            ui_payload = {"action": "math_studio_playback", "command": "restart"}
+
+        elif action in {"pause_all", "resume_all", "calculus_toggle", "calculus_zoom", "reset_view", "volume_step", "rotate_3d"}:
+            if action == "calculus_zoom":
+                await self.send("ui_command", action="mode", mode="lab", focus="visual")
+            ui_payload = {k: v for k, v in cmd.items() if k not in {"reply", "intent_class", "requires_ack"}}
+
+        marks["tool_exec_ms"] = (time.perf_counter() - t_tool0) * 1000.0
+
+        ack_ok = True
+        ack_detail = ""
+        if ui_payload is not None:
+            if cmd.get("requires_ack", True):
+                ack_ok, ack_ms, ack_detail = await self.send_ui_with_ack(ui_payload, timeout_s=1.4)
+                marks["frontend_ack_ms"] = ack_ms
+                record(self.turn, "frontend_ack", ack_ms, "ok" if ack_ok else "timeout", f"{action}:{ack_detail}")
+            else:
+                await self.send("ui_command", **ui_payload)
+
+        if not ack_ok and ack_detail == "error":
+            reply = "No se pudo confirmar la acción en pantalla."
+
+        if reply:
+            clean_reply, _ = validate_speech_text(reply)
+            await self.send("subtitle", text=clean_reply)
+            if speak and clean_reply:
+                t_tts0 = time.perf_counter()
+                queue = asyncio.Queue()
+                queue.put_nowait({"id": f"{self.turn}-fast", "spoken": clean_reply, "brief": clean_reply, "warning": ""})
+                queue.put_nowait(None)
+                await self.speak_steps(queue, self.turn, False)
+                marks["tts_gen_ms"] = (time.perf_counter() - t_tts0) * 1000.0
+
+        total_ms = (time.perf_counter() - self.started) * 1000.0
+        marks["total_turn_ms"] = total_ms
+        record_turn_pipeline(
+            self.turn,
+            route="fast_command",
+            intent_class=intent_class,
+            stages_ms=marks,
+            total_ms=total_ms,
+            detail=f"{action} ack={ack_ok}",
+        )
+        await self.emit_state("listo")
+        await self.send("done")
+        return True
+
     async def execute_voice_command(self, cmd: dict, speak: bool) -> bool:
         action = cmd["action"]
         reply = cmd.get("reply", "")
@@ -1239,14 +1378,30 @@ class Session:
     async def respond(self, *, text: str = "", pcm: bytes = b"", speak: bool):
         outcome = "ok"
         audio_job = None
+        turn_marks: dict[str, float] = {}
         try:
             await self.emit_state("procesando", layer="percepcion")
             if pcm:
+                t_stt0 = time.perf_counter()
                 with timing(self.turn, "transcripcion"):
                     text = await self.providers.transcribe(pcm, privacy_local_only=self.privacy_local_only)
+                turn_marks["stt_final_ms"] = (time.perf_counter() - t_stt0) * 1000.0
                 if not text:
                     raise Fault("No entendí ese turno. Prueba de nuevo más cerca del micrófono.")
                 await self.send("transcript", text=text)
+
+            t_int0 = time.perf_counter()
+            fast_cmd = fast_command_router.route(text)
+            edu_mode_now = getattr(education_manager.mode, "value", "") if hasattr(education_manager, "mode") else ""
+            teaching_active = bool(self.teaching_mode or edu_mode_now == "docente_asistente")
+            intent_class = classify_teaching_intent(text, fast_match=fast_cmd, teaching_mode=teaching_active)
+            turn_marks["intent_classified_ms"] = (time.perf_counter() - t_int0) * 1000.0
+            record(self.turn, "intent_classified", turn_marks["intent_classified_ms"], "ok", intent_class)
+
+            if fast_cmd is not None:
+                handled = await self.execute_fast_command(fast_cmd, text, speak=speak, marks=turn_marks)
+                if handled:
+                    return
 
             from .cognitive.commands import detect_ambiguous_stt_request
             ambiguous_prompt = detect_ambiguous_stt_request(text)
@@ -1490,12 +1645,28 @@ class Session:
                 calc_ctx_block = self.build_calculus_prompt_context(text)
                 if calc_ctx_block:
                     llm_question = f"{llm_question}\n\n{calc_ctx_block}"
-                if self.teaching_mode:
-                    llm_question = (
-                        f"{llm_question}\n\n"
-                        "[Modo docente activo en clase presencial: responde de forma ultra directa, clara y breve "
-                        "(1 a 3 frases clave); evita monólogos no solicitados.]"
-                    )
+                if teaching_active or intent_class in {"ACTION", "SHORT_ANSWER"}:
+                    if intent_class == "EXPLANATION":
+                        policy_note = (
+                            "[Modo TEACHING_ASSISTANT · Intención EXPLANATION: el profesor pidió una explicación "
+                            "detallada. Desarrolla la demostración con rigor y pasos coordinados con los elementos visuales.]"
+                        )
+                    elif intent_class == "ACTION":
+                        policy_note = (
+                            "[Modo TEACHING_ASSISTANT · Intención ACTION: ejecuta la herramienta necesaria en este "
+                            "turno y confirma de forma mínima («Listo», «Activada»). Jamás anuncies sin ejecutar ni inicies monólogos.]"
+                        )
+                    elif intent_class == "MULTISTEP_TASK":
+                        policy_note = (
+                            "[Modo TEACHING_ASSISTANT · Intención MULTISTEP_TASK: ejecuta todas las herramientas en "
+                            "secuencia en este turno y resume de forma breve y concreta.]"
+                        )
+                    else:
+                        policy_note = (
+                            "[Modo TEACHING_ASSISTANT · Intención SHORT_ANSWER: el profesor humano dirige la clase. "
+                            "Responde en 1 a 3 frases directas, sin monólogos no solicitados.]"
+                        )
+                    llm_question = f"{llm_question}\n\n{policy_note}"
 
                 # Construcción paralela de simulación si ya es deterministamente inferible (Sección 12)
                 parallel_lab_task: asyncio.Task | None = None
@@ -2373,6 +2544,19 @@ class Session:
         if op == "teaching_mode":
             self.teaching_mode = msg.get("enabled") is True
             return
+        if op == "set_silence_timeout":
+            secs = msg.get("seconds", DEFAULT_SILENCE_SECS)
+            self.silence_timeout_secs = Microphone._clamp_stop_secs(secs)
+            if self.microphone is not None:
+                self.silence_timeout_secs = self.microphone.set_silence_timeout(self.silence_timeout_secs)
+            await self.send("silence_timeout_updated", seconds=self.silence_timeout_secs)
+            return
+        if op == "ui_ack":
+            ack_id = str(msg.get("ack_id") or "")
+            fut = self._pending_acks.get(ack_id)
+            if fut and not fut.done():
+                fut.set_result({"ok": msg.get("ok") is not False, "detail": str(msg.get("detail") or "")})
+            return
         if op == "astro_layer_confirmed":
             # Confirmación visual de bucle cerrado desde el navegador (Aladin Lite FITS/WCS renderizado)
             conf = {
@@ -2470,8 +2654,10 @@ class Session:
             self.job = asyncio.create_task(self.replay(card, steps, msg.get("detailed") is True))
         elif op == "mic_on":
             if self.microphone is None:
-                self.microphone = await asyncio.to_thread(Microphone)
-            await self.send("mic_ready")
+                self.microphone = await asyncio.to_thread(Microphone, self.silence_timeout_secs)
+            else:
+                self.microphone.set_silence_timeout(self.silence_timeout_secs)
+            await self.send("mic_ready", silence_timeout_secs=self.silence_timeout_secs)
         elif op == "mic_off" and self.microphone:
             await self.microphone.vad.cleanup()
             self.microphone = None
@@ -2526,6 +2712,30 @@ class Session:
             self._inflight_voice_pcm = b""
             await self.reset()
             await self.emit_state("escuchando", layer="percepcion")
+        elif event == "fast_check":
+            # Ruta rápida offline (~25 ms Vosk acotado): interrumpe o ejecuta comandos cortos SIN esperar 4.0 s
+            t_spot0 = time.perf_counter()
+            spotted = await asyncio.to_thread(spot_fast_command_vosk, pcm)
+            spot_ms = (time.perf_counter() - t_spot0) * 1000.0
+            if spotted:
+                fast_match = fast_command_router.route(spotted)
+                if fast_match is not None:
+                    self.microphone.flush()
+                    self._cancel_pending_voice_timer(clear_buffer=True)
+                    self._inflight_voice_pcm = b""
+                    await self.cancel_job()
+                    await self.reset()
+                    record(self.turn, "stt_partial_fast", spot_ms, "ok", spotted)
+                    await self.send("transcript", text=spotted)
+                    self.job = asyncio.create_task(
+                        self.execute_fast_command(
+                            fast_match,
+                            spotted,
+                            speak=fast_match.get("action") != "hard_stop",
+                            marks={"stt_partial_ms": spot_ms},
+                        )
+                    )
+                    return
         elif event == "end":
             record(self.turn, "vad_analisis", self.microphone.elapsed_vad)
             self.microphone.elapsed_vad = 0

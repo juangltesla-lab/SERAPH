@@ -84,9 +84,11 @@ from .maths import present
 from .providers import Providers, jpeg_url
 from .session import Session, _safe_represent
 from .storage import Profile
-from .telemetry import log, metrics_snapshot, record, record_frontend_metrics, setup_log, timing
+from .telemetry import latency_report, log, metrics_snapshot, record, record_frontend_metrics, setup_log, timing
 from .tools import tool_registry
 from .tts_manager import tts_manager
+from .cognitive.math_studio import math_scene_registry
+from .cognitive.manim_runner import manim_runner
 
 
 @asynccontextmanager
@@ -764,6 +766,33 @@ class GraphicsMetrics(BaseModel):
 @app.get("/api/metrics")
 async def get_metrics():
     return metrics_snapshot()
+
+
+@app.get("/api/latency")
+async def get_latency_report():
+    return {"ok": True, **latency_report()}
+
+
+@app.get("/api/math-studio/catalog")
+async def get_math_studio_catalog(only_implemented: bool = False):
+    cat = math_scene_registry.list_catalog(only_implemented=only_implemented)
+    return {"ok": True, **cat, "manim": manim_runner.status()}
+
+
+class MathSceneRequest(BaseModel):
+    scene_id: str = Field(min_length=1, max_length=80)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    step: int = Field(default=0, ge=0, le=30)
+
+
+@app.post("/api/math-studio/scene")
+async def build_math_studio_scene(req: MathSceneRequest):
+    t0 = time.perf_counter()
+    res = await asyncio.to_thread(math_scene_registry.build_scene, req.scene_id, req.parameters, step=req.step)
+    ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    res["compute_ms"] = ms
+    record("math_studio", "math_studio_scene", ms, "ok" if res.get("ok") else "error", req.scene_id)
+    return res
 
 
 @app.get("/api/observability/metrics")

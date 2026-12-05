@@ -1,4 +1,5 @@
 import math
+import os
 import struct
 import time
 from collections import deque
@@ -7,6 +8,11 @@ from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams, VADState
 
 _SILENCE_PAD_BYTES = b"\x00" * (16000 * 2 * 160 // 1000)  # 160 ms de silencio limpio a 16 kHz mono PCM16
+
+DEFAULT_SILENCE_SECS = max(
+    1.0,
+    min(8.0, float(os.getenv("SERAPH_SILENCE_SECS", "4.0") or "4.0")),
+)
 
 
 def _pcm16_rms(packet: bytes) -> float:
@@ -24,29 +30,72 @@ def _pcm16_rms(packet: bytes) -> float:
 class Microphone:
     """Turnos PCM mono a 16 kHz. Cada paquete contiene 32 ms (1024 bytes).
 
-    Ajustes calibrados contra pérdida de inicio («¿Cómo estás?» -> «estás»), ruido ambiental y cortes en pausas:
-    - `min_volume=0.22` y `confidence=0.58` captan inicios suaves sin quedar pegados en ruido de ventilador/ambiente.
-    - `start_secs=0.096` (3 tramas) ignora clics aislados; `lead` conserva 26 tramas (~832 ms) de audio previo.
-    - `stop_secs=1.35` (+ 400 ms de gracia en Session = ~1.75 s) tolera pausas naturales sin quedarse trabado 45 s.
-    - Si se alcanza el tope de 45 s, cierra y envía el segmento si contiene habla real, o reinicia en silencio si era ruido.
+    Configuración docente de baja latencia + pausas de aula:
+    - Silencio configurable para turnos ordinarios: 4.0 s por defecto (ajustable en 1.0–8.0 s).
+    - Ruta rápida de interrupción (`fast_check`): si una locución breve (<= 1.45 s) tiene >= 0.51 s de silencio,
+      emite un snapshot para detectar comandos de interrupción («detente», «para», «silencio», «pausa», «siguiente paso»)
+      SIN esperar los 4.0 s ni interrumpir turnos ordinarios más largos.
+    - `lead` conserva 26 tramas (~832 ms) de audio previo para jamás cortar la primera palabra.
+    - Instrumenta marcas temporales reales (`speech_start_mono`, `speech_end_mono`, `silence_detected_mono`).
     """
 
-    def __init__(self):
-        self.vad = SileroVADAnalyzer(
-            params=VADParams(
-                confidence=0.58,
-                start_secs=0.096,
-                stop_secs=1.35,
-                min_volume=0.22,
-            )
+    def __init__(self, stop_secs: float | None = None):
+        self.stop_secs = self._clamp_stop_secs(
+            DEFAULT_SILENCE_SECS if stop_secs is None else stop_secs
         )
-        self.vad.set_sample_rate(16000)
+        self.vad = self._build_vad(self.stop_secs)
         self.lead: deque[tuple[bytes, float]] = deque(maxlen=26)  # ~832 ms de audio previo continuo
         self.segment: bytearray | None = None
         self.ignore_until_quiet = False
         self.elapsed_vad = 0.0
         self._voiced_frames = 0
         self._quiet_tail_frames = 0
+        self._fast_checked_burst = False
+        # Marcas temporales de turno para telemetría de latencia
+        self.speech_start_mono: float = 0.0
+        self.speech_end_mono: float = 0.0
+        self.silence_detected_mono: float = 0.0
+
+    @staticmethod
+    def _clamp_stop_secs(val: float) -> float:
+        try:
+            f = float(val)
+        except Exception:
+            f = DEFAULT_SILENCE_SECS
+        return round(max(1.0, min(8.0, f)), 2)
+
+    @staticmethod
+    def _build_vad(stop_secs: float) -> SileroVADAnalyzer:
+        vad = SileroVADAnalyzer(
+            params=VADParams(
+                confidence=0.58,
+                start_secs=0.096,
+                stop_secs=stop_secs,
+                min_volume=0.22,
+            )
+        )
+        vad.set_sample_rate(16000)
+        return vad
+
+    def set_silence_timeout(self, stop_secs: float) -> float:
+        """Actualiza en caliente el umbral de silencio para turnos ordinarios (1.0–8.0 s)."""
+        new_secs = self._clamp_stop_secs(stop_secs)
+        if abs(new_secs - self.stop_secs) < 0.01:
+            return self.stop_secs
+        self.stop_secs = new_secs
+        try:
+            self.vad.set_params(
+                VADParams(
+                    confidence=0.58,
+                    start_secs=0.096,
+                    stop_secs=new_secs,
+                    min_volume=0.22,
+                )
+            )
+        except Exception:
+            self.vad = self._build_vad(new_secs)
+        self._reset_vad_state()
+        return self.stop_secs
 
     def _reset_vad_state(self):
         try:
@@ -64,16 +113,26 @@ class Microphone:
         self.lead.clear()
         self._voiced_frames = 0
         self._quiet_tail_frames = 0
+        self._fast_checked_burst = False
 
     def flush(self):
-        """Limpia el buffer previo y reinicia el estado VAD tras terminar el altavoz de SERAPH."""
+        """Limpia el buffer previo y reinicia el estado VAD tras terminar el altavoz o un stop rápido."""
         self.segment = None
         self.lead.clear()
         self.ignore_until_quiet = False
         self.elapsed_vad = 0.0
         self._voiced_frames = 0
         self._quiet_tail_frames = 0
+        self._fast_checked_burst = False
         self._reset_vad_state()
+
+    def last_turn_marks(self) -> dict[str, float]:
+        return {
+            "speech_start_mono": self.speech_start_mono,
+            "speech_end_mono": self.speech_end_mono,
+            "silence_detected_mono": self.silence_detected_mono,
+            "stop_secs": self.stop_secs,
+        }
 
     async def feed(self, packet: bytes) -> tuple[str, bytes]:
         if len(packet) != 1024:
@@ -81,10 +140,13 @@ class Microphone:
         start = time.perf_counter()
         state = await self.vad.analyze_audio(packet)
         analysis_ms = (time.perf_counter() - start) * 1000
+        now_m = time.perf_counter()
+
         if self.ignore_until_quiet:
             if state == VADState.QUIET:
                 self.ignore_until_quiet = False
             return "", b""
+
         if self.segment is None:
             self.lead.append((packet, analysis_ms))
             if state == VADState.SPEAKING:
@@ -93,6 +155,10 @@ class Microphone:
                 self.lead.clear()
                 self._voiced_frames = 3
                 self._quiet_tail_frames = 0
+                self._fast_checked_burst = False
+                self.speech_start_mono = now_m
+                self.speech_end_mono = now_m
+                self.silence_detected_mono = 0.0
                 return "start", b""
         else:
             self.segment.extend(packet)
@@ -101,37 +167,59 @@ class Microphone:
             if state == VADState.SPEAKING and rms >= 0.014:
                 self._voiced_frames += 1
                 self._quiet_tail_frames = 0
+                self._fast_checked_burst = False
+                self.speech_end_mono = now_m
             else:
                 self._quiet_tail_frames += 1
-            # Salvaguarda anti-atasco: si pasan > 2.2 s con RMS prácticamente nulo (p. ej. ventilador que dispara un frame),
-            # cerrar el turno automáticamente en vez de quedarse esperando 45 s.
-            if self._quiet_tail_frames >= 70 and len(self.segment) > 16000 * 2 * 1:
+
+            # Ruta rápida de interrupción / comando corto (~0.51 s tras frase breve <= 1.45 s):
+            # NO espera los 4.0 s y NO destruye self.segment si no es comando rápido.
+            if (
+                not self._fast_checked_burst
+                and 4 <= self._voiced_frames <= 46
+                and self._quiet_tail_frames == 16
+                and self.stop_secs >= 1.5
+            ):
+                self._fast_checked_burst = True
+                snap = _SILENCE_PAD_BYTES + bytes(self.segment) + _SILENCE_PAD_BYTES
+                return "fast_check", snap
+
+            # Salvaguarda anti-atasco escalada al tiempo de silencio configurado (+1.4 s de holgura)
+            quiet_limit_frames = max(70, int((self.stop_secs + 1.4) / 0.032))
+            if self._quiet_tail_frames >= quiet_limit_frames and len(self.segment) > 16000 * 2 * 1:
                 raw_pcm = bytes(self.segment)
                 had_speech = self._voiced_frames >= 6
+                self.silence_detected_mono = now_m
                 self.segment = None
                 self._voiced_frames = 0
                 self._quiet_tail_frames = 0
+                self._fast_checked_burst = False
                 self._reset_vad_state()
                 if had_speech:
                     return "end", _SILENCE_PAD_BYTES + raw_pcm + _SILENCE_PAD_BYTES
                 return "", b""
-            # Tope máximo de 45 s: si hubo voz real, cerrar y transcribir limpiamente en lugar de abortar con ERROR rojo;
-            # si solo era ruido ambiental continuo, descartar en silencio sin interrumpir al usuario.
+
+            # Tope máximo de 45 s
             if len(self.segment) > 16000 * 2 * 45:
                 raw_pcm = bytes(self.segment)
                 had_speech = self._voiced_frames >= 12
+                self.silence_detected_mono = now_m
                 self.segment = None
                 self.lead.clear()
                 self._voiced_frames = 0
                 self._quiet_tail_frames = 0
+                self._fast_checked_burst = False
                 self._reset_vad_state()
                 if had_speech:
                     return "end", _SILENCE_PAD_BYTES + raw_pcm + _SILENCE_PAD_BYTES
                 return "", b""
+
             if state == VADState.QUIET:
                 raw_pcm = bytes(self.segment)
+                self.silence_detected_mono = now_m
                 self.segment = None
                 self._voiced_frames = 0
                 self._quiet_tail_frames = 0
+                self._fast_checked_burst = False
                 return "end", _SILENCE_PAD_BYTES + raw_pcm + _SILENCE_PAD_BYTES
         return "", b""

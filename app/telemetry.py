@@ -15,6 +15,9 @@ log = logging.getLogger("seraph.stages")
 _RECENT_METRICS: dict[str, deque] = defaultdict(lambda: deque(maxlen=80))
 _RECENT_ERRORS: deque = deque(maxlen=30)
 _RECENT_TRACES: deque = deque(maxlen=40)
+_TURN_PIPELINES: deque = deque(maxlen=60)
+_STAGE_PIPELINE_SAMPLES: dict[str, deque] = defaultdict(lambda: deque(maxlen=80))
+_ROUTE_TOTAL_SAMPLES: dict[str, deque] = defaultdict(lambda: deque(maxlen=80))
 _FRONTEND_METRICS: dict[str, float | str | int] = {
     "fps": 0.0,
     "frame_ms": 0.0,
@@ -147,6 +150,80 @@ def _percentile(sorted_vals: list[float], pct: float) -> float:
     return round(val, 1)
 
 
+def record_turn_pipeline(
+    turn: str,
+    *,
+    route: str = "llm_full",
+    intent_class: str = "SHORT_ANSWER",
+    stages_ms: dict[str, float] | None = None,
+    total_ms: float = 0.0,
+    detail: str = "",
+) -> dict:
+    """Registra la línea temporal instrumentada de un turno completo para métricas reales p50/p95."""
+    clean_stages: dict[str, float] = {}
+    for k, v in (stages_ms or {}).items():
+        if v is not None and isinstance(v, (int, float)) and v >= 0:
+            rv = round(float(v), 1)
+            clean_stages[k] = rv
+            _STAGE_PIPELINE_SAMPLES[k].append(rv)
+    tot = round(max(0.0, float(total_ms or 0.0)), 1)
+    if tot > 0:
+        _ROUTE_TOTAL_SAMPLES[route].append(tot)
+    entry = {
+        "utc": datetime.now(timezone.utc).isoformat(),
+        "turn": turn,
+        "route": route,
+        "intent_class": intent_class,
+        "stages_ms": clean_stages,
+        "total_ms": tot,
+        "detail": detail[:160],
+    }
+    _TURN_PIPELINES.append(entry)
+    log.info(json.dumps({"etapa": "turn_pipeline", **entry}, ensure_ascii=False))
+    return entry
+
+
+def latency_report() -> dict:
+    """Devuelve p50/p95 reales de cada etapa instrumentada e identifica el cuello de botella dominante."""
+    stage_stats: dict[str, dict] = {}
+    bottleneck_stage = ""
+    bottleneck_p50 = -1.0
+    for st, dq in _STAGE_PIPELINE_SAMPLES.items():
+        vals = sorted(dq)
+        if not vals:
+            continue
+        p50 = _percentile(vals, 50.0)
+        p95 = _percentile(vals, 95.0)
+        stage_stats[st] = {
+            "samples": len(vals),
+            "p50_ms": p50,
+            "p95_ms": p95,
+            "last_ms": vals[-1],
+        }
+        if st not in {"silence_window_ms", "total_turn_ms"} and p50 > bottleneck_p50:
+            bottleneck_p50 = p50
+            bottleneck_stage = st
+
+    route_stats: dict[str, dict] = {}
+    for rt, dq in _ROUTE_TOTAL_SAMPLES.items():
+        vals = sorted(dq)
+        if not vals:
+            continue
+        route_stats[rt] = {
+            "samples": len(vals),
+            "p50_ms": _percentile(vals, 50.0),
+            "p95_ms": _percentile(vals, 95.0),
+        }
+
+    return {
+        "bottleneck_stage": bottleneck_stage or "sin_muestras",
+        "bottleneck_p50_ms": round(bottleneck_p50, 1) if bottleneck_p50 >= 0 else 0.0,
+        "stages": stage_stats,
+        "routes": route_stats,
+        "recent_turns": list(_TURN_PIPELINES)[-15:],
+    }
+
+
 def metrics_snapshot() -> dict:
     stages = {}
     cog_vals: list[float] = []
@@ -188,6 +265,7 @@ def metrics_snapshot() -> dict:
             "tools": {"samples": len(tool_vals), "p50_ms": _percentile(tool_vals, 50.0), "p95_ms": _percentile(tool_vals, 95.0)},
         },
         "stages": stages,
+        "latency_pipeline": latency_report(),
         "recent_errors": list(_RECENT_ERRORS)[-12:],
         "recent_traces": list(_RECENT_TRACES)[-20:],
     }

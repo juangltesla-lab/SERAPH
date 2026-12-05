@@ -14,6 +14,7 @@
  * jamás se destruye ni reconstruye el contenedor mientras el usuario interactúa.
  */
 import { appendSafeMathML } from "./markdown_math.js";
+import { mountMathStudio } from "./math_studio_ui.js";
 
 function el(tag, text, cls) {
   const n = document.createElement(tag);
@@ -1099,6 +1100,7 @@ const TRANSFORM_KINDS = [
 
 const CALC_DOMAINS = [
   { id: "differential", label: "Diferencial", ready: true },
+  { id: "math_studio", label: "Math Studio", ready: true },
   { id: "integral", label: "Integral", ready: false, desc: "Integración simbólica, áreas bajo la curva y sumas de Riemann planificadas para una próxima iteración." },
   { id: "multivariable", label: "Multivariable", ready: true },
   { id: "vectorial", label: "Vectorial", ready: false, desc: "Campos vectoriales 2D/3D, divergencia, rotacional e integrales de línea planificados." },
@@ -1164,6 +1166,7 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
   let lastGeom = null;
   let rot3D = { yaw: 0.72, pitch: 0.56 };
   let sim3DCtrl = null;
+  let mathStudioCtrl = null;
 
   // Control de secuencia y cancelación para Tier B (SymPy asíncrono)
   let reqSeq = 0;
@@ -1329,14 +1332,19 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
   const pendingOverlay = el("div", undefined, "calc-pending-overlay");
   pendingOverlay.hidden = true;
 
-  // Contenedor dedicado para Simulación 3D interactiva (Three.js + GestureController en FASE 3-4)
+  // Contenedor dedicado para Simulación 3D interactiva (Three.js + GestureController)
   const sim3DSlot = el("div", undefined, "calc-sim3d-slot");
   sim3DSlot.id = "calc-sim3d-slot";
   sim3DSlot.hidden = true;
 
+  // Contenedor dedicado para SERAPH Math Studio (Catálogo 11 niveles + escenas interactivas SVG/SymPy)
+  const mathStudioSlot = el("div", undefined, "calc-mathstudio-slot");
+  mathStudioSlot.id = "calc-mathstudio-slot";
+  mathStudioSlot.hidden = true;
+
   const legendBar = el("div", undefined, "calc-legend");
   const readoutBadge = el("span", "", "calc-readout");
-  stagePane.append(canvasWrap, pendingOverlay, sim3DSlot, legendBar);
+  stagePane.append(canvasWrap, pendingOverlay, sim3DSlot, mathStudioSlot, legendBar);
 
   const splitter = el("div", undefined, "calc-splitter");
   splitter.title = "Arrastra para ajustar el ancho entre la gráfica y el panel simbólico";
@@ -1414,10 +1422,33 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
       pendingOverlay.append(box);
       canvasWrap.hidden = true;
       sim3DSlot.hidden = true;
+      mathStudioSlot.hidden = true;
       legendBar.hidden = true;
       return;
     }
     pendingOverlay.hidden = true;
+    if (domId === "math_studio") {
+      wb.classList.add("calc-mode-sim3d");
+      topbar.hidden = true;
+      canvasWrap.hidden = true;
+      legendBar.hidden = true;
+      sim3DSlot.hidden = true;
+      if (sim3DCtrl) sim3DCtrl.setActive?.(false);
+      mathStudioSlot.hidden = false;
+      kpiBar.hidden = true;
+      bottomBar.hidden = true;
+      sidebarCollapsed = true;
+      applyLayoutSplit();
+      if (!mathStudioCtrl) {
+        mathStudioCtrl = mountMathStudio(mathStudioSlot, {
+          api,
+          onNotice,
+          onBridgeDomain: (targetDom) => selectDomain(targetDom || "differential"),
+        });
+      }
+      return;
+    }
+    mathStudioSlot.hidden = true;
     if (domId === "sim3d") {
       wb.classList.add("calc-mode-sim3d");
       topbar.hidden = true;
@@ -2597,6 +2628,54 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
       selectDomain("sim3d");
       return sim3DCtrl;
     },
+    getMathStudioCtrl: () => mathStudioCtrl,
+    openMathStudio(scenePayload = null) {
+      selectDomain("math_studio");
+      if (scenePayload && mathStudioCtrl) {
+        mathStudioCtrl.openScenePayload(scenePayload);
+      }
+      return mathStudioCtrl;
+    },
+    toggleOverlay(field, value) {
+      if (activeDomain !== "differential" && activeDomain !== "multivariable") {
+        selectDomain("differential");
+      }
+      if (field && field in state) {
+        state[field] = Boolean(value);
+        ensureContextualControls();
+        updateLegend();
+        scheduleDraw();
+        void syncSymbolicNow({ syncWs: true });
+        return true;
+      }
+      return false;
+    },
+    zoomRelative(factor = 0.7) {
+      const f = Number(factor) || 0.7;
+      const cx = (state.xmin + state.xmax) * 0.5;
+      const half = Math.max(0.25, Math.min(200, (state.xmax - state.xmin) * 0.5 * f));
+      state.xmin = Number((cx - half).toFixed(4));
+      state.xmax = Number((cx + half).toFixed(4));
+      if (state.ymin != null && state.ymax != null) {
+        const cy = (state.ymin + state.ymax) * 0.5;
+        const hy = Math.max(0.25, (state.ymax - state.ymin) * 0.5 * f);
+        state.ymin = Number((cy - hy).toFixed(4));
+        state.ymax = Number((cy + hy).toFixed(4));
+      }
+      syncSliderValuesFromState();
+      scheduleDraw();
+      void syncSymbolicNow({ syncWs: true });
+      return true;
+    },
+    resetView() {
+      resetViewBtn.click();
+      return true;
+    },
+    pauseAllAnimations() {
+      animator.pause();
+      updateAnimBarState();
+      mathStudioCtrl?.pauseAll?.();
+    },
     suspendHeavy() {
       sim3DCtrl?.setActive?.(false);
     },
@@ -2642,7 +2721,9 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
     destroy() {
       animator.destroy();
       try { sim3DCtrl?.destroy?.(); } catch {}
+      try { mathStudioCtrl?.destroy?.(); } catch {}
       sim3DCtrl = null;
+      mathStudioCtrl = null;
       clearTimeout(symDebounce);
       if (inflightCtrl) inflightCtrl.abort();
       ro.disconnect();

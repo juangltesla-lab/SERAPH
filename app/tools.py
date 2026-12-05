@@ -120,7 +120,9 @@ class ToolRegistry:
         self._executed_ids: set[str] = set()
         self._register_builtin_tools()
         from .cognitive.calculus_tools import register_calculus_tools
+        from .cognitive.math_studio_tools import register_math_studio_tools
         register_calculus_tools(self, ToolSpec)
+        register_math_studio_tools(self, ToolSpec)
 
     def register(self, spec: ToolSpec):
         self._tools[spec.name] = spec
@@ -198,7 +200,9 @@ class ToolRegistry:
             r"transformacion\w*|amplitud|fase|slider\w*|deslizador\w*|"
             r"epsilon|delta|tiende\s+a|infinito|discontinuidad\w*|paridad|periodicidad|valor\s+absoluto|composicion|"
             r"acerca\s+(?:lentamente\s+)?los\s+(?:dos\s+)?puntos|amplia\s+esta\s+region|"
-            r"frecuencia\s+de\s+la\s+funcion|deten\s+la\s+animacion|calculo(?:\s+diferencial)?|gradiente|parcial\w*)\b",
+            r"frecuencia\s+de\s+la\s+funcion|deten\s+la\s+animacion|calculo(?:\s+diferencial)?|gradiente|parcial\w*|"
+            r"binomio|pitagoras|fraccion\w*|denominador|enteros\s+negativos|recta\s+numerica|radical\w*|raiz|"
+            r"exponente\w*|potencia\w*|parentesis|jerarquia|factoriz\w*|balanza|math\s+studio|escena\s+matematica)\b",
             q,
         ) and not re.search(r"\bcomo\s+funciona\s+(?:el|la)\s+(?:camara|microfono|voz|sistema)\b", q):
             fams.add("calculus")

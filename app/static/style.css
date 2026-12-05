@@ -1029,3 +1029,112 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
   .sim3d-toggle-btn{min-height:32px;font-size:.78rem}
   .sim3d-seg,.sim3d-select,.sim3d-reset-btn{min-height:27px;font-size:.72rem}
 }
+
+/* =========================================================================
+ * P0: SERAPH MATH STUDIO (Escenas interactivas + Catálogo 11 Niveles)
+ * ========================================================================= */
+.calc-mathstudio-slot{flex:1 1 0;min-height:0;min-width:0;width:100%;height:100%;display:flex;overflow:hidden}
+.calc-mathstudio-slot[hidden]{display:none!important}
+.ms-workbench{
+  flex:1 1 0;min-height:0;min-width:0;position:relative;
+  display:grid;
+  grid-template-rows:auto auto minmax(0, 1fr) auto;
+  gap:.38rem;overflow:hidden;
+}
+.ms-topbar{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem;flex-shrink:0}
+.ms-select{
+  flex:1 1 280px;min-height:32px;padding:.2rem .55rem;border-radius:8px;font-size:.82rem;font-weight:600;
+  background:#07141d;border:1px solid rgba(125,197,189,.34);color:#eef9f8;
+}
+.ms-eq-strip{
+  display:flex;flex-wrap:wrap;align-items:center;gap:.45rem .75rem;
+  background:rgba(8,21,29,.94);border:1px solid rgba(125,197,189,.24);border-radius:9px;
+  padding:.32rem .65rem;flex-shrink:0;
+}
+.ms-eq-strip[hidden]{display:none!important}
+.ms-step-badge{
+  font:700 .72rem var(--mono);padding:.16rem .5rem;border-radius:999px;
+  background:rgba(232,184,109,.18);border:1px solid rgba(232,184,109,.45);color:var(--gold);white-space:nowrap;
+}
+.ms-step-title{font-size:.86rem;color:#eef9f8}
+.ms-eq-math{margin-left:auto;font-size:.98rem;color:#7cf0de;overflow-x:auto;overflow-y:hidden;max-width:100%}
+
+.ms-main-grid{
+  display:grid;grid-template-columns:minmax(0, 1fr) minmax(240px, 310px);
+  gap:.45rem;min-height:0;overflow:hidden;
+}
+.ms-stage-box{
+  display:flex;flex-direction:column;gap:.28rem;min-height:0;min-width:0;
+  background:#061119;border:1px solid rgba(125,197,189,.22);border-radius:10px;padding:.34rem;overflow:hidden;
+}
+.ms-svg{flex:1 1 0;width:100%;height:100%;min-height:0;display:block}
+.ms-brief-bar{
+  font-size:.82rem;color:#d6ecee;background:rgba(10,26,36,.92);
+  border-top:1px solid rgba(125,197,189,.16);padding:.32rem .55rem;border-radius:7px;flex-shrink:0;
+}
+.ms-side-info{
+  display:flex;flex-direction:column;gap:.42rem;min-height:0;overflow-y:auto;
+  background:rgba(8,21,29,.95);border:1px solid rgba(125,197,189,.24);border-radius:10px;padding:.5rem .62rem;
+}
+.ms-side-block{display:flex;flex-direction:column;gap:.24rem}
+.ms-lbl{font:700 .66rem var(--mono);letter-spacing:.08em;color:var(--gold)}
+.ms-ver-item{background:rgba(6,16,23,.88);border:1px solid rgba(125,197,189,.18);border-radius:8px;padding:.32rem .48rem;overflow-x:auto}
+.ms-ver-lbl{display:block;font-size:.68rem;color:#8eb2bc;margin-bottom:.1rem}
+.ms-ver-math{font-size:.92rem;color:#eef9f8}
+.ms-domain-block{background:rgba(127,29,29,.22);border:1px solid rgba(248,113,113,.35);border-radius:8px;padding:.38rem .5rem}
+.ms-domain-line{margin:0;font-size:.76rem;color:#fecaca;line-height:1.35}
+.ms-meta-text{font-size:.7rem;color:#8cb0ba;line-height:1.35}
+
+.ms-bottom-bar{
+  display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.4rem .7rem;
+  background:rgba(8,21,29,.95);border:1px solid rgba(125,197,189,.26);border-radius:10px;
+  padding:.36rem .55rem;flex-shrink:0;
+}
+.ms-playback-row{display:flex;flex-wrap:wrap;gap:.28rem;align-items:center}
+.ms-params-row{display:flex;flex:1 1 280px;flex-wrap:wrap;gap:.42rem;align-items:center}
+.ms-param-box{
+  flex:1 1 135px;min-width:120px;display:flex;flex-direction:column;gap:.12rem;
+  background:rgba(6,16,23,.85);border:1px solid rgba(125,197,189,.2);border-radius:8px;
+  padding:.22rem .48rem;font-size:.74rem;color:#cbe5e8;
+}
+.ms-param-head{display:flex;justify-content:space-between;align-items:center;gap:.3rem}
+.ms-param-head strong{font-family:var(--mono);color:var(--gold)}
+.ms-no-params{font-size:.75rem;color:#8cb0ba}
+
+.ms-catalog-drawer{
+  position:absolute;inset:2.5rem .35rem .35rem .35rem;z-index:10;
+  background:rgba(6,17,24,.98);border:1px solid rgba(232,184,109,.45);border-radius:12px;
+  padding:.65rem .8rem;display:flex;flex-direction:column;gap:.5rem;overflow:hidden;
+  box-shadow:0 16px 40px rgba(0,0,0,.65);
+}
+.ms-catalog-drawer[hidden]{display:none!important}
+.ms-cat-head{display:flex;justify-content:space-between;align-items:center;gap:.5rem;color:var(--gold);font-size:.86rem}
+.ms-cat-grid{
+  flex:1 1 0;overflow-y:auto;display:grid;
+  grid-template-columns:repeat(auto-fill, minmax(260px, 1fr));gap:.55rem;
+}
+.ms-cat-level{background:rgba(9,24,33,.92);border:1px solid rgba(125,197,189,.2);border-radius:9px;padding:.45rem .55rem;display:flex;flex-direction:column;gap:.24rem}
+.ms-cat-level h4{margin:0 0 .15rem;font-size:.75rem;color:#7cf0de}
+.ms-cat-item{
+  display:flex;justify-content:space-between;align-items:center;gap:.35rem;text-align:left;
+  padding:.26rem .42rem;border-radius:7px;font-size:.74rem;cursor:pointer;
+  background:rgba(6,16,23,.85);border:1px solid rgba(125,197,189,.18);color:#e2f4f2;
+}
+.ms-cat-item.is-ready:hover{border-color:#34d399;background:rgba(16,185,129,.16)}
+.ms-cat-item.is-pending{opacity:.62;border-style:dashed}
+.ms-cat-badge{font:700 .64rem var(--mono);padding:.08rem .35rem;border-radius:999px;white-space:nowrap}
+.ms-cat-item.is-ready .ms-cat-badge{background:rgba(16,185,129,.22);color:#6ee7b7}
+.ms-cat-item.is-pending .ms-cat-badge{background:rgba(148,163,184,.18);color:#cbd5e1}
+
+/* Modo Presentación (Sección 7): oculta metadatos técnicos y maximiza pizarra */
+.ms-workbench.ms-presentation .ms-tech-meta,
+.ms-workbench.ms-presentation #ms-catalog-btn{display:none!important}
+.ms-workbench.ms-presentation .ms-main-grid{grid-template-columns:minmax(0, 1fr) minmax(210px, 260px)}
+.ms-workbench.ms-presentation .ms-eq-math{font-size:1.15rem}
+
+@media (max-height: 760px) {
+  .ms-workbench{gap:.26rem}
+  .ms-eq-strip{padding:.22rem .5rem}
+  .ms-bottom-bar{padding:.26rem .45rem}
+  .ms-param-box{padding:.16rem .38rem}
+}
