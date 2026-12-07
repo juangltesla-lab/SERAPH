@@ -617,15 +617,14 @@ _VOSK_SPOT_UNAVAILABLE = False
 
 _FAST_WORDS = {
     "detente",
-    "para",
+    "deten todo",
+    "para todo",
     "silencio",
     "pausa",
     "callate",
-    "alto",
     "continua",
     "siguiente paso",
     "paso anterior",
-    "reinicia",
     "high five",
     "choca las cinco",
     "choca esos cinco",
@@ -637,10 +636,8 @@ _PHRASE_COMMANDS = {
     "binomio al cuadrado",
     "binomio al cubo",
     "teorema de pitagoras",
-    "pitagoras",
     "diferencia de cuadrados",
     "recta numerica",
-    "fracciones",
     "balanza virtual",
     "leyes de exponentes",
     "jerarquia de operaciones",
@@ -650,9 +647,6 @@ _PHRASE_COMMANDS = {
     "muestra andromeda",
     "muestra orion",
     "muestra albireo",
-    "grafica equis al cuadrado",
-    "grafica equis al cubo",
-    "grafica seno de equis",
     "analiza lo que estoy senalando",
     "high five",
     "choca las cinco",
@@ -684,13 +678,17 @@ def _load_vosk_model():
 
 
 def spot_fast_command_vosk(pcm: bytes, *, extended: bool = False) -> str:
-    """Reconoce comandos rápidos de aula offline (~25–45 ms).
+    """Reconoce comandos rápidos de aula offline (~25–45 ms) con compuerta acústica y confianza estricta.
 
-    - `extended=False` (~0.51 s silencio): solo interrupción, navegación de pasos y High Five.
-    - `extended=True` (~1.09 s silencio): además escenas frecuentes de Math Studio, gráficas y Aladin Lite.
-    Devuelve cadena vacía si el audio contiene discurso libre (`[unk]`) para jamás cortar turnos normales.
+    - Exige señal vocal real (`_pcm_has_clear_speech`) y confianza acústica por palabra >= 0.78
+      para eliminar disparos falsos por ruido ambiental, respiración o preposiciones («para»).
+    - En modo extendido (`extended=True`) SOLO acepta frases multipalabra inequívocas de `_PHRASE_COMMANDS`.
     """
     if not pcm:
+        return ""
+    from ..providers import _pcm_has_clear_speech
+
+    if not _pcm_has_clear_speech(pcm):
         return ""
     model = _load_vosk_model()
     if model is None:
@@ -699,23 +697,43 @@ def spot_fast_command_vosk(pcm: bytes, *, extended: bool = False) -> str:
         from vosk import KaldiRecognizer
         grammar = _PHRASE_GRAMMAR if extended else _FAST_GRAMMAR
         rec = KaldiRecognizer(model, 16000, grammar)
+        rec.SetWords(True)
         rec.AcceptWaveform(pcm)
-        text = str(json.loads(rec.FinalResult()).get("text", "")).strip().lower()
+        parsed = json.loads(rec.FinalResult())
+        text = str(parsed.get("text", "")).strip().lower()
+        words = parsed.get("result") or []
     except Exception:
         return ""
 
     if not text:
         return ""
+
+    def _words_confident(target_phrase: str) -> bool:
+        target_toks = target_phrase.split()
+        if not words:
+            return False
+        matched_confs = [
+            float(w.get("conf", 0.0))
+            for w in words
+            if str(w.get("word", "")).strip().lower() in target_toks
+        ]
+        if len(matched_confs) < len(target_toks):
+            return False
+        avg_c = sum(matched_confs) / len(matched_confs)
+        return avg_c >= 0.78 and min(matched_confs) >= 0.68
+
     if not extended:
         if "[unk]" in text:
             return ""
-        return text if text in _FAST_WORDS else ""
+        if text in _FAST_WORDS and _words_confident(text):
+            return text
+        return ""
 
-    # En modo extendido permitimos prefijos de relleno («hazme la simulacion del» -> [unk])
-    # siempre que aparezca una frase de comando inequívoca completa.
+    # En modo extendido JAMÁS disparar palabras cortas de interrupción dentro de una oración con [unk]:
+    # solo aceptar frases multipalabra inequívocas de `_PHRASE_COMMANDS` con alta confianza acústica.
     cleaned = re.sub(r"\[unk\]", " ", text).strip()
     cleaned = re.sub(r"\s+", " ", cleaned)
-    for phrase in sorted(_PHRASE_COMMANDS | _FAST_WORDS, key=len, reverse=True):
-        if phrase in cleaned:
+    for phrase in sorted(_PHRASE_COMMANDS, key=len, reverse=True):
+        if len(phrase.split()) >= 2 and phrase in cleaned and _words_confident(phrase):
             return phrase
     return ""

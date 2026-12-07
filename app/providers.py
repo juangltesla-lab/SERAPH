@@ -487,6 +487,16 @@ class Providers:
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise Fault("No se pudo leer el flujo de texto del proveedor.") from exc
 
+    async def transcribe_fast_local(self, pcm: bytes) -> str:
+        """Transcripción local rápida (~180-350 ms vía whisper-server.exe) para confirmar comandos cortos sin esperar 4 s."""
+        if not _pcm_has_clear_speech(pcm) or not _whisper_local.available():
+            return ""
+        try:
+            text = await asyncio.wait_for(asyncio.to_thread(_whisper_local.transcribe_pcm, pcm), timeout=2.2)
+            return sanitize_stt_transcript(text)
+        except Exception:
+            return ""
+
     async def transcribe(self, pcm: bytes, *, privacy_local_only: bool = False) -> str:
         if not _pcm_has_clear_speech(pcm):
             return ""

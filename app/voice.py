@@ -52,6 +52,7 @@ class Microphone:
         self._quiet_tail_frames = 0
         self._fast_checked_burst = False
         self._fast_checked_phrase = False
+        self._early_checked = False
         # Marcas temporales de turno para telemetría de latencia
         self.speech_start_mono: float = 0.0
         self.speech_end_mono: float = 0.0
@@ -116,6 +117,7 @@ class Microphone:
         self._quiet_tail_frames = 0
         self._fast_checked_burst = False
         self._fast_checked_phrase = False
+        self._early_checked = False
 
     def flush(self):
         """Limpia el buffer previo y reinicia el estado VAD tras terminar el altavoz o un stop rápido."""
@@ -127,6 +129,7 @@ class Microphone:
         self._quiet_tail_frames = 0
         self._fast_checked_burst = False
         self._fast_checked_phrase = False
+        self._early_checked = False
         self._reset_vad_state()
 
     def last_turn_marks(self) -> dict[str, float]:
@@ -160,6 +163,7 @@ class Microphone:
                 self._quiet_tail_frames = 0
                 self._fast_checked_burst = False
                 self._fast_checked_phrase = False
+                self._early_checked = False
                 self.speech_start_mono = now_m
                 self.speech_end_mono = now_m
                 self.silence_detected_mono = 0.0
@@ -173,6 +177,7 @@ class Microphone:
                 self._quiet_tail_frames = 0
                 self._fast_checked_burst = False
                 self._fast_checked_phrase = False
+                self._early_checked = False
                 self.speech_end_mono = now_m
             else:
                 self._quiet_tail_frames += 1
@@ -201,6 +206,18 @@ class Microphone:
                 self._fast_checked_phrase = True
                 snap = _SILENCE_PAD_BYTES + bytes(self.segment) + _SILENCE_PAD_BYTES
                 return "fast_check_phrase", snap
+
+            # Ruta inteligente Nivel 3 (~1.22 s de silencio): confirma comandos completos con Whisper local
+            # sin esperar los 4.0 s; si la frase queda abierta, session.py sigue esperando.
+            if (
+                not self._early_checked
+                and 10 <= self._voiced_frames <= 235
+                and self._quiet_tail_frames == 38
+                and self.stop_secs >= 2.0
+            ):
+                self._early_checked = True
+                snap = _SILENCE_PAD_BYTES + bytes(self.segment) + _SILENCE_PAD_BYTES
+                return "early_command_check", snap
 
             # Salvaguarda anti-atasco escalada al tiempo de silencio configurado (+1.4 s de holgura)
             quiet_limit_frames = max(70, int((self.stop_secs + 1.4) / 0.032))

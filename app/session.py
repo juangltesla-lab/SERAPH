@@ -211,6 +211,38 @@ def _should_auto_run_calculus_lab(user_text: str, model_text: str, executed_tool
     return False
 
 
+_UNFINISHED_TRAILING_WORDS = {
+    "para", "de", "del", "con", "y", "e", "o", "u", "pero", "porque", "que",
+    "a", "al", "en", "el", "la", "los", "las", "un", "una", "eh", "em",
+    "este", "bueno", "luego", "despues", "entonces", "mas", "menos", "por",
+    "entre", "como", "sobre", "hacia", "hasta", "sin", "si", "donde",
+}
+
+_EARLY_COMMIT_ACTIONS = {
+    "chronos_start", "chronos_pause", "chronos_resume", "chronos_extend",
+    "chronos_restart", "chronos_stop", "chronos_mode", "chronos_status",
+    "open_dsl_scene", "mutate_dsl_scene", "open_math_scene", "narrate_active_scene",
+    "high_five", "pause_all", "resume_all", "studio_or_card_step", "studio_restart",
+    "math_studio_timeline", "volume_step", "calculus_toggle", "calculus_zoom",
+    "reset_view", "astro_fast_goto",
+}
+
+
+def _is_unfinished_spanish_clause(text: str) -> bool:
+    """Evita cortar una frase cuando termina en preposición/conector pendiente («...para», «...y»)."""
+    import unicodedata
+
+    clean = "".join(
+        c for c in unicodedata.normalize("NFD", str(text or "").strip())
+        if not unicodedata.combining(c)
+    )
+    clean = re.sub(r"[¿?¡!.,;:…]+$", "", clean).strip().lower()
+    if not clean:
+        return True
+    toks = clean.split()
+    return toks[-1] in _UNFINISHED_TRAILING_WORDS
+
+
 class Session:
     def __init__(self, socket, providers, profile):
         self.socket = socket
@@ -1104,7 +1136,7 @@ class Session:
                 float(cmd.get("duration_s") or 300.0),
                 purpose=str(cmd.get("purpose") or ""),
                 activity_name=str(cmd.get("activity_name") or ""),
-                mode=str(cmd.get("mode") or "floating"),
+                mode=str(cmd.get("mode") or "fullscreen"),
             )
             self._sync_chronos_app_state(snap)
             ui_payload = {"action": "chronos_update", "chronos": snap}
@@ -3168,9 +3200,10 @@ class Session:
             await self.emit_state("escuchando" if self.microphone else "listo")
 
     async def _dispatch_coalesced_voice(self):
-        """Espera un breve margen (400 ms) tras fin de voz por si el usuario continúa su idea; luego dispara un solo turno limpio."""
+        """Espera un breve margen tras fin de voz por si el usuario continúa; si ya hubo >=2.5 s de silencio VAD, despacha casi al instante."""
+        grace_s = 0.12 if self.silence_timeout_secs >= 2.5 else 0.35
         try:
-            await asyncio.sleep(0.40)
+            await asyncio.sleep(grace_s)
         except asyncio.CancelledError:
             return
         final_pcm = self._pending_voice_pcm
@@ -3218,7 +3251,8 @@ class Session:
             await self.reset()
             await self.emit_state("escuchando", layer="percepcion")
         elif event in {"fast_check", "fast_check_phrase"}:
-            # Ruta rápida offline (~25–45 ms Vosk acotado): interrumpe o ejecuta comandos ágiles SIN esperar 4.0 s
+            # Ruta rápida offline (~25–45 ms Vosk acotado): interrumpe (SOLO si SERAPH está hablando/activo)
+            # o ejecuta frases multipalabra inequívocas SIN esperar 4.0 s.
             is_ext = event == "fast_check_phrase"
             t_spot0 = time.perf_counter()
             spotted = await asyncio.to_thread(spot_fast_command_vosk, pcm, extended=is_ext)
@@ -3229,7 +3263,11 @@ class Session:
                     active_scene=self.math_studio_scene,
                     chronos_state=self.chronos.status(),
                 )
+                seraph_busy_or_speaking = bool((self.job is not None and not self.job.done()) or self._client_speaking)
                 if fast_match is not None:
+                    # Jamás disparar hard_stop / "Interrupción ejecutada" cuando SERAPH está en reposo silencioso
+                    if fast_match.get("action") == "hard_stop" and not seraph_busy_or_speaking:
+                        return
                     self._user_mic_speaking = False
                     await self.send("mic_speech", active=False)
                     self.microphone.flush()
@@ -3248,6 +3286,47 @@ class Session:
                         )
                     )
                     return
+        elif event == "early_command_check":
+            # Confirmación inteligente temprana (~1.22 s silencio + ~200 ms Whisper local):
+            # acelera ~3 s los comandos cortos completos (Chronos, Math Studio, High Five) SIN cortar ideas abiertas.
+            if (self.job is not None and not self.job.done()) or self._client_speaking:
+                return
+            t_e0 = time.perf_counter()
+            early_text = await self.providers.transcribe_fast_local(pcm)
+            early_ms = (time.perf_counter() - t_e0) * 1000.0
+            if not early_text or _is_unfinished_spanish_clause(early_text):
+                return
+            # Si el usuario volvió a hablar mientras Whisper transcribía, cancelar el commit temprano
+            if self.microphone is None or self.microphone.segment is None or self.microphone._quiet_tail_frames < 34:
+                return
+            early_match = fast_command_router.route(
+                early_text,
+                active_scene=self.math_studio_scene,
+                chronos_state=self.chronos.status(),
+            )
+            if early_match is not None and early_match.get("action") in _EARLY_COMMIT_ACTIONS:
+                recent_hf = self.consume_recent_high_five(window_s=6.5)
+                if recent_hf and early_match.get("action") not in {"high_five", "hard_stop"} and not early_match.get("silent"):
+                    early_match = dict(early_match)
+                    base_r = str(early_match.get("reply") or "").strip()
+                    early_match["reply"] = f"{base_r} {next_paisa_high_five_phrase()}".strip()
+                self._user_mic_speaking = False
+                await self.send("mic_speech", active=False)
+                self.microphone.flush()
+                self._cancel_pending_voice_timer(clear_buffer=True)
+                self._inflight_voice_pcm = b""
+                await self.reset()
+                record(self.turn, "stt_early_commit", early_ms, "ok", early_text[:80])
+                await self.send("transcript", text=early_text)
+                self.job = asyncio.create_task(
+                    self.execute_fast_command(
+                        early_match,
+                        early_text,
+                        speak=True,
+                        marks={"stt_early_ms": early_ms},
+                    )
+                )
+                return
         elif event == "end":
             self._user_mic_speaking = False
             await self.send("mic_speech", active=False)

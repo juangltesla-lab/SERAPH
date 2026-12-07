@@ -852,12 +852,15 @@ async function handleUiCommand(cmd) {
   let ackDetail = action || "";
   try {
   if (action === "hard_stop") {
+    const wasActive = Boolean(busy || output.pending() > 0);
     activeVisionRunId++;
     silence();
     lab.getMathStudioCtrl?.()?.clearNarrationSync?.();
     lab.pauseAllAnimations?.();
     idle();
-    showSystemToast("Interrupción ejecutada: voz y animaciones detenidas.", "info");
+    if (wasActive) {
+      showSystemToast("Interrupción ejecutada: voz y animaciones detenidas.", "info");
+    }
     return;
   }
   if (action === "pause_all") {

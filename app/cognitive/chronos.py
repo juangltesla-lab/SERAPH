@@ -164,7 +164,7 @@ class ChronosTimer:
         self.anchor_remaining_s: float = 0.0
         self.activity_name: str = "Sesión activa"
         self.purpose: str = ""
-        self.view_mode: str = "floating"  # fullscreen | floating | minimized
+        self.view_mode: str = "fullscreen"  # fullscreen (centro holográfico 3D) | floating | minimized
         self.awaiting_decision: bool = False
         self.extension_count: int = 0
         self.completion_announced: bool = False
@@ -215,7 +215,7 @@ class ChronosTimer:
         if mode in {"fullscreen", "floating", "minimized"}:
             self.view_mode = mode
         elif self.view_mode == "minimized":
-            self.view_mode = "floating"
+            self.view_mode = "fullscreen"
         return self.status()
 
     def pause(self) -> dict[str, Any]:
@@ -359,8 +359,8 @@ def parse_chronos_command(text: str, *, chronos_state: dict[str, Any] | None = N
             "reply": "Contador minimizado.",
         }
     if re.search(
-        r"\b(?:(?:pon|ponme|abre|muestra|pasa)\s+(?:el\s+)?(?:contador|temporizador|chronos)\s+(?:en\s+)?pantalla\s+completa|"
-        r"(?:maximiza|maximizar|agranda|expande)\s+(?:el\s+)?(?:contador|temporizador|chronos))\b",
+        r"\b(?:(?:pon|ponme|abre|muestra|pasa|centra)\s+(?:el\s+)?(?:contador|temporizador|chronos)\s+(?:en\s+)?(?:pantalla\s+completa|el\s+centro|centro|holograma)|"
+        r"(?:maximiza|maximizar|agranda|expande|centra)\s+(?:el\s+)?(?:contador|temporizador|chronos))\b",
         q,
     ):
         return {
@@ -368,16 +368,27 @@ def parse_chronos_command(text: str, *, chronos_state: dict[str, Any] | None = N
             "mode": "fullscreen",
             "intent_class": "ACTION",
             "requires_ack": True,
-            "reply": "Contador en pantalla completa.",
+            "reply": "Contador en el centro.",
         }
     if re.search(
-        r"\b(?:(?:pon|muestra|abre|restaura)\s+(?:el\s+)?(?:contador|temporizador|chronos)(?:\s+en\s+ventana\s+flotante)?|"
+        r"\b(?:(?:pon|muestra|abre|restaura)\s+(?:el\s+)?(?:contador|temporizador|chronos)\s+en\s+ventana\s+flotante|"
         r"ventana\s+flotante\s+del\s+(?:contador|temporizador))\b",
         q,
     ) and not parse_spanish_duration_seconds(q)[0]:
         return {
             "action": "chronos_mode",
             "mode": "floating",
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Contador en ventana flotante.",
+        }
+    if re.search(
+        r"\b(?:(?:pon|muestra|abre|restaura)\s+(?:el\s+)?(?:contador|temporizador|chronos))\b",
+        q,
+    ) and not parse_spanish_duration_seconds(q)[0]:
+        return {
+            "action": "chronos_mode",
+            "mode": "fullscreen",
             "intent_class": "ACTION",
             "requires_ack": True,
             "reply": "Contador visible.",
@@ -414,10 +425,13 @@ def parse_chronos_command(text: str, *, chronos_state: dict[str, Any] | None = N
 
     # 6. Terminar sesión / detener contador
     if re.search(
-        r"\b(?:termina(?:r)?\s+la\s+sesion|da(?:r)?\s+(?:la\s+sesion\s+)?por\s+terminada|"
-        r"(?:deten|detener|para|parar|cancela|cancelar|cierra|cerrar|apaga|apagar)\s+(?:el\s+)?(?:contador|temporizador|chronos))\b",
+        r"\b(?:termina(?:r)?\s+(?:la\s+sesion|(?:el\s+)?(?:contador|temporizador|reloj|chronos))|"
+        r"finaliza(?:r)?\s+(?:la\s+sesion|(?:el\s+)?(?:contador|temporizador|reloj|chronos))|"
+        r"da(?:r(?:lo|la|le)?)?\s+(?:la\s+sesion\s+)?por\s+terminad[oa]|"
+        r"demos(?:lo|la|le)?\s+por\s+terminad[oa]|"
+        r"(?:deten|detener|para|parar|cancela|cancelar|cierra|cerrar|apaga|apagar|quita|quitar|borra|borrar)\s+(?:el\s+)?(?:contador|temporizador|reloj|chronos))\b",
         q,
-    ) or ((is_live or awaiting) and re.fullmatch(r"(?:terminamos|listo\s+terminamos|ya\s+terminamos|darla\s+por\s+terminada|terminala|finaliza(?:r)?\s+la\s+sesion)", q)):
+    ) or ((is_live or awaiting) and re.fullmatch(r"(?:terminamos|listo\s+terminamos|ya\s+terminamos|darla\s+por\s+terminada|darlo\s+por\s+terminado|demosle\s+por\s+terminado|demoslo\s+por\s+terminado|terminala|terminalo|finaliza(?:r)?\s+la\s+sesion)", q)):
         return {
             "action": "chronos_stop",
             "intent_class": "ACTION",
@@ -425,7 +439,7 @@ def parse_chronos_command(text: str, *, chronos_state: dict[str, Any] | None = N
             "reply": "Sesión terminada.",
         }
 
-    # 7. Extender contador («Añade cinco minutos más», «Extiéndelo diez minutos», «Cinco minutos más»)
+    # 7. Extender o reajustar duración de contador activo («Añade cinco minutos más», «Redúcelo a 30 segundos», «Cámbialo a 3 minutos»)
     dur_s, _ = parse_spanish_duration_seconds(q)
     if dur_s is not None:
         is_extend = bool(
@@ -442,19 +456,47 @@ def parse_chronos_command(text: str, *, chronos_state: dict[str, Any] | None = N
                 "reply": f"Añadidos {format_spoken_duration(dur_s)}.",
             }
 
+        is_resize = bool(
+            is_live
+            and re.search(
+                r"\b(?:reduce(?:lo|la)?|reducir(?:lo)?|baja(?:lo)?|cambia(?:lo)?|ajusta(?:lo)?|pon(?:lo)?|deja(?:lo)?)\s+(?:a|en)\b",
+                q,
+            )
+        )
+        if is_resize:
+            act_name, purpose = extract_activity_and_purpose(text)
+            keep_name = act_name if purpose else str(st.get("activity_name") or "Sesión activa")
+            keep_purpose = purpose if purpose else str(st.get("purpose") or "")
+            dur_spoken = format_spoken_duration(dur_s)
+            return {
+                "action": "chronos_start",
+                "duration_s": dur_s,
+                "activity_name": keep_name,
+                "purpose": keep_purpose,
+                "mode": str(st.get("view_mode") or "fullscreen"),
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": f"Contador ajustado a {dur_spoken}.",
+            }
+
         # 8. Iniciar nuevo temporizador («Pon un contador de 15 minutos para...», «Dame 20 minutos para...»)
         is_start = bool(
             re.search(
                 r"\b(?:contador|temporizador|cronometro|chronos|alarma|cuenta\s+regresiva)\b|"
-                r"^(?:dame|pon(?:me)?|inicia|activa|programa|configura|arranca)\s+",
+                r"^(?:dame|pon(?:me)?|inicia|activa|programa|configura|arranca|quiero)\s+",
                 q,
             )
         )
         if is_start:
             act_name, purpose = extract_activity_and_purpose(text)
-            mode = "fullscreen" if re.search(r"\bpantalla\s+completa\b", q) else ("minimized" if re.search(r"\bminimizad[oa]\b", q) else "floating")
+            if re.search(r"\b(?:flotante|esquina|a\s+un\s+lado)\b", q):
+                mode = "floating"
+            elif re.search(r"\bminimizad[oa]\b", q):
+                mode = "minimized"
+            else:
+                mode = "fullscreen"
             dur_spoken = format_spoken_duration(dur_s)
-            ctx_reply = f" para {purpose}" if purpose else ""
+            short_ctx = f" para {purpose}" if (purpose and len(purpose) <= 44) else ""
             return {
                 "action": "chronos_start",
                 "duration_s": dur_s,
@@ -463,7 +505,7 @@ def parse_chronos_command(text: str, *, chronos_state: dict[str, Any] | None = N
                 "mode": mode,
                 "intent_class": "ACTION",
                 "requires_ack": True,
-                "reply": f"Contador de {dur_spoken} iniciado{ctx_reply}.",
+                "reply": f"Contador de {dur_spoken} iniciado{short_ctx}.",
             }
 
     return None
