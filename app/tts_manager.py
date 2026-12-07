@@ -240,12 +240,10 @@ async def synthesize_edge_tts(
     except ImportError as exc:
         raise Fault("Paquete edge-tts no instalado en el entorno.") from exc
 
-    if lang == "en":
-        chosen = "en-US-AndrewNeural"
-    elif lang == "fr":
-        chosen = "fr-FR-HenriNeural"
-    else:
-        chosen = (voice_name or config.EDGE_TTS_VOICE or "es-CL-LorenzoNeural").strip()
+    from .cognitive.multilingual import edge_voice_for_language
+
+    default_es = (voice_name or config.EDGE_TTS_VOICE or "es-CL-LorenzoNeural").strip()
+    chosen = voice_name.strip() if (voice_name and lang == "es") else edge_voice_for_language(lang, default_es_voice=default_es)
 
     clean_txt = (text or "").strip()
     use_cache = 0 < len(clean_txt) <= 180

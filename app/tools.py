@@ -81,6 +81,7 @@ def _infer_family(name: str) -> str:
         "reminder": "temporal",
         "agenda": "temporal",
         "simulation": "simulation",
+        "physics": "simulation",
         "calculus": "calculus",
         "astro": "astronomy",
         "web": "web",
@@ -165,7 +166,7 @@ class ToolRegistry:
         ):
             fams.add("temporal")
         if re.search(
-            r"\b(simul|laboratorio|orbita|cuerpos|gravit|relativista|postnewton|1pn|"
+            r"\b(simul|laboratorio|orbita|cuerpos|gravit|relativista|postnewton|1pn|runge|kutta|rk4|three[\s-]*body|"
             r"einstein|hawking|agujero\s+negro|parametro|masa|oscilador|pendulo|rlc|bode|lorenz|fourier)\b",
             q,
         ):
@@ -723,6 +724,32 @@ class ToolRegistry:
         async def sim_clear(args, ctx):
             _set_active_sim(ctx.get("session"), None)
             return {"summary": "Espacio del laboratorio limpiado.", "ui_events": [{"action": "simulation_cleared"}]}
+
+        async def physics_three_body_rk4(args, ctx):
+            session = ctx.get("session")
+            params = {}
+            for k in ("duration", "dt", "mass_scale"):
+                if args.get(k) is not None:
+                    params[k] = float(args[k])
+            spec = await asyncio.to_thread(create_simulation, "three_body_rk4", params)
+            _set_active_sim(session, spec)
+            if session is not None and hasattr(session, "hybrid"):
+                session.hybrid.latest_scientific_results.append({
+                    "task_id": f"tool-{uuid4().hex[:8]}",
+                    "kind": "three_body_rk4",
+                    "title": spec.get("title", "Tres cuerpos RK4"),
+                    "summary": spec.get("summary", ""),
+                    "metrics": spec.get("metrics") or {},
+                    "completed_at": time.time(),
+                })
+            return {
+                "summary": str(spec.get("summary") or "Simulación gravitacional de 3 cuerpos RK4 completada."),
+                "data": spec,
+                "ui_events": [
+                    {"action": "simulation_loaded", "simulation": spec, "open_lab": True},
+                    {"action": "mode", "mode": "lab"},
+                ],
+            }
 
         # ---------- INTERFAZ, ANIMACIÓN, AUDIO Y SISTEMA ----------
         async def ui_set_mode(args, ctx):
@@ -2629,6 +2656,20 @@ class ToolRegistry:
             ToolSpec("simulation.delete", "Elimina la simulación actual o indicada (papelera recuperable).", "trashable",
                      {"type": "object", "properties": {"simulation_id": {"type": "string"}}}, sim_delete),
             ToolSpec("simulation.clear_workspace", "Limpia el espacio del laboratorio.", "reversible", {"type": "object", "properties": {}}, sim_clear),
+            ToolSpec(
+                "physics.simulate_three_body_rk4",
+                "Integra numéricamente el problema gravitacional de tres cuerpos (órbita figura-8) mediante Runge-Kutta de cuarto orden (RK4) verificando conservación de energía y momento angular.",
+                "reversible",
+                {
+                    "type": "object",
+                    "properties": {
+                        "duration": {"type": "number", "description": "Tiempo adimensional total de integración (2.0–14.0)."},
+                        "dt": {"type": "number", "description": "Paso de integración RK4 (0.001–0.02)."},
+                        "mass_scale": {"type": "number", "description": "Escala uniforme de masas gravitacionales (0.5–3.0)."},
+                    },
+                },
+                physics_three_body_rk4,
+            ),
 
             ToolSpec("interface.navigate", "Navega a un modo o panel (entity, pedagogy, lab, memory, camera, settings).", "reversible",
                      {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]}, ui_navigate),

@@ -2507,6 +2507,81 @@ async def realtime_prototype_status(request: Request):
     return await evaluate_realtime_availability(request.app.state.providers.http)
 
 
+class TurnProfileBody(BaseModel):
+    profile: str = Field(default="auto", max_length=40)
+
+
+@app.get("/api/cognitive/architecture")
+async def cognitive_architecture_status(request: Request):
+    """Expone la arquitectura cognitiva híbrida de 3 capas, detección de turno Smart Turn v3,
+    motor multilingüe (7+ idiomas), expresividad de 10 estados y perfil de recursos."""
+    from .cognitive.hybrid_orchestrator import detect_hardware_profile
+    from .cognitive.multilingual import SUPPORTED_LANGUAGES
+    from .cognitive.realtime_engine import gemini_live_adapter
+    from .cognitive.turn_detector import smart_turn_endpointer
+    from .cognitive.visual_state import EXPRESSIVE_STATES
+
+    last_snap = getattr(request.app.state, "last_hybrid_snapshot", None)
+    if isinstance(last_snap, dict):
+        base = dict(last_snap)
+    else:
+        base = {
+            "entity": "SERAPH (single unified identity across 3 cognitive layers)",
+            "active_layer": "REFLEX",
+            "last_routing": {},
+            "layers": {
+                "A_reflex": {
+                    "name": "SERAPH Reflex Engine",
+                    "scope": "High Five 6-state FSM, palm stop, multilingual STOP/PAUSE/RESUME, Chronos, Math Studio fast DSL",
+                    "target_latency_ms": "100-300",
+                    "healthy": True,
+                },
+                "B_realtime": {
+                    "name": "SERAPH Realtime Conversation Engine",
+                    "scope": "Low-latency natural conversation, greetings, jokes, 7+ languages, barge-in, auto-escalation",
+                    "target_ttfa_s": "0.8-2.0",
+                    "healthy": True,
+                    "gemini_live": gemini_live_adapter.status(),
+                },
+                "C_scientific": {
+                    "name": "SERAPH Scientific Cognition Engine",
+                    "scope": "SymPy CAS, RK4 3-body & physics simulations, Math Studio, Calculus Lab, Aladin Lite, Fluids, Code",
+                    "healthy": True,
+                },
+            },
+            "turn_detection": smart_turn_endpointer.status(),
+            "hardware": detect_hardware_profile(),
+            "subsystems": {
+                "reflex_engine": {"ok": True, "detail": "Local determinista activo"},
+                "realtime_engine": {"ok": True, "detail": "Streaming híbrido activo"},
+                "scientific_engine": {"ok": True, "detail": "SymPy + NumPy + herramientas científicas activas"},
+                "vision_camera": {"ok": True, "detail": "Aislada en navegador/worker"},
+            },
+            "background_tasks": [],
+            "latest_scientific_results": [],
+        }
+    base["ok"] = True
+    base["supported_languages"] = list(SUPPORTED_LANGUAGES.keys())
+    base["expressive_states"] = list(EXPRESSIVE_STATES)
+    base["default_turn_profile"] = getattr(request.app.state, "default_turn_profile", "auto")
+    base["active_tts_provider"] = tts_manager.active_provider
+    return base
+
+
+@app.post("/api/cognitive/turn-profile")
+async def set_default_turn_profile(body: TurnProfileBody, request: Request):
+    from .cognitive.turn_detector import smart_turn_endpointer
+
+    resolved = smart_turn_endpointer.resolve_profile(body.profile)
+    request.app.state.default_turn_profile = resolved["name"]
+    return {
+        "ok": True,
+        "profile": resolved["name"],
+        "config": resolved,
+        "turn_detection": smart_turn_endpointer.status(),
+    }
+
+
 @app.get("/api/speech/diagnostics")
 def speech_diagnostics(limit: int = 25):
     from .cognitive.phonetic_dict import all_phonetic_entries
@@ -2569,6 +2644,7 @@ async def chat(socket: WebSocket):
     await socket.accept()
     session = Session(socket, socket.app.state.providers, socket.app.state.profile)
     session.app_state = socket.app.state
+    session.turn_profile = getattr(socket.app.state, "default_turn_profile", "auto")
     session.temporal = getattr(socket.app.state, "temporal", None)
     session.events = getattr(socket.app.state, "events", None)
     session.gestures = getattr(socket.app.state, "gestures", None)

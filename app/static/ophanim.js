@@ -340,12 +340,16 @@ function uploadTexture(gl, image) {
 const STATE_SPEEDS = {
   reposo: 0.44, listo: 0.44, escucha: 0.74, escuchando: 0.74,
   recuperacion_memoria: 0.86, procesamiento: 1.06, procesando: 1.06,
-  validacion_matematica: 1.28, generacion: 0.96, hablando: 0.84, error: 0.28,
+  validacion_matematica: 1.28, generacion: 0.96, hablando: 0.84,
+  curiosidad: 0.82, sorpresa: 1.32, humor: 0.94, high_five: 1.48, interrumpido: 0.52,
+  error: 0.28,
 };
 const STATE_ENERGY = {
   reposo: 0.36, listo: 0.36, escucha: 0.64, escuchando: 0.64,
   recuperacion_memoria: 0.72, procesamiento: 0.82, procesando: 0.82,
-  validacion_matematica: 0.96, generacion: 0.86, hablando: 0.78, error: 0.48,
+  validacion_matematica: 0.96, generacion: 0.86, hablando: 0.78,
+  curiosidad: 0.74, sorpresa: 0.94, humor: 0.84, high_five: 1.08, interrumpido: 0.72,
+  error: 0.48,
 };
 
 function defaultProfileForDevice(requested) {
@@ -365,6 +369,9 @@ const EXPRESSION_PRESETS = {
   entusiasmo:    { lidUpper: 0.02, lidLower: 0.12, lidTilt:  0.00, pupil: 0.46, tiltZ:  0.07, tiltX: -0.08, ringEnergy: 1.05, speedBoost: 1.55, breath: 0.032, blinkScale: 1.20 },
   escepticismo:  { lidUpper: 0.36, lidLower: 0.26, lidTilt:  0.18, pupil: 0.27, tiltZ: -0.11, tiltX:  0.04, ringEnergy: 0.56, speedBoost: 0.88, breath: 0.010, blinkScale: 0.75 },
   humor:         { lidUpper: 0.16, lidLower: 0.28, lidTilt: -0.06, pupil: 0.40, tiltZ:  0.10, tiltX: -0.03, ringEnergy: 0.82, speedBoost: 1.26, breath: 0.026, blinkScale: 1.15 },
+  sorpresa:      { lidUpper: 0.00, lidLower: 0.00, lidTilt:  0.00, pupil: 0.49, tiltZ:  0.04, tiltX: -0.12, ringEnergy: 1.08, speedBoost: 1.62, breath: 0.034, blinkScale: 0.60 },
+  high_five:     { lidUpper: 0.02, lidLower: 0.22, lidTilt: -0.03, pupil: 0.47, tiltZ:  0.11, tiltX: -0.09, ringEnergy: 1.18, speedBoost: 1.72, breath: 0.038, blinkScale: 1.35 },
+  interrumpido:  { lidUpper: 0.08, lidLower: 0.06, lidTilt:  0.06, pupil: 0.43, tiltZ: -0.09, tiltX: -0.06, ringEnergy: 0.76, speedBoost: 0.62, breath: 0.015, blinkScale: 1.60 },
 };
 
 const GAZE_TARGETS = {

@@ -23,6 +23,7 @@ from .math_scene_dsl import (
     is_silent_only_request,
     mutate_active_dsl_scene,
 )
+from .multilingual import normalize_multilingual_intent
 
 PAISA_HIGH_FIVE_PHRASES: tuple[str, ...] = (
     "¡La buena mi socio, nos pillamos!",
@@ -377,14 +378,18 @@ class FastCommandRouter:
 
         silent_only = is_silent_only_request(text)
 
-        # A. STOP inmediato (máxima prioridad)
+        # A. STOP inmediato e intenciones operativas multilingües normalizadas (es, en, fr, de, it, pt, ja)
         if STOP_PATTERNS.fullmatch(q):
             return {
                 "action": "hard_stop",
+                "canonical_intent": "STOP",
                 "intent_class": "STOP",
                 "requires_ack": False,
                 "reply": "",
             }
+        multi_cmd = normalize_multilingual_intent(text)
+        if multi_cmd is not None and multi_cmd.get("action") == "hard_stop":
+            return multi_cmd
 
         # A1. SERAPH Chronos — Temporizador holográfico por lenguaje natural (prioridad directa local)
         chronos_cmd = parse_chronos_command(text, chronos_state=chronos_state)
@@ -393,11 +398,11 @@ class FastCommandRouter:
                 chronos_cmd = dict(chronos_cmd, reply="", silent=True)
             return chronos_cmd
 
-        # A2. Gesto interactivo High Five ("high five", "choca las cinco", "dame esos cinco") con expresión paisa
-        if HIGH_FIVE_PATTERNS.search(q):
+        # A2. Gesto interactivo High Five multilingüe ("high five", "choca las cinco", "gib mir fünf", "ハイタッチ")
+        if HIGH_FIVE_PATTERNS.search(q) or (multi_cmd is not None and multi_cmd.get("action") == "high_five"):
             has_farewell = bool(re.search(
                 r"\b(?:chao|chau|adios|hasta\s+luego|nos\s+vemos|nos\s+pillamos|terminamos(?:\s+la\s+clase)?|"
-                r"cerramos\s+la\s+clase|buen\s+trabajo|gracias\s+por\s+la\s+clase|descansa|me\s+voy)\b",
+                r"cerramos\s+la\s+clase|buen\s+trabajo|gracias\s+por\s+la\s+clase|descansa|me\s+voy|goodbye|bye|tschuss|au\s+revoir)\b",
                 q,
             ))
             base_paisa = next_paisa_high_five_phrase()
@@ -409,11 +414,19 @@ class FastCommandRouter:
                 paisa_reply = base_paisa
             return {
                 "action": "high_five",
+                "canonical_intent": "HIGH_FIVE",
                 "intent_class": "ACTION",
+                "language": (multi_cmd or {}).get("language", "es"),
                 "requires_ack": True,
                 "phrase": paisa_reply,
                 "reply": paisa_reply,
             }
+
+        # A2b. Otras intenciones operativas multilingües (pausa, continúa, volumen, paso siguiente/anterior en 7 idiomas)
+        if multi_cmd is not None and multi_cmd.get("action") in {"pause_all", "resume_all", "studio_or_card_step", "volume_step"}:
+            if silent_only:
+                multi_cmd = dict(multi_cmd, reply="", silent=True)
+            return multi_cmd
 
         # A3. Narración audiovisual sincronizada de la escena activa ("Explícalo", "Nárralo")
         if active_scene and active_scene.get("engine") == "dsl_continuous" and re.fullmatch(

@@ -13,6 +13,15 @@
 
 const STORAGE_KEY = "seraph.chronos.v1";
 
+// Carga perezosa de Three.js para anillos orbitales 3D holográficos + partículas de profundidad +Z
+let _threePromise = null;
+function loadThreeAsync() {
+  if (!_threePromise) {
+    _threePromise = import("/static/vendor/three/three.module.js").catch(() => null);
+  }
+  return _threePromise;
+}
+
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
 }
@@ -82,10 +91,15 @@ export function createChronosController({ onAction, onComplete } = {}) {
   let anchorMonoMs = performance.now();
   let activityName = "Sesión activa";
   let purpose = "";
-  let viewMode = "floating"; // fullscreen | floating | minimized
+  let viewMode = "fullscreen"; // fullscreen (centro holográfico 3D) | floating | minimized
   let awaitingDecision = false;
   let completionMessage = "";
   let completedNotifiedId = "";
+  let tiltTargetX = 0;
+  let tiltTargetY = 0;
+  let tiltCurX = 0;
+  let tiltCurY = 0;
+  let holo3d = null; // { renderer, scene, camera, rings, particles, cone, dispose }
 
   // Posición y tamaño persistentes de la ventana flotante
   let floatPos = { right: 20, top: 72, x: null, y: null };
@@ -253,40 +267,44 @@ export function createChronosController({ onAction, onComplete } = {}) {
       </header>
 
       <div class="chronos-body">
-        <div class="chronos-dial-wrap">
-          <svg class="chronos-svg" viewBox="0 0 260 260" aria-hidden="true">
-            <defs>
-              <linearGradient id="chronosArcGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stop-color="#4df3e3" />
-                <stop offset="60%" stop-color="#7ef9ec" />
-                <stop offset="100%" stop-color="#f4c46b" />
-              </linearGradient>
-              <linearGradient id="chronosWarnGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stop-color="#f4c46b" />
-                <stop offset="100%" stop-color="#ff8a5b" />
-              </linearGradient>
-            </defs>
-            <g class="chr-ticks">${buildTicksMarkup()}</g>
-            <g class="chr-orbit-outer">
-              <circle cx="130" cy="130" r="106" class="chr-ring-gold-dashed" />
-              <circle cx="236" cy="130" r="3.2" class="chr-node-gold" />
-              <circle cx="77" cy="221.8" r="2.6" class="chr-node-cyan" />
-              <circle cx="77" cy="38.2" r="2.6" class="chr-node-gold" />
-            </g>
-            <g class="chr-orbit-inner">
-              <circle cx="130" cy="130" r="76" class="chr-ring-cyan-thin" />
-              <circle cx="206" cy="130" r="2.5" class="chr-node-cyan" />
-              <circle cx="54" cy="130" r="2.5" class="chr-node-cyan" />
-            </g>
-            <circle cx="130" cy="130" r="92" class="chr-progress-track" />
-            <circle cx="130" cy="130" r="92" class="chr-progress-arc" id="chronos-progress-arc"
-                    transform="rotate(-90 130 130)" />
-            <circle cx="130" cy="130" r="64" class="chr-core-halo" />
-          </svg>
-          <div class="chronos-center-readout">
-            <div class="chronos-clock" id="chronos-clock">00:00</div>
-            <div class="chronos-pct" id="chronos-pct">0%</div>
-            <div class="chronos-elapsed" id="chronos-elapsed">Transcurrido 00:00</div>
+        <div class="chronos-3d-stage" id="chronos-3d-stage">
+          <canvas class="chronos-3d-canvas" id="chronos-3d-canvas" aria-hidden="true"></canvas>
+          <div class="chronos-holo-backplate" aria-hidden="true"></div>
+          <div class="chronos-dial-wrap">
+            <svg class="chronos-svg" viewBox="0 0 260 260" aria-hidden="true">
+              <defs>
+                <linearGradient id="chronosArcGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stop-color="#4df3e3" />
+                  <stop offset="60%" stop-color="#7ef9ec" />
+                  <stop offset="100%" stop-color="#f4c46b" />
+                </linearGradient>
+                <linearGradient id="chronosWarnGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stop-color="#f4c46b" />
+                  <stop offset="100%" stop-color="#ff8a5b" />
+                </linearGradient>
+              </defs>
+              <g class="chr-ticks">${buildTicksMarkup()}</g>
+              <g class="chr-orbit-outer">
+                <circle cx="130" cy="130" r="106" class="chr-ring-gold-dashed" />
+                <circle cx="236" cy="130" r="3.2" class="chr-node-gold" />
+                <circle cx="77" cy="221.8" r="2.6" class="chr-node-cyan" />
+                <circle cx="77" cy="38.2" r="2.6" class="chr-node-gold" />
+              </g>
+              <g class="chr-orbit-inner">
+                <circle cx="130" cy="130" r="76" class="chr-ring-cyan-thin" />
+                <circle cx="206" cy="130" r="2.5" class="chr-node-cyan" />
+                <circle cx="54" cy="130" r="2.5" class="chr-node-cyan" />
+              </g>
+              <circle cx="130" cy="130" r="92" class="chr-progress-track" />
+              <circle cx="130" cy="130" r="92" class="chr-progress-arc" id="chronos-progress-arc"
+                      transform="rotate(-90 130 130)" />
+              <circle cx="130" cy="130" r="64" class="chr-core-halo" />
+            </svg>
+            <div class="chronos-center-readout">
+              <div class="chronos-clock" id="chronos-clock">00:00</div>
+              <div class="chronos-pct" id="chronos-pct">0%</div>
+              <div class="chronos-elapsed" id="chronos-elapsed">Transcurrido 00:00</div>
+            </div>
           </div>
         </div>
 
@@ -360,7 +378,27 @@ export function createChronosController({ onAction, onComplete } = {}) {
       miniExpand: card.querySelector("#chronos-mini-expand"),
       resizeGrip: card.querySelector("#chronos-resize-grip"),
       body: card.querySelector(".chronos-body"),
+      stage3d: card.querySelector("#chronos-3d-stage"),
+      canvas3d: card.querySelector("#chronos-3d-canvas"),
     };
+
+    // Paralaje 3D estereoscópico interactivo (da la sensación de holograma emergiendo de la pantalla)
+    card.addEventListener("pointermove", (e) => {
+      if (viewMode === "minimized") return;
+      const r = card.getBoundingClientRect();
+      if (r.width < 10 || r.height < 10) return;
+      const nx = ((e.clientX - r.left) / r.width) * 2 - 1;
+      const ny = ((e.clientY - r.top) / r.height) * 2 - 1;
+      tiltTargetY = clamp(nx * 10.5, -11, 11);
+      tiltTargetX = clamp(-ny * 9.0, -10, 10);
+    });
+    card.addEventListener("pointerleave", () => {
+      tiltTargetX = 0;
+      tiltTargetY = 0;
+    });
+
+    // Inicializar proyector holográfico 3D Three.js (anillos giroscópicos + partículas proyectadas hacia +Z)
+    void initHolo3D();
 
     const ARC_CIRC = 2 * Math.PI * 92;
     const MINI_CIRC = 2 * Math.PI * 14;
@@ -518,8 +556,10 @@ export function createChronosController({ onAction, onComplete } = {}) {
 
     refs.activity.textContent = activityName || "Sesión activa";
     refs.miniName.textContent = activityName || "Sesión";
-    refs.purpose.textContent = purpose || "";
-    refs.purpose.hidden = !purpose;
+    const normStr = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/^(?:la|el|los|las)\s+/i, "").trim().toLowerCase();
+    const purposeDistinct = Boolean(purpose && normStr(purpose) !== normStr(activityName));
+    refs.purpose.textContent = purposeDistinct ? purpose : "";
+    refs.purpose.hidden = !purposeDistinct;
 
     const isDone = state === "completed";
     refs.actionsLive.hidden = isDone;
@@ -559,6 +599,139 @@ export function createChronosController({ onAction, onComplete } = {}) {
     }
   }
 
+  async function initHolo3D() {
+    if (holo3d || !refs.canvas3d) return;
+    const THREE = await loadThreeAsync();
+    if (!THREE || !refs.canvas3d) return;
+    try {
+      const renderer = new THREE.WebGLRenderer({ canvas: refs.canvas3d, alpha: true, antialias: true, powerPreference: "low-power" });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+      renderer.setClearColor(0x000000, 0);
+
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 40);
+      camera.position.set(0, 0, 5.4);
+
+      const group = new THREE.Group();
+      scene.add(group);
+
+      // 3 anillos giroscópicos 3D inclinados que cruzan delante (+Z) y detrás (-Z) del dial
+      const matCyan = new THREE.MeshBasicMaterial({ color: 0x4df3e3, transparent: true, opacity: 0.42, blending: THREE.AdditiveBlending, depthWrite: false });
+      const matGold = new THREE.MeshBasicMaterial({ color: 0xf4c46b, transparent: true, opacity: 0.48, blending: THREE.AdditiveBlending, depthWrite: false });
+      const matHalo = new THREE.MeshBasicMaterial({ color: 0x7ef9ec, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false });
+
+      const ringOuter = new THREE.Mesh(new THREE.TorusGeometry(1.92, 0.018, 10, 72), matCyan);
+      ringOuter.rotation.set(0.62, 0.35, 0);
+      const ringMid = new THREE.Mesh(new THREE.TorusGeometry(1.56, 0.022, 10, 64), matGold);
+      ringMid.rotation.set(-0.78, 0.45, 0.3);
+      const ringFront = new THREE.Mesh(new THREE.TorusGeometry(1.24, 0.014, 10, 56), matHalo);
+      ringFront.position.z = 0.55;
+      ringFront.rotation.set(0.32, -0.52, 0);
+      group.add(ringOuter, ringMid, ringFront);
+
+      // Cono de proyección holográfica saliendo desde el fondo hacia el observador (+Z)
+      const coneGeo = new THREE.ConeGeometry(2.15, 2.8, 32, 1, true);
+      const coneMat = new THREE.MeshBasicMaterial({
+        color: 0x4df3e3,
+        transparent: true,
+        opacity: 0.065,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const cone = new THREE.Mesh(coneGeo, coneMat);
+      cone.rotation.x = -Math.PI / 2;
+      cone.position.z = -1.2;
+      group.add(cone);
+
+      // Partículas luminosas viajando hacia +Z (ilusión óptica de luz proyectada fuera de la pantalla)
+      const pCount = 64;
+      const pPos = new Float32Array(pCount * 3);
+      for (let i = 0; i < pCount; i++) {
+        const ang = Math.random() * Math.PI * 2;
+        const rad = 0.55 + Math.random() * 1.65;
+        pPos[i * 3] = Math.cos(ang) * rad;
+        pPos[i * 3 + 1] = Math.sin(ang) * rad;
+        pPos[i * 3 + 2] = -2.2 + Math.random() * 4.2;
+      }
+      const pGeo = new THREE.BufferGeometry();
+      pGeo.setAttribute("position", new THREE.BufferAttribute(pPos, 3));
+      const pMat = new THREE.PointsMaterial({
+        color: 0x8df8ee,
+        size: 0.055,
+        transparent: true,
+        opacity: 0.72,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const particles = new THREE.Points(pGeo, pMat);
+      group.add(particles);
+
+      holo3d = {
+        renderer, scene, camera, group, ringOuter, ringMid, ringFront, cone, particles, pPos,
+        matCyan, matGold, pMat, lastW: 0, lastH: 0,
+        dispose() {
+          try {
+            renderer.dispose();
+            pGeo.dispose();
+            coneGeo.dispose();
+          } catch {}
+        },
+      };
+    } catch {
+      holo3d = null;
+    }
+  }
+
+  function stepHolo3D(visualPhase) {
+    if (!refs.stage3d || viewMode === "minimized") return;
+    const tSec = performance.now() * 0.001;
+    // Respiración 3D sutil + paralaje suave del puntero
+    const breathX = Math.sin(tSec * 0.9) * 2.4;
+    const breathY = Math.cos(tSec * 0.7) * 3.0;
+    const tx = tiltTargetX || breathX;
+    const ty = tiltTargetY || breathY;
+    tiltCurX += (tx - tiltCurX) * 0.1;
+    tiltCurY += (ty - tiltCurY) * 0.1;
+    refs.stage3d.style.transform = `rotateX(${tiltCurX.toFixed(2)}deg) rotateY(${tiltCurY.toFixed(2)}deg)`;
+
+    if (!holo3d || !refs.canvas3d) return;
+    const rect = refs.stage3d.getBoundingClientRect();
+    const w = Math.max(180, Math.round(rect.width || 320));
+    const h = Math.max(180, Math.round(rect.height || 320));
+    if (w !== holo3d.lastW || h !== holo3d.lastH) {
+      holo3d.lastW = w;
+      holo3d.lastH = h;
+      holo3d.renderer.setSize(w, h, false);
+      holo3d.camera.aspect = w / h;
+      holo3d.camera.updateProjectionMatrix();
+    }
+
+    const speed = state === "paused" ? 0.12 : (visualPhase === "critical" ? 1.85 : 1.0);
+    holo3d.ringOuter.rotation.z += 0.009 * speed;
+    holo3d.ringOuter.rotation.x = 0.62 + Math.sin(tSec * 0.6) * 0.14;
+    holo3d.ringMid.rotation.z -= 0.013 * speed;
+    holo3d.ringMid.rotation.y = 0.45 + Math.cos(tSec * 0.5) * 0.16;
+    holo3d.ringFront.rotation.z += 0.016 * speed;
+    holo3d.group.rotation.y = (tiltCurY * Math.PI) / 180 * 0.65;
+    holo3d.group.rotation.x = (tiltCurX * Math.PI) / 180 * 0.65;
+
+    const accentHex = visualPhase === "critical" ? 0xff8a5b : (visualPhase === "warning" || visualPhase === "completed" ? 0xf4c46b : 0x4df3e3);
+    holo3d.matCyan.color.setHex(accentHex);
+    holo3d.pMat.color.setHex(accentHex);
+
+    // Flujo continuo de partículas hacia el frente (+Z) para sensación de proyección holográfica saliente
+    const posAttr = holo3d.particles.geometry.attributes.position;
+    const arr = holo3d.pPos;
+    const dz = 0.018 * speed;
+    for (let i = 0; i < arr.length; i += 3) {
+      arr[i + 2] += dz;
+      if (arr[i + 2] > 2.2) arr[i + 2] = -2.2;
+    }
+    posAttr.needsUpdate = true;
+    holo3d.renderer.render(holo3d.scene, holo3d.camera);
+  }
+
   function renderVisualFrame() {
     if (!host || state === "idle") return;
     const m = computeMetrics();
@@ -568,6 +741,7 @@ export function createChronosController({ onAction, onComplete } = {}) {
 
     host.dataset.phase = m.visualPhase;
     card.dataset.phase = m.visualPhase;
+    stepHolo3D(m.visualPhase);
 
     refs.clock.textContent = clk;
     refs.miniClock.textContent = clk;
@@ -688,6 +862,8 @@ export function createChronosController({ onAction, onComplete } = {}) {
     isActive: () => state !== "idle",
     destroy() {
       stopLoops();
+      try { holo3d?.dispose?.(); } catch {}
+      holo3d = null;
       host?.remove();
       host = null;
     },

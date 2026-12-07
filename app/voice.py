@@ -39,10 +39,11 @@ class Microphone:
     - Instrumenta marcas temporales reales (`speech_start_mono`, `speech_end_mono`, `silence_detected_mono`).
     """
 
-    def __init__(self, stop_secs: float | None = None):
+    def __init__(self, stop_secs: float | None = None, *, turn_profile: str = "auto"):
         self.stop_secs = self._clamp_stop_secs(
             DEFAULT_SILENCE_SECS if stop_secs is None else stop_secs
         )
+        self.turn_profile = turn_profile or "auto"
         self.vad = self._build_vad(self.stop_secs)
         self.lead: deque[tuple[bytes, float]] = deque(maxlen=26)  # ~832 ms de audio previo continuo
         self.segment: bytearray | None = None
@@ -52,11 +53,19 @@ class Microphone:
         self._quiet_tail_frames = 0
         self._fast_checked_burst = False
         self._fast_checked_phrase = False
+        self._smart_turn_checked = False
         self._early_checked = False
         # Marcas temporales de turno para telemetría de latencia
         self.speech_start_mono: float = 0.0
         self.speech_end_mono: float = 0.0
         self.silence_detected_mono: float = 0.0
+
+    def set_turn_profile(self, profile: str) -> str:
+        from .cognitive.turn_detector import TURN_PROFILES
+
+        if profile in TURN_PROFILES:
+            self.turn_profile = profile
+        return self.turn_profile
 
     @staticmethod
     def _clamp_stop_secs(val: float) -> float:
@@ -117,6 +126,7 @@ class Microphone:
         self._quiet_tail_frames = 0
         self._fast_checked_burst = False
         self._fast_checked_phrase = False
+        self._smart_turn_checked = False
         self._early_checked = False
 
     def flush(self):
@@ -129,6 +139,7 @@ class Microphone:
         self._quiet_tail_frames = 0
         self._fast_checked_burst = False
         self._fast_checked_phrase = False
+        self._smart_turn_checked = False
         self._early_checked = False
         self._reset_vad_state()
 
@@ -163,6 +174,7 @@ class Microphone:
                 self._quiet_tail_frames = 0
                 self._fast_checked_burst = False
                 self._fast_checked_phrase = False
+                self._smart_turn_checked = False
                 self._early_checked = False
                 self.speech_start_mono = now_m
                 self.speech_end_mono = now_m
@@ -177,6 +189,7 @@ class Microphone:
                 self._quiet_tail_frames = 0
                 self._fast_checked_burst = False
                 self._fast_checked_phrase = False
+                self._smart_turn_checked = False
                 self._early_checked = False
                 self.speech_end_mono = now_m
             else:
@@ -193,6 +206,20 @@ class Microphone:
                 self._fast_checked_burst = True
                 snap = _SILENCE_PAD_BYTES + bytes(self.segment) + _SILENCE_PAD_BYTES
                 return "fast_check", snap
+
+            # Ruta adaptativa Smart Turn v3 (~0.64 s de silencio en conversación ordinaria):
+            # Permite que Pipecat Smart Turn v3 decida prosódicamente si el turno terminó en < 0.8 s
+            # sin afectar modo aula de 4 s ni dictado matemático largo.
+            if (
+                not self._smart_turn_checked
+                and self.turn_profile not in {"classroom_4s", "long_explanation"}
+                and 6 <= self._voiced_frames <= 115
+                and self._quiet_tail_frames == 20
+                and self.stop_secs >= 1.4
+            ):
+                self._smart_turn_checked = True
+                snap = _SILENCE_PAD_BYTES + bytes(self.segment) + _SILENCE_PAD_BYTES
+                return "smart_turn_check", snap
 
             # Ruta ágil Nivel 2 (~1.09 s silencio tras comando de 0.6–4.6 s):
             # Dispara escenas de Math Studio, gráficas y navegación Aladin sin esperar los 4.0 s;

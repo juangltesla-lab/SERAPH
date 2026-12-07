@@ -648,6 +648,22 @@ async function speakPaisaHighFive(phrase) {
   } catch {}
 }
 
+// Selector ligero local de microrreacciones expresivas durante el habla (Sección 10 — 0 llamadas extra al LLM)
+function triggerContextualMicroExpression(text) {
+  const s = String(text || "").trim().toLowerCase();
+  if (!s) return;
+  const gain = teachingModeActive ? 0.45 : 1.0;
+  if (/\b(jaja|haha|broma|chiste|chimba|parcero|socio|funny|joke|lustig|divertid)\b/.test(s)) {
+    setExpression({ intent: "humor", intensity: 0.82 * gain, gazeTarget: "front", durationMs: 2200 });
+  } else if (/\b(wow|guau|incre[ií]ble|asombros|amazing|unglaublich|すごい)\b|!{2,}/.test(s)) {
+    setExpression({ intent: "sorpresa", intensity: 0.86 * gain, gazeTarget: "front", durationMs: 1600 });
+  } else if (/\b(por\s+qu[eé]|interesante|curios|hip[oó]tesis|wonder|warum|pourquoi)\b|\?/.test(s)) {
+    setExpression({ intent: "curiosidad", intensity: 0.76 * gain, gazeTarget: "think_up_right", durationMs: 1900 });
+  } else if (/\b(demostr|teorema|derivada|integral|runge|kutta|gravitacional|relatividad|cu[aá]ntic|sympy)\b/.test(s)) {
+    setExpression({ intent: "concentracion", intensity: 0.84 * gain, gazeTarget: "equation", durationMs: 2200 });
+  }
+}
+
 const output = player({
   gainValue: () => (el("mute").checked ? 0 : Number(el("volume").value)),
   start: (packet) => {
@@ -668,6 +684,7 @@ const output = player({
       subtitleTextOnlyMode = false;
       lastSpokenFallbackText = packet.segment_text;
       presentAudioSubtitle(packet);
+      if (!packet.expression_cue) triggerContextualMicroExpression(packet.segment_text);
     }
     book.highlightAudioSync(packet);
     if (packet.narration_sync && typeof packet.narration_sync === "object") {
@@ -1731,15 +1748,22 @@ async function openMic() {
         wasGated = true;
         preRollQueue.push(data.slice(0));
         if (preRollQueue.length > MAX_PREROLL_FRAMES) preRollQueue.shift();
-        // Si el usuario habla sostenidamente con claridad por encima del eco cancelado durante ~290 ms (9 tramas),
-        // activar interrupción limpia (barge-in) deteniendo toda reproducción previa antes de enviar el audio.
-        if (speakingNow && frameRms(data) >= 0.095) {
+        // Barge-in bidireccional en 2 etapas (Sección 7 — inspiración Reachy Mini):
+        // Etapa 1 (~96 ms / 3 tramas de voz clara): atenúa inmediatamente el volumen (ducking 20%) sin cortar falsos ruidos.
+        // Etapa 2 (~224 ms / 7 tramas sostenidas): interrupción deliberada -> detiene audio, limpia colas y conserva el pre-roll.
+        const rmsNow = frameRms(data);
+        if (speakingNow && rmsNow >= 0.055) {
           bargeInRunFrames++;
-          if (bargeInRunFrames >= 9) {
+          if (bargeInRunFrames === 3) {
+            output.duck?.(0.20, 55);
+            setExpression({ intent: "interrumpido", intensity: 0.72, gazeTarget: "front", durationMs: 650 });
+          }
+          if (bargeInRunFrames >= 7) {
             bargeInRunFrames = 0;
             activeVisionRunId++;
             output.stop();
             control("interrupt");
+            setExpression({ intent: "escucha", intensity: 0.9, gazeTarget: "front" });
             wasGated = false;
             while (preRollQueue.length) {
               const pkt = preRollQueue.shift();
@@ -1747,7 +1771,10 @@ async function openMic() {
             }
           }
         } else {
-          bargeInRunFrames = 0;
+          if (bargeInRunFrames > 0) {
+            bargeInRunFrames = 0;
+            output.unduck?.(140);
+          }
         }
         return;
       }
@@ -2173,7 +2200,7 @@ function handleLocalReflexGesture(ev) {
       withAudio: true,
       label: voiceBusy ? "✋ ¡Choca esos cinco!" : `✋ ${phrase}`,
     });
-    setExpression({ intent: "entusiasmo", intensity: 0.96, gazeTarget: "front" });
+    setExpression({ intent: "high_five", intensity: 0.96, gazeTarget: "front", durationMs: 2100 });
     const st = el("reflex-status");
     if (st) {
       st.textContent = voiceBusy
@@ -2321,7 +2348,7 @@ if (testHighFiveBtn) {
     toggleSheet(null, false);
     const phrase = nextPaisaHighFivePhrase();
     highFiveFx.triggerHighFive({ withAudio: true, label: `✋ ${phrase}` });
-    setExpression({ intent: "entusiasmo", intensity: 0.96, gazeTarget: "front" });
+    setExpression({ intent: "high_five", intensity: 0.96, gazeTarget: "front", durationMs: 2100 });
     void speakPaisaHighFive(phrase);
   };
 }

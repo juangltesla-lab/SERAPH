@@ -56,15 +56,21 @@ from .cognitive.fast_router import (
     next_paisa_high_five_phrase,
     spot_fast_command_vosk,
 )
+from .cognitive.hybrid_orchestrator import HybridCognitiveOrchestrator
 from .cognitive.math_repr import represent
 from .cognitive.math_scene_dsl import compose_dsl_from_prompt
 from .cognitive.math_studio import math_scene_registry
+from .cognitive.multilingual import detect_language_code, detect_language_info
 from .cognitive.pedagogy import classify_pedagogy
+from .cognitive.realtime_engine import is_three_body_rk4_request
+from .cognitive.simulations import create_simulation
 from .cognitive.sipe import process_tool_result
 from .cognitive.task_orchestrator import execute_task_plan, plan_composite_task
+from .cognitive.turn_detector import smart_turn_endpointer
 from .cognitive.usse import NarrationMode, audit_scientific_integrity, detect_narration_mode, usse
 from .cognitive.validation import audit_llm_response
 from .cognitive.verbal import validate_speech_text
+from .cognitive.visual_state import select_micro_expression
 from .config import Fault
 from .telemetry import record, record_turn_pipeline, set_runtime_state, timing
 from .tools import tool_registry
@@ -249,6 +255,9 @@ class Session:
         self.providers = providers
         self.profile = profile
         self.orchestrator = CognitiveOrchestrator(providers, profile)
+        self.hybrid = HybridCognitiveOrchestrator(self.orchestrator, providers, profile)
+        self.active_language: str = "es"
+        self.turn_profile: str = "auto"
         self.history = self.orchestrator.memory.history
         self.microphone = None
         self.job = None
@@ -921,6 +930,123 @@ class Session:
         app_st = getattr(self, "app_state", None)
         if app_st is not None:
             app_st.last_chronos_status = snap
+
+    def _sync_hybrid_app_state(self) -> None:
+        app_st = getattr(self, "app_state", None)
+        if app_st is not None:
+            app_st.last_hybrid_snapshot = self.hybrid.architecture_snapshot()
+
+    async def _launch_three_body_rk4_background(self, text: str, *, lang: str, speak: bool) -> None:
+        """Lanza la simulación gravitacional de 3 cuerpos (RK4) en segundo plano sin bloquear el diálogo concurrente."""
+        params: dict = {}
+        m_dur = re.search(r"(\d+(?:\.\d+)?)\s*(?:s|seg|segundos|seconds|unidades)", text, re.I)
+        if m_dur:
+            params["duration"] = max(2.0, min(14.0, float(m_dur.group(1))))
+        m_dt = re.search(r"(?:dt|paso)\s*[=:]?\s*(0\.\d+)", text, re.I)
+        if m_dt:
+            params["dt"] = max(0.001, min(0.02, float(m_dt.group(1))))
+
+        req_turn = self.turn
+        self.hybrid.route_turn(text, active_science_context=True)
+        self._sync_hybrid_app_state()
+
+        async def _on_done(rec):
+            self._sync_hybrid_app_state()
+            if rec.status != "completed" or not isinstance(rec.result, dict):
+                await self.emit_system_notice(
+                    f"La simulación de tres cuerpos RK4 terminó con error: {rec.error or 'fallo interno'}.",
+                    level="warn",
+                    code="science_task_failed",
+                )
+                return
+            sim = rec.result
+            self.active_simulation = sim
+            self.active_scientific_topic = str(sim.get("title") or "Tres cuerpos gravitacionales (RK4)")
+            summary_txt = str(sim.get("summary") or rec.summary or "Simulación gravitacional de tres cuerpos completada.")
+            try:
+                self.orchestrator.memory.record_turn(text, summary_txt, concepts=["Problema de tres cuerpos", "Runge-Kutta RK4"])
+            except Exception:
+                pass
+            await self.send("ui_command", action="simulation_loaded", simulation=sim, open_lab=True)
+            await self.send(
+                "science_task_completed",
+                task=rec.to_public_dict(),
+                simulation=sim,
+                summary=summary_txt,
+                request_turn=req_turn,
+            )
+            await self.emit_system_notice(summary_txt, level="info", code="science_task_completed")
+            # Hablar resultado sin superponerse jamás a una respuesta o audio activo
+            if speak and summary_txt:
+                if self._client_speaking or (self.job is not None and not self.job.done()):
+                    self._pending_chronos_announcement = summary_txt
+                else:
+                    self._chronos_announce_task = asyncio.create_task(self._announce_chronos_completion(summary_txt))
+
+        rec = self.hybrid.submit_background_scientific_task(
+            title="Simulación gravitacional de 3 cuerpos (Runge-Kutta RK4)",
+            kind="three_body_rk4",
+            compute_fn=lambda: create_simulation("three_body_rk4", params),
+            on_complete=_on_done,
+        )
+        self._sync_hybrid_app_state()
+
+        ack_by_lang = {
+            "es": "Inicié la simulación gravitacional de tres cuerpos con Runge-Kutta de cuarto orden en segundo plano. Mientras calcula, puedes preguntarme cualquier otra cosa o cambiar de idioma.",
+            "en": "I've launched the gravitational three-body simulation with fourth-order Runge-Kutta in the background. While it runs, feel free to ask me anything else.",
+            "de": "Ich habe die gravitative Dreikörper-Simulation mit dem Runge-Kutta-Verfahren vierter Ordnung im Hintergrund gestartet. Während sie läuft, kannst du mich jederzeit etwas anderes fragen.",
+            "fr": "J'ai lancé la simulation gravitationnelle à trois corps par Runge-Kutta d'ordre quatre en arrière-plan. Tu peux me poser d'autres questions pendant le calcul.",
+            "it": "Ho avviato in background la simulazione gravitazionale a tre corpi con Runge-Kutta del quarto ordine. Nel frattempo puoi chiedermi qualsiasi altra cosa.",
+            "pt": "Iniciei em segundo plano a simulação gravitacional de três corpos com Runge-Kutta de quarta ordem. Enquanto calcula, podes perguntar-me o que quiseres.",
+            "ja": "バックグラウンドで4次ルンゲ＝クッタ法による三体問題の重力シミュレーションを開始しました。計算中でも何でも聞いてください。",
+        }
+        ack_msg = ack_by_lang.get(lang, ack_by_lang["es"])
+        await self.emit_state("validacion_matematica", math_active=True, science_active=True, layer="validacion_matematica")
+        rendered = await _safe_represent(ack_msg, spoken_override=ack_msg, turn=self.turn, lang=lang)
+        step = dict(rendered, role="resumen", title="Simulación RK4 en segundo plano", id=f"{self.turn}-1", brief=ack_msg, language=lang)
+        card = {
+            "id": self.turn,
+            "title": "Simulación de tres cuerpos (RK4)",
+            "question": text,
+            "math": False,
+            "card_type": "simulacion_en_curso",
+            "open_pedagogy": False,
+            "language": lang,
+            "steps": [step],
+            "display_text": ack_msg,
+            "speech_text": ack_msg,
+            "speech_segments": split_speech_segments(ack_msg),
+            "equations": [],
+            "definitions": [],
+            "validation": ValidationReport(status="verified", verified=True, method="RK4 background task").to_dict(),
+            "background_task": rec.to_public_dict(),
+            "status": "running",
+        }
+        self.last_card = card
+        await self.send("block", response_id=self.turn, question=text, math=False, card_type="simulacion_en_curso", open_pedagogy=False, step=step)
+        await self.send(
+            "answer",
+            source=ack_msg,
+            card=card,
+            open_pedagogy=False,
+            language=lang,
+            display_text=ack_msg,
+            speech_text=ack_msg,
+            speech_segments=card["speech_segments"],
+            equations=[],
+            definitions=[],
+            validation=card["validation"],
+            visual_state=build_visual_state("validacion_matematica", science_active=True).to_dict(),
+            cognitive_layer={"layer": "SCIENTIFIC_COGNITION", "reason": "three_body_rk4_background_task", "task_id": rec.task_id},
+        )
+        await self.send("subtitle", text=ack_msg)
+        if speak and ack_msg:
+            q = asyncio.Queue()
+            q.put_nowait({"id": f"{self.turn}-rk4-ack", "step_id": f"{self.turn}-1", "channel": MessageChannel.SPEECH_CONTENT, "spoken": ack_msg, "brief": ack_msg, "warning": "", "language": lang})
+            q.put_nowait(None)
+            await self.speak_steps(q, self.turn, False, lang=lang)
+        await self.emit_state("listo")
+        await self.send("done")
 
     async def _announce_chronos_completion(self, message: str) -> None:
         """Anuncia el fin de SERAPH Chronos sin solaparse con voz activa."""
@@ -1757,6 +1883,8 @@ class Session:
                 await self.send("transcript", text=text)
 
             recent_high_five = self.consume_recent_high_five(window_s=6.5)
+            lang_info = detect_language_info(text, fallback=self.active_language)
+            self.active_language = lang_info["code"]
 
             t_int0 = time.perf_counter()
             fast_cmd = fast_command_router.route(
@@ -1771,6 +1899,8 @@ class Session:
             record(self.turn, "intent_classified", turn_marks["intent_classified_ms"], "ok", intent_class)
 
             if fast_cmd is not None:
+                self.hybrid.route_turn(text, fast_match=fast_cmd)
+                self._sync_hybrid_app_state()
                 if (
                     recent_high_five
                     and fast_cmd.get("action") not in {"high_five", "hard_stop"}
@@ -1783,6 +1913,11 @@ class Session:
                 handled = await self.execute_fast_command(fast_cmd, text, speak=speak, marks=turn_marks)
                 if handled:
                     return
+
+            # Simulación gravitacional de tres cuerpos (RK4) en segundo plano no bloqueante (Pruebas F/G/H)
+            if is_three_body_rk4_request(text):
+                await self._launch_three_body_rk4_background(text, lang=self.active_language, speak=speak)
+                return
 
             from .cognitive.commands import detect_ambiguous_stt_request
             ambiguous_prompt = detect_ambiguous_stt_request(text)
@@ -1862,10 +1997,31 @@ class Session:
                 await self.send("done")
                 return
 
-            # 1. Clasificación flexible de intención e idioma (0 llamadas extra al LLM)
+            # 1. Clasificación flexible de intención, idioma (7+ idiomas) y capa cognitiva híbrida (0 llamadas extra al LLM)
             plan = classify_pedagogy(text)
             ctx_mode = "code" if plan.is_code else "general"
-            lang = plan.language
+            lang = detect_language_code(text, fallback=self.active_language)
+            self.active_language = lang
+            plan.language = lang
+            layer_decision = self.hybrid.route_turn(
+                text,
+                plan=plan,
+                has_tools=bool(tool_registry.families_for_query(text, session=self)),
+                active_science_context=bool(
+                    self.math_studio_scene
+                    or self.calculus_payload
+                    or self.active_simulation
+                    or self.hybrid.latest_scientific_results
+                ),
+            )
+            self._sync_hybrid_app_state()
+            if layer_decision["layer"] == "REALTIME_CONVERSATION":
+                plan.needs_cards = False
+                plan.needs_cas = False
+                plan.needs_lab = False
+            micro_cue = select_micro_expression(text)
+            if micro_cue:
+                await self.send("ui_command", action="expression_cue", cue=micro_cue)
 
             # 2. Carga selectiva de memoria (Sección 14: no volcar todo el perfil cuando no aporta valor)
             context = ""
@@ -1889,6 +2045,7 @@ class Session:
                 "visuals": [],
                 "card_type": plan.card_type,
                 "pedagogy": plan.to_dict(),
+                "cognitive_layer": layer_decision,
                 "llm": {},
                 "lab_spec": None,
             }
@@ -2029,6 +2186,9 @@ class Session:
                 ms_ctx_block = self.build_math_studio_prompt_context()
                 if ms_ctx_block:
                     llm_question = f"{llm_question}\n\n{ms_ctx_block}"
+                shared_sci_ctx = self.hybrid.build_shared_science_context()
+                if shared_sci_ctx:
+                    llm_question = f"{llm_question}\n\n{shared_sci_ctx}"
                 if recent_high_five:
                     llm_question = (
                         f"{llm_question}\n\n"
@@ -2856,6 +3016,7 @@ class Session:
                 definitions=structured.definitions,
                 validation=structured.validation,
                 visual_state=structured.visual_state,
+                cognitive_layer=meta.get("cognitive_layer"),
                 llm=meta.get("llm", {}),
                 lab_spec=meta.get("lab_spec"),
                 structured_card=meta.get("structured_card"),
@@ -2979,6 +3140,13 @@ class Session:
                 self.silence_timeout_secs = self.microphone.set_silence_timeout(self.silence_timeout_secs)
             await self.send("silence_timeout_updated", seconds=self.silence_timeout_secs)
             return
+        if op == "set_turn_profile":
+            req_prof = str(msg.get("profile") or "auto").strip().lower()
+            self.turn_profile = smart_turn_endpointer.resolve_profile(req_prof)["name"]
+            if self.microphone is not None:
+                self.microphone.set_turn_profile(self.turn_profile)
+            await self.send("turn_profile_updated", profile=self.turn_profile, status=smart_turn_endpointer.status())
+            return
         if op == "ui_ack":
             ack_id = str(msg.get("ack_id") or "")
             fut = self._pending_acks.get(ack_id)
@@ -3089,6 +3257,9 @@ class Session:
             payload = msg.get("sensors") if isinstance(msg.get("sensors"), dict) else {k: v for k, v in msg.items() if k != "type"}
             self.sensor_state.update(payload)
             capability_registry.update_sensor_state(payload)
+            cam_ok = bool(payload.get("camera_active", True)) if "camera_active" in payload else not bool(payload.get("camera_error"))
+            self.hybrid.governor.mark_subsystem("vision_camera", cam_ok, str(payload.get("camera_error") or ("Activa" if cam_ok else "Desconectada")))
+            self._sync_hybrid_app_state()
             return
         if op == "astro_layer_confirmed":
             # Confirmación visual de bucle cerrado desde el navegador (Aladin Lite FITS/WCS renderizado)
@@ -3187,10 +3358,11 @@ class Session:
             self.job = asyncio.create_task(self.replay(card, steps, msg.get("detailed") is True))
         elif op == "mic_on":
             if self.microphone is None:
-                self.microphone = await asyncio.to_thread(Microphone, self.silence_timeout_secs)
+                self.microphone = await asyncio.to_thread(Microphone, self.silence_timeout_secs, turn_profile=self.turn_profile)
             else:
                 self.microphone.set_silence_timeout(self.silence_timeout_secs)
-            await self.send("mic_ready", silence_timeout_secs=self.silence_timeout_secs)
+                self.microphone.set_turn_profile(self.turn_profile)
+            await self.send("mic_ready", silence_timeout_secs=self.silence_timeout_secs, turn_profile=self.turn_profile)
         elif op == "mic_off" and self.microphone:
             self._user_mic_speaking = False
             await self.send("mic_speech", active=False)
@@ -3286,6 +3458,46 @@ class Session:
                         )
                     )
                     return
+        elif event == "smart_turn_check":
+            # Detección semántica/prosódica de fin de turno (Pipecat LocalSmartTurnAnalyzerV3 ONNX):
+            # cierra el turno en ~0.75-0.95 s cuando la frase está completa, sin forzar 4 s en charla normal,
+            # pero respetando pausas de pensamiento y la opción configurable classroom_4s.
+            if (self.job is not None and not self.job.done()) or self._client_speaking:
+                return
+            st_res = await asyncio.to_thread(
+                smart_turn_endpointer.predict_end_of_turn,
+                pcm,
+                profile=self.turn_profile,
+                quiet_tail_s=0.64,
+            )
+            if (
+                st_res.get("complete")
+                and self.microphone is not None
+                and self.microphone.segment is not None
+                and self.microphone._quiet_tail_frames >= 18
+            ):
+                self._user_mic_speaking = False
+                await self.send("mic_speech", active=False)
+                self.microphone.flush()
+                self._cancel_pending_voice_timer(clear_buffer=False)
+                bridge_silence = b"\x00" * (16000 * 2 * 240 // 1000)
+                if self._pending_voice_pcm:
+                    final_pcm = self._pending_voice_pcm + bridge_silence + pcm
+                    self._pending_voice_pcm = b""
+                else:
+                    final_pcm = pcm
+                await self.reset()
+                record(
+                    self.turn,
+                    "smart_turn_commit",
+                    float(st_res.get("latency_ms") or 0.0),
+                    "ok",
+                    f"engine={st_res.get('engine')} prob={st_res.get('probability')} prof={self.turn_profile}",
+                )
+                self._inflight_voice_pcm = final_pcm
+                self._inflight_voice_ts = time.monotonic()
+                self.job = asyncio.create_task(self.respond(pcm=final_pcm, speak=True))
+                return
         elif event == "early_command_check":
             # Confirmación inteligente temprana (~1.22 s silencio + ~200 ms Whisper local):
             # acelera ~3 s los comandos cortos completos (Chronos, Math Studio, High Five) SIN cortar ideas abiertas.
@@ -3360,6 +3572,7 @@ class Session:
     async def close(self):
         self._cancel_pending_voice_timer(clear_buffer=True)
         self._inflight_voice_pcm = b""
+        self.hybrid.cancel_all_background_tasks()
         try:
             await self.cancel_job()
         finally:

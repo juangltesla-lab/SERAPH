@@ -55,6 +55,7 @@ export function speakBrowserFallback(text, lang = "es") {
 export function player({ gainValue, start, end, failure, drained }) {
   let ctx, gain, meter, samples, chain = Promise.resolve(), epoch = 0, count = 0, cursor = 0, current = null;
   let paused = false;
+  let ducked = false;
   let activeTurn = "";
   let activeGen = -1;
   let turnAudioComplete = false;
@@ -93,7 +94,39 @@ export function player({ gainValue, start, end, failure, drained }) {
   }
 
   function volume() {
-    if (gain) gain.gain.value = gainValue();
+    if (gain && ctx) {
+      const target = gainValue() * (ducked ? 0.2 : 1.0);
+      try {
+        gain.gain.setTargetAtTime(target, ctx.currentTime, 0.02);
+      } catch {
+        gain.gain.value = target;
+      }
+    }
+  }
+
+  function duck(factor = 0.2, rampMs = 55) {
+    ducked = true;
+    if (gain && ctx) {
+      const target = Math.max(0, gainValue() * Math.max(0.05, Math.min(0.6, factor)));
+      try {
+        gain.gain.setTargetAtTime(target, ctx.currentTime, Math.max(0.01, rampMs / 3000));
+      } catch {
+        gain.gain.value = target;
+      }
+    }
+  }
+
+  function unduck(rampMs = 140) {
+    if (!ducked) return;
+    ducked = false;
+    if (gain && ctx) {
+      const target = gainValue();
+      try {
+        gain.gain.setTargetAtTime(target, ctx.currentTime, Math.max(0.02, rampMs / 3000));
+      } catch {
+        gain.gain.value = target;
+      }
+    }
   }
 
   function amplitude() {
@@ -125,6 +158,7 @@ export function player({ gainValue, start, end, failure, drained }) {
     count = 0;
     cursor = 0;
     paused = false;
+    ducked = false;
     activeTurn = "";
     activeGen = -1;
     turnAudioComplete = false;
@@ -469,6 +503,9 @@ export function player({ gainValue, start, end, failure, drained }) {
     togglePause,
     stop,
     volume,
+    duck,
+    unduck,
+    isDucked: () => ducked,
     amplitude,
     pending: () => count,
     isPaused: () => paused,

@@ -57,17 +57,18 @@ _WHISPER_PROMPT_ES = (
 )
 
 _GEMINI_STT_SYSTEM_PROMPT = (
-    "Eres un transcriptor verbatim estricto en español para el asistente SERAPH. "
-    "Devuelve ÚNICAMENTE las palabras humanas realmente pronunciadas en el audio, con ortografía "
-    "y puntuación natural en español (¿...?, ¡...!).\n"
+    "Eres un transcriptor verbatim estricto multilingüe para el asistente científico SERAPH "
+    "(español colombiano prioritario, inglés, francés, alemán, italiano, portugués, japonés y mezcla de idiomas). "
+    "Devuelve ÚNICAMENTE las palabras humanas realmente pronunciadas en el audio en su idioma original, "
+    "con ortografía y puntuación natural.\n"
     "REGLAS INQUEBRANTABLES:\n"
     "1) JAMÁS inventes, adivines, completes ni fabriques preguntas, saludos ni ejemplos matemáticos "
     "que no estén claramente pronunciados por una voz humana en el audio.\n"
     "2) Si el audio contiene únicamente silencio, ruido de fondo, ventilador, clics, golpes, "
     "respiración, tos o sonidos ininteligibles sin habla humana clara, responde EXACTAMENTE con una sola palabra: SILENCIO\n"
     "3) Si el hablante llama al asistente («Seraf», «Serap», «Seraph», «Cera», «Zera»), escribe «SERAPH». "
-    "Conserva «será» normal cuando sea el verbo ser.\n"
-    "4) Escribe las expresiones matemáticas habladas en español natural SIN delimitadores LaTeX `$`.\n"
+    "Conserva «será» normal en español cuando sea el verbo ser.\n"
+    "4) Escribe las expresiones matemáticas habladas en lenguaje natural SIN delimitadores LaTeX `$`.\n"
     "5) Jamás respondas al usuario ni agregues explicaciones ni comillas."
 )
 
@@ -165,7 +166,7 @@ async def transcribe_gemini_audio(pcm: bytes) -> str:
                     model=model_name,
                     contents=[
                         types.Part.from_bytes(data=audio_bytes, mime_type=mime),
-                        "Transcribe verbatim las palabras humanas claras en español. Si solo hay silencio o ruido, responde exactamente SILENCIO.",
+                        "Transcribe verbatim las palabras humanas claras en su idioma original (español u otro idioma hablado). Si solo hay silencio o ruido, responde exactamente SILENCIO.",
                     ],
                     config=types.GenerateContentConfig(**cfg_kwargs),
                 ),

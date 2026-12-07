@@ -1260,8 +1260,8 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
   display:none;
   position:fixed;
   inset:0;
-  background:radial-gradient(circle at 50% 45%, rgba(8,29,40,.84), rgba(3,10,16,.94) 72%);
-  backdrop-filter:blur(12px);
+  background:radial-gradient(circle at 50% 48%, rgba(6,34,48,.52), rgba(2,8,14,.80) 70%);
+  backdrop-filter:blur(7px);
   pointer-events:auto;
 }
 .chronos-host[data-mode="fullscreen"] .chronos-backdrop{display:block}
@@ -1269,6 +1269,7 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
   display:flex;
   align-items:center;
   justify-content:center;
+  perspective:1200px;
 }
 
 .chronos-card{
@@ -1277,23 +1278,43 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
   top:72px;
   right:20px;
   width:328px;
-  background:linear-gradient(155deg, rgba(7,22,32,.93), rgba(4,14,22,.96));
-  border:1.5px solid rgba(77,243,227,.42);
+  background:linear-gradient(155deg, rgba(7,24,36,.84), rgba(3,12,20,.90));
+  border:1.5px solid rgba(77,243,227,.46);
   border-radius:18px;
-  box-shadow:0 18px 46px rgba(0,0,0,.62), 0 0 28px rgba(77,243,227,.16), inset 0 0 24px rgba(77,243,227,.05);
+  box-shadow:0 20px 52px rgba(0,0,0,.66), 0 0 32px rgba(77,243,227,.20), inset 0 0 26px rgba(77,243,227,.08);
   backdrop-filter:blur(14px);
   color:#e8f8f7;
-  overflow:hidden;
+  overflow:visible;
   transition:border-color .35s ease, box-shadow .35s ease, transform .25s ease;
   user-select:none;
+  transform-style:preserve-3d;
 }
 .chronos-host[data-mode="fullscreen"] .chronos-card{
   position:relative;
   top:auto;right:auto;left:auto;
-  width:min(520px, 92vw);
-  border-radius:26px;
-  border-color:rgba(244,196,107,.58);
-  box-shadow:0 26px 80px rgba(0,0,0,.78), 0 0 60px rgba(77,243,227,.24), 0 0 36px rgba(244,196,107,.18);
+  width:min(540px, 92vw);
+  border-radius:28px;
+  background:radial-gradient(circle at 50% 42%, rgba(9,36,52,.78), rgba(4,16,26,.88) 76%);
+  border:1.5px solid rgba(77,243,227,.62);
+  box-shadow:
+    0 34px 96px rgba(0,0,0,.82),
+    0 0 72px rgba(77,243,227,.30),
+    0 0 42px rgba(244,196,107,.22),
+    inset 0 0 46px rgba(77,243,227,.10);
+  animation:chronosHoloEmerge .48s cubic-bezier(.16,1,.3,1) both;
+}
+@keyframes chronosHoloEmerge{
+  0%{opacity:0;transform:translateZ(-220px) scale(.62) rotateX(18deg)}
+  65%{opacity:1;transform:translateZ(26px) scale(1.03) rotateX(-2deg)}
+  100%{opacity:1;transform:translateZ(0) scale(1) rotateX(0deg)}
+}
+.chronos-host[data-mode="fullscreen"] .chronos-card::after{
+  content:"";
+  position:absolute;
+  inset:-1px;
+  border-radius:inherit;
+  background:repeating-linear-gradient(180deg, rgba(77,243,227,.035) 0px, rgba(77,243,227,.035) 1px, transparent 1px, transparent 4px);
+  pointer-events:none;
 }
 .chronos-host[data-mode="minimized"] .chronos-card{
   top:64px;
@@ -1365,13 +1386,45 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
 }
 .chronos-host[data-mode="fullscreen"] .chronos-body{padding:1.1rem 1.4rem 1.35rem;gap:.82rem}
 
+.chronos-3d-stage{
+  position:relative;
+  width:min(240px, 82%);
+  aspect-ratio:1/1;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  transform-style:preserve-3d;
+  will-change:transform;
+}
+.chronos-host[data-mode="fullscreen"] .chronos-3d-stage{
+  width:min(350px, 78vw, 48vh);
+}
+.chronos-3d-canvas{
+  position:absolute;
+  inset:-16%;
+  width:132%;
+  height:132%;
+  pointer-events:none;
+  transform:translateZ(10px);
+}
+.chronos-holo-backplate{
+  position:absolute;
+  inset:12%;
+  border-radius:50%;
+  background:radial-gradient(circle, rgba(77,243,227,.22) 0%, rgba(244,196,107,.08) 46%, transparent 74%);
+  box-shadow:0 0 60px rgba(77,243,227,.22);
+  transform:translateZ(-36px);
+  pointer-events:none;
+}
 .chronos-dial-wrap{
   position:relative;
-  width:min(210px, 72%);
+  width:86%;
   aspect-ratio:1/1;
   display:flex;align-items:center;justify-content:center;
+  transform-style:preserve-3d;
+  transform:translateZ(26px);
 }
-.chronos-host[data-mode="fullscreen"] .chronos-dial-wrap{width:min(310px, 74vw)}
+.chronos-host[data-mode="fullscreen"] .chronos-dial-wrap{width:86%}
 .chronos-svg{width:100%;height:100%;overflow:visible}
 .chr-tick-major{stroke:rgba(244,196,107,.65);stroke-width:1.8}
 .chr-tick-minor{stroke:rgba(77,243,227,.26);stroke-width:1.0}
@@ -1401,15 +1454,20 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
 .chronos-center-readout{
   position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
   text-align:center;pointer-events:none;
+  transform:translateZ(56px);
 }
 .chronos-clock{
   font:800 1.95rem/1.05 var(--mono);
   font-variant-numeric:tabular-nums;
-  color:#f4fdfc;
-  text-shadow:0 0 18px rgba(77,243,227,.45);
-  letter-spacing:.03em;
+  color:#f6fffe;
+  text-shadow:
+    0 0 22px rgba(77,243,227,.72),
+    0 4px 16px rgba(0,0,0,.78),
+    -1.5px 0 0 rgba(77,243,227,.45),
+    1.5px 0 0 rgba(244,196,107,.38);
+  letter-spacing:.04em;
 }
-.chronos-host[data-mode="fullscreen"] .chronos-clock{font-size:3.1rem}
+.chronos-host[data-mode="fullscreen"] .chronos-clock{font-size:3.35rem}
 .chronos-pct{
   margin-top:.22rem;
   font:700 .78rem var(--mono);
@@ -1421,9 +1479,9 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
   color:#8fb8c2;
 }
 
-.chronos-info{text-align:center;max-width:100%;padding:0 .25rem}
-.chronos-activity{margin:0;font:700 .95rem var(--sans, system-ui, sans-serif);color:#eefaf9}
-.chronos-host[data-mode="fullscreen"] .chronos-activity{font-size:1.25rem}
+.chronos-info{text-align:center;max-width:100%;padding:0 .25rem;transform:translateZ(36px)}
+.chronos-activity{margin:0;font:700 .95rem var(--sans, system-ui, sans-serif);color:#eefaf9;text-shadow:0 2px 12px rgba(0,0,0,.65)}
+.chronos-host[data-mode="fullscreen"] .chronos-activity{font-size:1.3rem}
 .chronos-purpose{margin:.16rem 0 0;font-size:.76rem;color:#99c2cb;line-height:1.3}
 .chronos-complete-banner{
   margin:.35rem 0 0;padding:.42rem .62rem;border-radius:10px;
@@ -1431,7 +1489,7 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
   color:#fff3d1;font-size:.8rem;line-height:1.35;
 }
 
-.chronos-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:.35rem;width:100%}
+.chronos-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:.35rem;width:100%;transform:translateZ(42px)}
 .chronos-actions[hidden]{display:none!important}
 .chr-btn{
   padding:.28rem .66rem;border-radius:999px;font:600 .76rem var(--sans, system-ui, sans-serif);

@@ -25,27 +25,12 @@ _ES_MARKERS = re.compile(
 )
 
 
+from .multilingual import detect_language_code
+
+
 def detect_language(text: str) -> str:
-    """Detecta el idioma principal ('es', 'en', 'fr') ignorando bloques de código y extensiones."""
-    cleaned = re.sub(r"```[\s\S]*?```", " ", text)
-    cleaned = re.sub(r"`[^`]+`", " ", cleaned)
-    cleaned = re.sub(r"\.[a-z0-9]{1,5}\b", " ", cleaned, flags=re.I)
-
-    es_hits = len(_ES_MARKERS.findall(cleaned))
-    en_hits = len(_EN_MARKERS.findall(cleaned))
-    fr_hits = len(_FR_MARKERS.findall(cleaned))
-
-    # Acentos propios del español o francés ayudan a desempatar frases cortas
-    if re.search(r"[¿¡ñáéíóúü]", cleaned, re.I):
-        es_hits += 2
-    if re.search(r"[àâçèêëîïôùûœ]", cleaned, re.I):
-        fr_hits += 2
-
-    if fr_hits >= 2 and fr_hits > es_hits and fr_hits >= en_hits:
-        return "fr"
-    if en_hits >= 2 and en_hits > es_hits and en_hits > fr_hits:
-        return "en"
-    return "es"
+    """Detecta el idioma principal (es, en, fr, de, it, pt, ja) ignorando bloques de código y extensiones."""
+    return detect_language_code(text, fallback="es")
 
 
 @dataclass
@@ -149,7 +134,9 @@ def classify_pedagogy(question: str, learning_memory: dict | None = None) -> Ped
     ))
     is_casual = bool(re.fullmatch(
         r"[\s¿¡]*(?:hola|hey|buenas|buenos\s+d[ií]as|buenas\s+tardes|buenas\s+noches|hello|hi|bonjour|salut|"
-        r"c[oó]mo\s+est[aá]s|todo\s+bien|qu[eé]\s+tal|gracias|thank\s+you|merci|listo|perfecto|ok|vale|entendido)[\s!?.]*",
+        r"hallo|guten\s+(?:tag|morgen|abend)|ciao|buongiorno|ol[aá]|oi|tudo\s+bem|como\s+vai|wie\s+geht(?:'s|\s+es\s+dir)?|"
+        r"how\s+are\s+you|what's\s+up|c[oó]mo\s+est[aá]s|todo\s+bien|qu[eé]\s+tal|gracias|thank\s+you|thanks|"
+        r"merci|danke|grazie|obrigad[oa]|listo|perfecto|ok|vale|entendido|こんにちは|ありがとう)[\s!?.。！？]*",
         q,
     ))
     is_code = bool(re.search(
