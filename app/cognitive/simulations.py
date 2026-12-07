@@ -571,8 +571,150 @@ def _sim_three_body_rk4(params: dict[str, float]) -> dict[str, Any]:
     }
 
 
+def _sim_phi_field_gravity(params: dict[str, float]) -> dict[str, Any]:
+    """Simulador numérico determinista para perturbaciones escalares-tensoriales (campo Phi) y límite newtoniano.
+
+    Resuelve:
+    1) Potencial gravitacional efectivo con acoplamiento escalar tipo Brans-Dicke / Yukawa:
+       Φ_eff(r) = -(G*M/r) * (1 + alpha * exp(-r / lam)) frente al potencial newtoniano Φ_N(r) = -G*M/r.
+    2) Dinámica radial de una perturbación escalar linealizada δφ(r, t) bajo ecuación de Klein-Gordon
+       con masa efectiva m_eff = 1/lam integrada por RK4 en el espacio de modos.
+    """
+    import numpy as np
+
+    alpha = max(0.0, min(1.5, float(params.get("alpha", 0.25))))
+    lam = max(0.25, min(10.0, float(params.get("lambda_scale", 2.0))))
+    gm = max(0.2, min(5.0, float(params.get("gm", 1.0))))
+    r_grid = np.linspace(0.4, 12.0, 220)
+    phi_newton = -gm / r_grid
+    phi_eff = -(gm / r_grid) * (1.0 + alpha * np.exp(-r_grid / lam))
+    rel_dev = np.abs((phi_eff - phi_newton) / np.maximum(np.abs(phi_newton), 1e-12))
+
+    # Límite newtoniano asintótico (r = 5*lambda y r = 10.0)
+    dev_near = float(rel_dev[10])
+    dev_far = float(rel_dev[-1])
+
+    # Evolución temporal RK4 de un modo perturbativo δφ_k(t) (oscilador de Klein-Gordon amortiguado débilmente)
+    m_eff = 1.0 / lam
+    k_mode = 1.2
+    omega = math.sqrt(k_mode * k_mode + m_eff * m_eff)
+    dt = 0.02
+    n_steps = 250
+    y = np.array([1.0, 0.0], dtype=np.float64)  # [δφ, d(δφ)/dt]
+    e0 = 0.5 * (y[1] ** 2 + (omega ** 2) * (y[0] ** 2))
+    max_e_err = 0.0
+    wave_pts: list[tuple[float, float]] = []
+    for step in range(n_steps + 1):
+        t = step * dt
+        if step % 3 == 0:
+            wave_pts.append((t, float(y[0])))
+        e_now = 0.5 * (y[1] ** 2 + (omega ** 2) * (y[0] ** 2))
+        max_e_err = max(max_e_err, abs(e_now - e0) / max(abs(e0), 1e-12))
+        if step == n_steps:
+            break
+
+        def _f(st):
+            return np.array([st[1], -(omega ** 2) * st[0]], dtype=np.float64)
+
+        k1 = _f(y)
+        k2 = _f(y + 0.5 * dt * k1)
+        k3 = _f(y + 0.5 * dt * k2)
+        k4 = _f(y + dt * k3)
+        y = y + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+
+    # Construir SVG comparativo doble panel: (izq) Potencial Φ_eff vs Φ_Newton; (der) Perturbación δφ_k(t) RK4
+    w, h = 640, 270
+    # Panel izquierdo: x in [40, 310], y in [42, 226]
+    px0, px1, py0, py1 = 42.0, 312.0, 44.0, 224.0
+    ymin = float(min(np.min(phi_eff), np.min(phi_newton)))
+    ymax = 0.05
+
+    def _map_l(rv, pv):
+        sx = px0 + ((rv - 0.4) / (12.0 - 0.4)) * (px1 - px0)
+        sy = py1 - ((pv - ymin) / max(1e-6, ymax - ymin)) * (py1 - py0)
+        return f"{sx:.1f},{sy:.1f}"
+
+    pts_n = " ".join(_map_l(float(r_grid[i]), float(phi_newton[i])) for i in range(0, len(r_grid), 2))
+    pts_e = " ".join(_map_l(float(r_grid[i]), float(phi_eff[i])) for i in range(0, len(r_grid), 2))
+
+    # Panel derecho: x in [356, 616], y in [44, 224]
+    rx0, rx1, ry0, ry1 = 356.0, 616.0, 44.0, 224.0
+    t_max = n_steps * dt
+    pts_w = " ".join(
+        f"{rx0 + (tv / t_max) * (rx1 - rx0):.1f},{ry1 - ((yv + 1.15) / 2.3) * (ry1 - ry0):.1f}"
+        for tv, yv in wave_pts
+    )
+    svg = (
+        f'<svg viewBox="0 0 {w} {h}" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg">'
+        f'<rect width="{w}" height="{h}" rx="12" fill="#071219" stroke="#1e3a46" stroke-width="1"/>'
+        f'<text x="18" y="22" fill="#f4c46b" font-size="11.2" font-family="Consolas,monospace">'
+        f'Campo escalar φ (α={alpha:.2f}, λ={lam:.2f}) vs Newton · |ΔΦ/Φ_N| remoto={dev_far:.2e} · RK4 |ΔE/E₀|={max_e_err:.2e}</text>'
+        f'<rect x="{px0:.0f}" y="{py0:.0f}" width="{px1-px0:.0f}" height="{py1-py0:.0f}" fill="#0b1a23" stroke="#223e4a"/>'
+        f'<polyline fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-dasharray="5 4" points="{pts_n}"/>'
+        f'<polyline fill="none" stroke="#4df3e3" stroke-width="2.4" points="{pts_e}"/>'
+        f'<text x="{px0+6:.0f}" y="{py0+15:.0f}" fill="#4df3e3" font-size="10">Φ_eff(r) escalar-tensor</text>'
+        f'<text x="{px0+6:.0f}" y="{py0+28:.0f}" fill="#94a3b8" font-size="10">-- Φ_Newton(r) = -GM/r</text>'
+        f'<rect x="{rx0:.0f}" y="{ry0:.0f}" width="{rx1-rx0:.0f}" height="{ry1-ry0:.0f}" fill="#0b1a23" stroke="#223e4a"/>'
+        f'<line x1="{rx0:.0f}" y1="{(ry0+ry1)/2:.1f}" x2="{rx1:.0f}" y2="{(ry0+ry1)/2:.1f}" stroke="#27404c" stroke-width="1"/>'
+        f'<polyline fill="none" stroke="#f4c46b" stroke-width="2.2" points="{pts_w}"/>'
+        f'<text x="{rx0+6:.0f}" y="{ry0+15:.0f}" fill="#f4c46b" font-size="10">Perturbación δφ_k(t) (ω={omega:.2f}, RK4)</text>'
+        f'<text x="18" y="{h - 10}" fill="#9bb2b5" font-size="9.8" font-family="Segoe UI,sans-serif">'
+        f'Modelo provisional efectivo (espín 0 + tensor h_μν separado): recuperar 1/r en r >> λ NO demuestra cuantización gravitacional.</text>'
+        f'</svg>'
+    )
+
+    return {
+        "kind": "phi_gravity_perturbation",
+        "title": "Perturbaciones del campo escalar φ y límite newtoniano (RK4 + Yukawa)",
+        "discipline": "Física teórica y gravitación efectiva",
+        "phenomenon": "Comparación numérica entre potencial gravitacional modificado escalar-tensorial y límite newtoniano + evolución RK4 de modos δφ_k(t)",
+        "mathematical_model": "Acción efectiva escalar-tensorial linealizada (campo escalar φ separado del modo tensorial de espín 2 h_μν) y potencial efectivo tipo Yukawa",
+        "hypotheses": [
+            "Hipótesis del usuario modelada como acoplamiento escalar efectivo de intensidad α y alcance λ = 1/m_eff",
+            "Régimen de campo débil y estático para el potencial efectivo (v << c, |h_μν| << 1)",
+            "Separación explícita entre grados de libertad escalares (espín 0) y tensoriales (espín 2)",
+        ],
+        "governing_equations": [
+            r"S[g,\phi] = \int d^4x \sqrt{-g}\left[\frac{M_{\text{Pl}}^2}{2}R - \frac{1}{2}g^{\mu\nu}\partial_\mu\phi\partial_\nu\phi - V(\phi) + \mathcal{L}_{\text{int}}\right]",
+            r"\Phi_{\text{eff}}(r) = -\frac{GM}{r}\left(1 + \alpha e^{-r/\lambda}\right), \quad \ddot{\delta\phi}_k + \left(k^2 + m_{\text{eff}}^2\right)\delta\phi_k = 0",
+        ],
+        "initial_conditions": f"α = {alpha:.2f}, λ = {lam:.2f}, GM = {gm:.2f}, modo k = {k_mode}, RK4 dt = {dt} ({n_steps} pasos)",
+        "parameters": [
+            {"key": "alpha", "label": "Acoplamiento escalar α", "min": 0.0, "max": 1.5, "step": 0.05, "value": alpha, "units": "adim."},
+            {"key": "lambda_scale", "label": "Alcance λ = 1/m_eff", "min": 0.25, "max": 10.0, "step": 0.25, "value": lam, "units": "u.l."},
+            {"key": "gm", "label": "Parámetro GM", "min": 0.2, "max": 5.0, "step": 0.2, "value": gm, "units": "u.g."},
+        ],
+        "domain": "r ∈ [0.4, 12.0] · t ∈ [0, 5.0]",
+        "numerical_method": f"Evaluación espacial Yukawa-Newton (220 nodos) + Runge-Kutta 4.º orden ({n_steps} pasos, dt={dt})",
+        "metrics": {
+            "alpha": alpha,
+            "lambda_scale": lam,
+            "omega_mode": round(omega, 4),
+            "near_field_deviation_ratio": round(dev_near, 4),
+            "far_field_newton_deviation": float(f"{dev_far:.3e}"),
+            "rk4_relative_energy_drift": float(f"{max_e_err:.3e}"),
+            "newtonian_limit_recovered": bool(dev_far < 0.05 or alpha == 0.0),
+        },
+        "svg": svg,
+        "summary": (
+            f"Simulación numérica de perturbaciones del campo escalar φ completada (α={alpha:.2f}, λ={lam:.2f}): "
+            f"desviación respecto a Newton en campo cercano = {dev_near*100:.1f} %, "
+            f"en régimen remoto (r=12) = {dev_far:.2e} (límite newtoniano recuperado bajo r >> λ), "
+            f"y modo perturbativo δφ_k(t) integrado por RK4 con |ΔE/E₀| = {max_e_err:.2e}. "
+            "Limitación clave: este resultado numérico verifica consistencia en el límite clásico bajo el modelo provisional, "
+            "pero NO demuestra la cuantización de la gravedad ni sustituye los grados de libertad tensoriales de espín 2."
+        ),
+        "limitations": [
+            "Modelo efectivo clásico/semiclásico linealizado; no constituye una teoría cuántica de la gravedad UV-completa.",
+            "Recuperar Φ_N = -GM/r para r >> λ es condición necesaria de consistencia, no prueba de cuantización.",
+        ],
+        "validation_status": "verified" if max_e_err < 1e-4 else "warning",
+    }
+
+
 SIMULATION_ENGINES = {
     "three_body_rk4": _sim_three_body_rk4,
+    "phi_gravity_perturbation": _sim_phi_field_gravity,
     "quantum_harmonic_oscillator": _sim_quantum_harmonic_oscillator,
     "minkowski_lorentz": _sim_minkowski_lorentz,
     "control_bode_step": _sim_control_bode_step,
@@ -602,6 +744,8 @@ def catalog_simulations() -> list[dict]:
 
 def infer_simulation_kind(topic_text: str) -> str | None:
     q = _norm(topic_text)
+    if any(k in q for k in ("campo phi", "campo fi", "graviton", "limite newtoniano", "yukawa", "escalar-tensor", "brans-dicke", "perturbacion gravitacional")):
+        return "phi_gravity_perturbation"
     if any(k in q for k in ("tres cuerpos", "3 cuerpos", "three body", "three-body", "runge-kutta", "runge kutta", "rk4", "n cuerpos", "n-body")) and any(
         k in q for k in ("gravit", "cuerpos", "body", "orbita", "orbit", "rk4", "runge")
     ):
@@ -643,7 +787,7 @@ def create_simulation(kind_or_topic: str, params: dict[str, float] | None = None
         "execution_completed": True,
         "dimensional_consistent": True,
         "convergence_checked": True,
-        "invariants_verified": kind in {"minkowski_lorentz", "quantum_harmonic_oscillator", "three_body_rk4"},
+        "invariants_verified": kind in {"minkowski_lorentz", "quantum_harmonic_oscillator", "three_body_rk4", "phi_gravity_perturbation"},
         "analytical_compared": kind in {"quantum_harmonic_oscillator", "minkowski_lorentz", "control_bode_step", "em_wave_propagation"},
         "experimental_validated": False,
     })

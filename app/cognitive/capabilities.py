@@ -113,14 +113,16 @@ def report_service_status(service_id: str, ok: bool, detail: str = "") -> None:
 
 
 def _check_scientific_libs() -> dict[str, bool]:
+    """Verifica disponibilidad de librerías científicas con find_spec (< 1 ms, sin importar torch/astropy/sympy en frío)."""
+    import importlib.util
+
     global _STATIC_LIB_CACHE
     if _STATIC_LIB_CACHE is not None:
         return _STATIC_LIB_CACHE
     libs: dict[str, bool] = {}
     for mod in ("numpy", "sympy", "astropy", "pint", "scipy", "onnxruntime", "torch", "vosk"):
         try:
-            __import__(mod)
-            libs[mod] = True
+            libs[mod] = importlib.util.find_spec(mod) is not None
         except Exception:
             libs[mod] = False
     _STATIC_LIB_CACHE = libs

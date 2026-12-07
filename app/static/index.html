@@ -38,6 +38,9 @@
     <button id="pill-camera" type="button" class="engine-pill" data-status="off" title="Estado de la cámara (clic para abrir el panel de cámara)">
       <i class="dot"></i><span id="pill-camera-text">Cámara · Apagada</span>
     </button>
+    <button id="pill-tasks" type="button" class="engine-pill" data-status="idle" aria-expanded="false" aria-controls="seraph-tasks-panel" title="Panel de tareas activas y subsistemas desacoplados">
+      <i class="dot"></i><span id="pill-tasks-text">Tareas · 0</span>
+    </button>
     <output id="state" data-state="reposo" aria-live="polite">Reposo</output>
     <button id="core-info-btn" type="button" class="icon-pill" aria-expanded="false" aria-controls="core-popover" title="Subsistemas de los 9 anillos">◎ 9</button>
     <div class="connection" title="Estado del servidor"><i id="led"></i><span id="connection">Conectando</span></div>
@@ -51,6 +54,24 @@
     <button id="core-close" type="button" class="mini-close" aria-label="Cerrar panel de anillos">✕</button>
   </div>
   <div id="ring-hud" class="ring-hud"></div>
+</aside>
+
+<!-- Panel discreto de tareas activas y subsistemas desacoplados (Sección 12) -->
+<aside id="seraph-tasks-panel" class="tasks-panel" hidden aria-label="Panel de tareas científicas activas">
+  <div class="tasks-panel-head">
+    <strong>SERAPH · Tareas y Subsistemas</strong>
+    <button id="tasks-panel-close" type="button" class="mini-close" aria-label="Cerrar panel de tareas">✕</button>
+  </div>
+  <div id="subsystem-badges" class="subsystem-badges" aria-live="polite">
+    <span id="badge-sub-mic" class="sub-badge" data-active="false">ESCUCHANDO</span>
+    <span id="badge-sub-cog" class="sub-badge" data-active="false">RAZONANDO</span>
+    <span id="badge-sub-tool" class="sub-badge" data-active="false">EJECUTANDO HERRAMIENTAS</span>
+    <span id="badge-sub-ver" class="sub-badge" data-active="false">VERIFICANDO</span>
+    <span id="badge-sub-spk" class="sub-badge" data-active="false">HABLANDO</span>
+  </div>
+  <div id="tasks-panel-body" class="tasks-panel-body">
+    <p class="tasks-empty">Sin tareas científicas activas en curso.</p>
+  </div>
 </aside>
 
 <!-- Avisos técnicos discretos (auto-desaparecen, nunca pasan por TTS) -->
@@ -73,9 +94,14 @@
     <p id="subtitle-bar" class="subtitle-bar" aria-live="polite" hidden></p>
     <small id="mic-status" class="mic-status" role="status"></small>
     <div id="composer-wrap" class="composer-wrap">
+      <div id="dictation-bar" class="dictation-bar" hidden>
+        <span id="dictation-preview" class="dictation-preview">Dictado científico activo (tolerancia extendida a pausas)…</span>
+        <button id="btn-finish-dictation" type="button" class="dictation-finish-btn">Finalizar y enviar ✓</button>
+      </div>
       <form id="composer">
         <label class="sr" for="question">Tu pregunta o comando</label>
         <textarea id="question" rows="1" maxlength="4000" placeholder="Habla o escribe una pregunta, código o comando…" required></textarea>
+        <button id="btn-dictation-toggle" type="button" class="dictation-toggle-btn" aria-pressed="false" title="Modo dictado científico (60–180 s con pausas naturales)">Dictado</button>
         <button id="send" type="submit" disabled>Enviar ↗</button>
       </form>
     </div>

@@ -1524,3 +1524,54 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
 }
 .chronos-resize-grip[hidden]{display:none!important}
 .chronos-resize-grip:hover{opacity:1}
+
+/* ---------- Panel discreto de Tareas Activas y Subsistemas Desacoplados (Sección 12) ---------- */
+.tasks-panel{
+  position:fixed;top:56px;right:14px;z-index:55;
+  width:min(380px, 92vw);max-height:min(74vh, 560px);
+  display:flex;flex-direction:column;gap:.45rem;
+  padding:.68rem .75rem;border-radius:14px;
+  background:rgba(7,17,24,.94);
+  border:1px solid rgba(77,243,227,.34);
+  box-shadow:0 16px 42px rgba(0,0,0,.58),0 0 24px rgba(77,243,227,.10);
+  backdrop-filter:blur(14px);
+}
+.tasks-panel[hidden]{display:none!important}
+.tasks-panel-head{display:flex;align-items:center;justify-content:space-between;gap:.5rem;font:.78rem var(--mono);color:var(--gold);letter-spacing:.08em;text-transform:uppercase}
+.subsystem-badges{display:flex;flex-wrap:wrap;gap:.28rem}
+.sub-badge{
+  font:.62rem var(--mono);letter-spacing:.07em;padding:.18rem .44rem;border-radius:999px;
+  border:1px solid #243943;background:#0b171f;color:#6e8890;transition:all .18s ease;
+}
+.sub-badge[data-active="true"]{border-color:#4df3e3;background:rgba(77,243,227,.14);color:#dffcf9;box-shadow:0 0 10px rgba(77,243,227,.22)}
+.sub-badge#badge-sub-cog[data-active="true"]{border-color:#f4c46b;background:rgba(244,196,107,.16);color:#ffefc9}
+.sub-badge#badge-sub-tool[data-active="true"]{border-color:#38bdf8;background:rgba(56,189,248,.16);color:#dcf3ff}
+.sub-badge#badge-sub-ver[data-active="true"]{border-color:#34d399;background:rgba(52,211,153,.16);color:#d7fce9}
+.tasks-panel-body{overflow-y:auto;display:flex;flex-direction:column;gap:.5rem;padding-right:.15rem}
+.tasks-empty{margin:.25rem 0;font-size:.78rem;color:#7f9aa3}
+.task-card{background:#0b1a23;border:1px solid #213a45;border-radius:10px;padding:.55rem .62rem;display:flex;flex-direction:column;gap:.38rem}
+.task-card-top{display:flex;align-items:center;justify-content:space-between;gap:.4rem}
+.task-card-title{font-size:.82rem;font-weight:600;color:#eef6f5;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.task-state-pill{font:.64rem var(--mono);padding:.12rem .42rem;border-radius:999px;background:#132a36;color:#4df3e3;border:1px solid #2b5463;flex-shrink:0}
+.task-state-pill[data-state="COMPLETED"]{background:#123426;color:#86efac;border-color:#266b4c}
+.task-state-pill[data-state="FAILED"]{background:#3b1818;color:#fca5a5;border-color:#8a3030}
+.task-state-pill[data-state="PAUSED"]{background:#332813;color:#fde68a;border-color:#785d26}
+.task-meta-row{display:flex;flex-wrap:wrap;gap:.5rem;font:.68rem var(--mono);color:#8eb0b8}
+.task-sublist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:.2rem}
+.task-subitem{display:flex;align-items:flex-start;gap:.38rem;font-size:.74rem;color:#c7d9dc;line-height:1.3}
+.task-subitem[data-status="COMPLETED"]{color:#8fd9b6}
+.task-subitem[data-status="FAILED"]{color:#fca5a5}
+.task-subitem[data-status="RUNNING"],.task-subitem[data-status="VERIFYING"]{color:#f6d38b;font-weight:600}
+.task-err-box{font-size:.72rem;color:#fecaca;background:rgba(127,29,29,.28);border:1px solid rgba(248,113,113,.4);border-radius:7px;padding:.3rem .45rem}
+.task-controls{display:flex;flex-wrap:wrap;gap:.32rem;margin-top:.1rem}
+.task-ctrl-btn{font:.68rem var(--mono);padding:.2rem .5rem;border-radius:999px;background:#102430;border:1px solid #2e4d59;color:#d6ecea;cursor:pointer}
+.task-ctrl-btn:hover{border-color:#4df3e3;background:#163646}
+.task-ctrl-btn.danger{border-color:#7f2e2e;color:#fecaca}
+
+/* Modo dictado científico */
+.dictation-bar{display:flex;align-items:center;justify-content:space-between;gap:.5rem;padding:.32rem .6rem;margin-bottom:.32rem;border-radius:10px;background:rgba(10,30,40,.92);border:1px solid rgba(77,243,227,.45);font-size:.78rem;color:#d9f7f4}
+.dictation-bar[hidden]{display:none!important}
+.dictation-preview{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dictation-finish-btn{padding:.22rem .6rem;border-radius:999px;background:#1a4b49;border:1px solid #4df3e3;color:#e6fffd;font:.72rem var(--mono);cursor:pointer;white-space:nowrap}
+.dictation-toggle-btn{min-height:36px;padding:.35rem .58rem;border-radius:9px;background:#10222b;border:1px solid #2b454f;color:#9cc2c8;font:.72rem var(--mono);cursor:pointer;white-space:nowrap}
+.dictation-toggle-btn[aria-pressed="true"]{background:rgba(77,243,227,.18);border-color:#4df3e3;color:#e4fffe}

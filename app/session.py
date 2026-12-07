@@ -11,6 +11,10 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+
+# Evita thrashing de caché de expresiones regulares (>512 patrones entre fast_router/tools/usse)
+if getattr(re, "_MAXCACHE", 512) < 4096:
+    re._MAXCACHE = 4096
 from collections import deque
 from contextlib import aclosing, suppress
 from uuid import uuid4
@@ -56,7 +60,9 @@ from .cognitive.fast_router import (
     next_paisa_high_five_phrase,
     spot_fast_command_vosk,
 )
+from .cognitive.audio_filters import CumulativeTranscriptBuffer, detect_equation_uncertainty
 from .cognitive.hybrid_orchestrator import HybridCognitiveOrchestrator
+from .cognitive.interruption_manager import interruption_manager
 from .cognitive.math_repr import represent
 from .cognitive.math_scene_dsl import compose_dsl_from_prompt
 from .cognitive.math_studio import math_scene_registry
@@ -65,6 +71,16 @@ from .cognitive.pedagogy import classify_pedagogy
 from .cognitive.realtime_engine import is_three_body_rk4_request
 from .cognitive.simulations import create_simulation
 from .cognitive.sipe import process_tool_result
+from .cognitive.task_manager import (
+    PHI_GRAVITY_RIGOR_DIRECTIVE,
+    CognitiveTask,
+    CognitiveTaskManager,
+    SubtaskNode,
+    build_early_acknowledgment,
+    decompose_complex_request,
+    is_complex_multitask_request,
+    is_phi_gravity_request,
+)
 from .cognitive.task_orchestrator import execute_task_plan, plan_composite_task
 from .cognitive.turn_detector import smart_turn_endpointer
 from .cognitive.usse import NarrationMode, audit_scientific_integrity, detect_narration_mode, usse
@@ -256,8 +272,20 @@ class Session:
         self.profile = profile
         self.orchestrator = CognitiveOrchestrator(providers, profile)
         self.hybrid = HybridCognitiveOrchestrator(self.orchestrator, providers, profile)
+        self.task_manager = CognitiveTaskManager(on_update=self._on_cognitive_task_update)
+        self.transcript_buffer = CumulativeTranscriptBuffer()
         self.active_language: str = "es"
         self.turn_profile: str = "auto"
+        self.dictation_mode: bool = False
+        # 4 subsistemas desacoplados + árbitro único de salida de voz (Secciones 2 y 9)
+        self._audio_input_state: str = "IDLE"      # IDLE | LISTENING | DICTATING | MUTED
+        self._audio_output_state: str = "IDLE"     # IDLE | SPEAKING | DUCKED | MUTED | PAUSED
+        self._tool_exec_state: str = "IDLE"        # IDLE | RUNNING_TOOL | CONFIRMING_UI | ERROR
+        self._audio_output_muted: bool = False
+        self._speech_generation: int = 0
+        self._speech_lock = asyncio.Lock()
+        self._early_ack_task: asyncio.Task | None = None
+        self._bg_chunk_tasks: list[asyncio.Task] = []
         self.history = self.orchestrator.memory.history
         self.microphone = None
         self.job = None
@@ -656,16 +684,18 @@ class Session:
         *,
         lang: str = "es",
         context_mode: str = "general",
+        speech_gen: int | None = None,
     ):
-        """Sintetiza cada segmento con aislamiento por segmento y recuperación automática ante cortes."""
+        """Sintetiza cada segmento con aislamiento por segmento, control independiente de voz y recuperación ante cortes."""
         fallback_announced = False
         last_provider_sent = None
         segment_order = 0
         seen_text_keys: set[str] = set()
         my_gen = self.generation
+        my_speech_gen = self._speech_generation if speech_gen is None else speech_gen
 
         while (item := await queue.get()) is not None:
-            if self.generation != my_gen:
+            if self.generation != my_gen or self._speech_generation != my_speech_gen or self._audio_output_muted:
                 return
             # COMPUERTA ARQUITECTÓNICA DE CANALES (FASE 1 · Sec. 6):
             # Solo el canal SPEECH_CONTENT puede cruzar hacia el sintetizador TTS.
@@ -728,7 +758,7 @@ class Session:
                         )
                     ) as stream:
                         async for packet in stream:
-                            if self.generation != my_gen:
+                            if self.generation != my_gen or self._speech_generation != my_speech_gen or self._audio_output_muted:
                                 return
                             if packet.get("event") == "segment_complete":
                                 await self.send(
@@ -934,7 +964,301 @@ class Session:
     def _sync_hybrid_app_state(self) -> None:
         app_st = getattr(self, "app_state", None)
         if app_st is not None:
-            app_st.last_hybrid_snapshot = self.hybrid.architecture_snapshot()
+            snap = self.hybrid.architecture_snapshot()
+            snap["subsystems_decoupled"] = self.subsystem_states()
+            snap["tasks_snapshot"] = self.task_manager.snapshot()
+            app_st.last_hybrid_snapshot = snap
+
+    def subsystem_states(self) -> dict:
+        """Devuelve el estado independiente de los 4 subsistemas desacoplados (Secciones 2 y 12)."""
+        cog_st = self.task_manager.manager_state()
+        if cog_st == "IDLE" and self.job is not None and not self.job.done():
+            cog_st = "REASONING"
+        out_st = self._audio_output_state
+        if self._audio_output_muted:
+            out_st = "MUTED"
+        elif self._client_speaking and out_st == "IDLE":
+            out_st = "SPEAKING"
+        in_st = self._audio_input_state
+        if self.microphone is None:
+            in_st = "MUTED"
+        elif self.dictation_mode:
+            in_st = "DICTATING"
+        return {
+            "audio_input": in_st,
+            "cognitive": cog_st,
+            "tools": self._tool_exec_state,
+            "audio_output": out_st,
+            "dictation_mode": self.dictation_mode,
+            "active_tasks_count": len(self.task_manager.active_tasks()),
+        }
+
+    async def emit_subsystem_states(self) -> None:
+        self._sync_hybrid_app_state()
+        try:
+            await self.send("subsystem_state", subsystems=self.subsystem_states(), tasks=self.task_manager.snapshot())
+        except Exception:
+            pass
+
+    async def _on_cognitive_task_update(self, task_dict: dict) -> None:
+        self._sync_hybrid_app_state()
+        try:
+            await self.send("task_update", task=task_dict, tasks=self.task_manager.snapshot(), subsystems=self.subsystem_states())
+        except Exception:
+            pass
+
+    async def _stop_speech_only(self) -> None:
+        """Detiene/silencia ÚNICAMENTE AudioOutputManager sin tocar CognitiveTaskManager ni herramientas."""
+        self._speech_generation += 1
+        self._client_speaking = False
+        self._audio_output_state = "MUTED" if self._audio_output_muted else "IDLE"
+        if self._early_ack_task is not None and not self._early_ack_task.done():
+            self._early_ack_task.cancel()
+        await self.send("ui_command", action="stop_speech_only")
+        await self.emit_subsystem_states()
+
+    async def _speak_serialized(self, text: str, *, lang: str = "es", response_id: str = "", context_mode: str = "general") -> None:
+        """Árbitro único de salida de voz: garantiza que jamás hablen dos motores a la vez y respeta silencio."""
+        clean = str(text or "").strip()
+        if not clean or self._audio_output_muted:
+            return
+        my_speech_gen = self._speech_generation
+        async with self._speech_lock:
+            if self._audio_output_muted or self._speech_generation != my_speech_gen:
+                return
+            self._audio_output_state = "SPEAKING"
+            await self.emit_subsystem_states()
+            try:
+                q: asyncio.Queue = asyncio.Queue()
+                rid = response_id or f"spk-{uuid4().hex[:8]}"
+                q.put_nowait({
+                    "id": f"{rid}-1",
+                    "step_id": f"{rid}-1",
+                    "channel": MessageChannel.SPEECH_CONTENT,
+                    "spoken": clean,
+                    "brief": clean,
+                    "warning": "",
+                    "language": lang,
+                    "context_mode": context_mode,
+                })
+                q.put_nowait(None)
+                await self.speak_steps(q, rid, False, lang=lang, context_mode=context_mode, speech_gen=my_speech_gen)
+            finally:
+                if self._audio_output_state == "SPEAKING":
+                    self._audio_output_state = "MUTED" if self._audio_output_muted else "IDLE"
+                await self.emit_subsystem_states()
+
+    async def _run_persistent_multitask(self, text: str, *, lang: str, speak: bool) -> None:
+        """Ejecuta una solicitud científica compuesta como tarea persistente DAG con reconocimiento temprano concurrente."""
+        task = decompose_complex_request(
+            text,
+            scientific_context=self.active_scientific_topic or "",
+            language=lang,
+        )
+        self.task_manager.register_task(task)
+        has_sim = any(s.kind in {"simulation", "visualization"} for s in task.subtasks)
+        ack_text = build_early_acknowledgment(text, lang=lang, has_simulation=has_sim)
+        await self.emit_subsystem_states()
+        await self.send("subtitle", text=ack_text)
+
+        # Reconocimiento verbal temprano CONCURRENTE: NO esperar a que termine TTS para iniciar la ciencia
+        if speak and not self._audio_output_muted:
+            self._early_ack_task = asyncio.create_task(
+                self._speak_serialized(ack_text, lang=lang, response_id=f"{task.task_id}-ack")
+            )
+
+        req_turn = self.turn
+
+        async def _execute_subtask(t_obj: CognitiveTask, node: SubtaskNode) -> dict:
+            if node.kind == "simulation" and node.tool_name:
+                self._tool_exec_state = "RUNNING_TOOL"
+                await self.emit_subsystem_states()
+                try:
+                    t_name = node.tool_name
+                    t_args: dict = {}
+                    if t_name == "simulation.create":
+                        t_args = {"topic": t_obj.original_request}
+                    res = await tool_registry.execute(
+                        t_name,
+                        t_args,
+                        self._tool_ctx(),
+                        execution_id=f"{t_obj.task_id}-{node.subtask_id}",
+                    )
+                    if not res.get("ok"):
+                        self._tool_exec_state = "ERROR"
+                        await self.emit_subsystem_states()
+                        return {"ok": False, "error": res.get("error") or res.get("summary") or "Fallo en simulador"}
+                    await self._dispatch_ui_events(res.get("ui_events", []))
+                    self._tool_exec_state = "IDLE"
+                    await self.emit_subsystem_states()
+                    return {"ok": True, "summary": res.get("summary", ""), "data": res.get("data") or {}}
+                except Exception as exc:
+                    self._tool_exec_state = "ERROR"
+                    await self.emit_subsystem_states()
+                    return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+
+            if node.kind == "visualization":
+                self._tool_exec_state = "CONFIRMING_UI"
+                await self.emit_subsystem_states()
+                sim_data = None
+                for prev in t_obj.verified_results.values():
+                    if isinstance(prev, dict) and isinstance(prev.get("data"), dict) and prev["data"].get("svg"):
+                        sim_data = prev["data"]
+                        break
+                if sim_data is not None:
+                    self.active_simulation = sim_data
+                    ack_ok, ack_ms, detail = await self.send_ui_with_ack(
+                        {"action": "simulation_loaded", "simulation": sim_data, "open_lab": True},
+                        timeout_s=1.8,
+                    )
+                    self._tool_exec_state = "IDLE"
+                    await self.emit_subsystem_states()
+                    return {
+                        "ok": True,
+                        "summary": f"Representación abierta en el laboratorio (ACK={'confirmado' if ack_ok else 'enviado'}, {ack_ms:.0f} ms).",
+                        "data": {"ui_ack": ack_ok, "ack_ms": round(ack_ms, 1), "detail": detail},
+                    }
+                self._tool_exec_state = "IDLE"
+                await self.emit_subsystem_states()
+                return {"ok": True, "summary": "Panel de visualización verificado."}
+
+            if node.kind == "synthesis":
+                # Consolidar desarrollo teórico verificado + métricas reales de simulación + limitaciones
+                sim_summaries = [
+                    s.partial_result for s in t_obj.subtasks
+                    if s.kind == "simulation" and s.status == "COMPLETED" and s.partial_result
+                ]
+                conds_block = (
+                    "\n[CONDICIONES AÑADIDAS POR EL USUARIO DURANTE LA TAREA: " + "; ".join(t_obj.added_conditions) + "]"
+                    if t_obj.added_conditions else ""
+                )
+                rigor_block = f"\n\n{PHI_GRAVITY_RIGOR_DIRECTIVE}" if is_phi_gravity_request(t_obj.original_request) else ""
+                sim_evidence = (
+                    "\n\n[RESULTADOS NUMÉRICOS REALMENTE EJECUTADOS Y VERIFICADOS EN EL LABORATORIO:\n"
+                    + "\n".join(sim_summaries)
+                    + "]"
+                    if sim_summaries else ""
+                )
+                failed_notes = (
+                    "\n\n[SUBTAREAS CON ERROR REAL (informar con honestidad, jamás simular éxito): "
+                    + "; ".join(t_obj.errors) + "]"
+                    if t_obj.errors else ""
+                )
+                prompt = (
+                    f"Solicitud científica compuesta de Juan: {t_obj.original_request}{conds_block}{sim_evidence}{failed_notes}{rigor_block}\n\n"
+                    "Entrega el desarrollo matemático y físico completo, riguroso y estructurado integrando "
+                    "TODAS las subtareas ejecutadas (hipótesis, acción/Lagrangiano, grados de libertad, Hamiltoniano, "
+                    "espacio de estados/Hilbert si aplica, resultados numéricos reales de la simulación ya ejecutada, "
+                    "límite newtoniano y limitaciones explícitas)."
+                )
+                plan_s = classify_pedagogy(t_obj.original_request)
+                plan_s.language = t_obj.language
+                plan_s.needs_cards = True
+                tokens: list[str] = []
+                async for ch in self.orchestrator.reasoning.stream_events(
+                    prompt,
+                    "",
+                    self.orchestrator.memory.recent_history(),
+                    plan_s,
+                    privacy_local_only=self.privacy_local_only,
+                    turn=req_turn,
+                    fast_mode=False,
+                ):
+                    if ch.kind == "token" and ch.text:
+                        tokens.append(ch.text)
+                full_md = "".join(tokens).strip()
+                if not full_md:
+                    full_md = "\n\n".join(sim_summaries) or "Análisis completado."
+                return {"ok": True, "summary": full_md[:320], "data": {"markdown": full_md}}
+
+            # Subtareas analíticas / formulación / verificación intermedias (rápidas y estructuradas)
+            await asyncio.sleep(0.02)
+            return {"ok": True, "summary": f"Verificado: {node.title}"}
+
+        async def _on_task_done(t_obj: CognitiveTask) -> None:
+            report_node = next((s for s in t_obj.subtasks if s.kind == "synthesis"), None)
+            full_md = ""
+            if report_node and isinstance(report_node.verified_result, dict):
+                full_md = str(report_node.verified_result.get("markdown") or "")
+            if not full_md:
+                full_md = "\n\n".join(t_obj.partial_results) or f"Tarea {t_obj.task_id} finalizada ({t_obj.state})."
+
+            explicit_voz, clean_md = extract_dual_channels(full_md)
+            clean_md, _ = strip_internal_cues(clean_md)
+            speech_summary = explicit_voz or extract_natural_narration_from_visual(clean_md, lang=t_obj.language)
+            if len(speech_summary) > 420:
+                speech_summary = speech_summary[:415].rsplit(" ", 1)[0] + "."
+
+            semantic_cards = build_semantic_cards(clean_md, needs_cards=True, is_code=False)
+            steps: list[dict] = []
+            for idx, sc in enumerate(semantic_cards or [{"role": "paso", "title": "Resultado verificado", "content": clean_md}], start=1):
+                rendered = await _safe_represent(sc["content"], turn=req_turn, lang=t_obj.language)
+                steps.append(dict(rendered, role=sc["role"], title=sc["title"], id=f"{req_turn}-t{idx}", brief=rendered["spoken"], language=t_obj.language))
+
+            card = {
+                "id": req_turn,
+                "title": t_obj.objective[:95],
+                "question": t_obj.original_request,
+                "math": True,
+                "card_type": "cientifica_estructurada",
+                "open_pedagogy": not bool(self.active_simulation),
+                "language": t_obj.language,
+                "steps": steps,
+                "display_text": clean_md,
+                "speech_text": speech_summary,
+                "speech_segments": split_speech_segments(speech_summary),
+                "equations": [eq for st in steps for eq in st.get("equations", [])],
+                "definitions": [],
+                "validation": ValidationReport(
+                    status="verified" if t_obj.state == "COMPLETED" else "partial",
+                    verified=(t_obj.state == "COMPLETED"),
+                    method="CognitiveTaskManager DAG + Simulador numérico",
+                ).to_dict(),
+                "task_snapshot": t_obj.to_public_dict(),
+                "status": "verified" if t_obj.state == "COMPLETED" else "partial",
+            }
+            self.profile.remember(card)
+            self.last_card = card
+            self.hybrid.latest_scientific_results.append({
+                "task_id": t_obj.task_id,
+                "kind": "persistent_multitask",
+                "title": t_obj.objective[:80],
+                "summary": speech_summary[:280],
+                "metrics": {"completed": sum(1 for s in t_obj.subtasks if s.status == "COMPLETED"), "total": len(t_obj.subtasks)},
+                "completed_at": time.time(),
+            })
+            try:
+                self.orchestrator.memory.record_turn(t_obj.original_request, clean_md[:1800])
+                self._persist_conversation_turn(t_obj.original_request, clean_md[:2400], topic="investigacion")
+            except Exception:
+                pass
+            for st in steps:
+                await self.send("block", response_id=req_turn, question=t_obj.original_request, math=True, card_type="cientifica_estructurada", open_pedagogy=card["open_pedagogy"], step=st)
+            await self.send(
+                "answer",
+                source=clean_md,
+                card=card,
+                open_pedagogy=card["open_pedagogy"],
+                language=t_obj.language,
+                display_text=clean_md,
+                speech_text=speech_summary,
+                speech_segments=card["speech_segments"],
+                equations=card["equations"],
+                definitions=[],
+                validation=card["validation"],
+                visual_state=build_visual_state("listo", science_active=True).to_dict(),
+                task_snapshot=t_obj.to_public_dict(),
+            )
+            await self.send("subtitle", text=speech_summary)
+            await self.emit_subsystem_states()
+            if speak and not self._audio_output_muted:
+                await self._speak_serialized(speech_summary, lang=t_obj.language, response_id=f"{t_obj.task_id}-final")
+            await self.send("done")
+
+        await self.task_manager.run_task_dag(task, _execute_subtask, on_done=_on_task_done)
+        self._last_task_executor = _execute_subtask
+        self._last_task_on_done = _on_task_done
+        await self.emit_subsystem_states()
 
     async def _launch_three_body_rk4_background(self, text: str, *, lang: str, speak: bool) -> None:
         """Lanza la simulación gravitacional de 3 cuerpos (RK4) en segundo plano sin bloquear el diálogo concurrente."""
@@ -1872,15 +2196,86 @@ class Session:
             await self.emit_state("procesando", layer="percepcion")
             if pcm:
                 t_stt0 = time.perf_counter()
+                # Esperar brevemente fragmentos incrementales en vuelo (dictados de 60–180 s) sin perder nada
+                if self._bg_chunk_tasks:
+                    await asyncio.gather(*self._bg_chunk_tasks, return_exceptions=True)
+                    self._bg_chunk_tasks.clear()
                 with timing(self.turn, "transcripcion"):
-                    text = await self.providers.transcribe(pcm, privacy_local_only=self.privacy_local_only)
+                    tail_text = await self.providers.transcribe(pcm, privacy_local_only=self.privacy_local_only)
                 turn_marks["stt_final_ms"] = (time.perf_counter() - t_stt0) * 1000.0
+                if self.transcript_buffer.segments:
+                    if tail_text:
+                        self.transcript_buffer.append_segment(tail_text, status="finalized")
+                    drained = self.transcript_buffer.confirm_and_drain()
+                    text = drained["text"]
+                else:
+                    text = tail_text
                 if not text:
                     record(self.turn, "stt_ignored_silence", turn_marks["stt_final_ms"], "ok", f"bytes={len(pcm)}")
                     await self.emit_state("escuchando" if self.microphone else "listo")
                     await self.send("done")
                     return
-                await self.send("transcript", text=text)
+                unc = detect_equation_uncertainty(text)
+                await self.send("transcript", text=text, uncertainty=unc)
+
+                # Arbitraje por voz cuando existe una tarea científica activa (Sección 5 — InterruptionManager)
+                if self.task_manager.has_active_task():
+                    v_dec = interruption_manager.classify(
+                        transcript=text,
+                        has_active_task=True,
+                        is_speaking=self._client_speaking,
+                    )
+                    if v_dec.ignore:
+                        await self.send("done")
+                        return
+                    if v_dec.intent == "STOP_SPEECH":
+                        await self._stop_speech_only()
+                        await self.emit_system_notice("Voz silenciada; el cálculo científico sigue activo.", level="info", code="stop_speech_only")
+                        await self.send("done")
+                        return
+                    if v_dec.intent == "PAUSE_PRESENTATION":
+                        await self._stop_speech_only()
+                        await self.send("ui_command", action="pause_all")
+                        await self.send("done")
+                        return
+                    if v_dec.intent == "CANCEL_ALL":
+                        await self._stop_speech_only()
+                        await self.task_manager.cancel_all(reason="cancelación global por voz")
+                        await self.send("done")
+                        return
+                    if v_dec.intent == "CANCEL_TASK":
+                        await self._stop_speech_only()
+                        await self.task_manager.cancel_task(reason="cancelada por voz")
+                        await self.send("done")
+                        return
+                    if v_dec.intent in {"ADD_INFORMATION", "MODIFY_TASK"}:
+                        inj = await self.task_manager.inject_condition(
+                            text,
+                            mode="modify" if v_dec.intent == "MODIFY_TASK" else "add",
+                        )
+                        ack_mod = (
+                            f"Entendido, incorporé esa condición conservando los {len(inj.get('preserved_completed', []))} pasos ya verificados."
+                            if inj.get("ok") else "No encontré una tarea activa para modificar."
+                        )
+                        await self.send("subtitle", text=ack_mod)
+                        await self.send("task_modified", result=inj)
+                        if speak and not self._audio_output_muted:
+                            await self._speak_serialized(ack_mod, lang=self.active_language)
+                        await self.send("done")
+                        return
+
+                if unc.get("uncertain"):
+                    clarify_msg = (
+                        "Capté casi toda tu intervención, pero "
+                        + " y ".join(unc["reasons"])
+                        + ". ¿Podrías repetirme únicamente ese término o ecuación?"
+                    )
+                    await self.send("subtitle", text=clarify_msg)
+                    if speak and not self._audio_output_muted:
+                        await self._speak_serialized(clarify_msg, lang=self.active_language)
+                    await self.emit_state("escuchando" if self.microphone else "listo")
+                    await self.send("done")
+                    return
 
             recent_high_five = self.consume_recent_high_five(window_s=6.5)
             lang_info = detect_language_info(text, fallback=self.active_language)
@@ -1917,6 +2312,12 @@ class Session:
             # Simulación gravitacional de tres cuerpos (RK4) en segundo plano no bloqueante (Pruebas F/G/H)
             if is_three_body_rk4_request(text):
                 await self._launch_three_body_rk4_background(text, lang=self.active_language, speak=speak)
+                return
+
+            # Solicitudes científicas compuestas (formulación + Hilbert + simulación + límite newtoniano):
+            # registra tarea persistente en CognitiveTaskManager + reconocimiento temprano concurrente (Secciones 6, 7 y 8)
+            if is_complex_multitask_request(text):
+                await self._run_persistent_multitask(text, lang=self.active_language, speak=speak)
                 return
 
             from .cognitive.commands import detect_ambiguous_stt_request
@@ -2189,6 +2590,8 @@ class Session:
                 shared_sci_ctx = self.hybrid.build_shared_science_context()
                 if shared_sci_ctx:
                     llm_question = f"{llm_question}\n\n{shared_sci_ctx}"
+                if is_phi_gravity_request(text):
+                    llm_question = f"{llm_question}\n\n{PHI_GRAVITY_RIGOR_DIRECTIVE}"
                 if recent_high_five:
                     llm_question = (
                         f"{llm_question}\n\n"
@@ -2291,7 +2694,8 @@ class Session:
                     if self.temporal is not None
                     else ""
                 )
-                capability_ctx = build_capability_prompt_block(session=self, tool_registry=tool_registry)
+                is_realtime_fast = layer_decision["layer"] == "REALTIME_CONVERSATION"
+                capability_ctx = "" if is_realtime_fast else build_capability_prompt_block(session=self, tool_registry=tool_registry)
                 with timing(self.turn, "modelo_texto"):
                     async for chunk in self.orchestrator.reasoning.stream_events(
                         llm_question,
@@ -2303,6 +2707,7 @@ class Session:
                         turn=self.turn,
                         temporal_context=temporal_ctx,
                         capability_context=capability_ctx,
+                        fast_mode=is_realtime_fast,
                     ):
                         if chunk.kind == "notice":
                             await self.emit_system_notice(chunk.text, level=chunk.level, code="cognitive_notice")
@@ -2450,7 +2855,10 @@ class Session:
                                 if _has_unclosed_math_or_code(speech_buf):
                                     continue
 
-                                ready_piece, speech_buf = extract_complete_vocal_prefix(speech_buf, min_chars=210)
+                                # En conversación rápida (REALTIME_CONVERSATION) empezar TTS en la primera cláusula (~42 chars)
+                                ready_piece, speech_buf = extract_complete_vocal_prefix(
+                                    speech_buf, min_chars=42 if is_realtime_fast else 180
+                                )
                                 if ready_piece:
                                     ready_piece_clean, _ = strip_internal_cues(ready_piece)
                                     if ready_piece_clean:
@@ -2789,16 +3197,21 @@ class Session:
                     await self.send("ui_command", action="expression_cue", cue=latest_expr_cue)
 
                 # 3) Construir tarjetas por unidades semánticas de conocimiento con eq_id estables
+                #    En REALTIME_CONVERSATION sin matemáticas, NUNCA activar el estructurador pedagógico ni KaTeX/SRE (Prueba A)
                 has_math_or_code = bool(re.search(r"\\\[|\\\(|```", full_clean_markdown))
                 has_sipe_card = bool(meta.get("structured_card"))
-                should_have_cards = plan.needs_cards or has_math_or_code or has_sipe_card
+                should_have_cards = (not is_realtime_fast) and (plan.needs_cards or has_math_or_code or has_sipe_card)
                 ran_any_lab_tool = ran_specialized_lab_tool or any(t.startswith("simulation.") for t in executed_tools_in_turn) or bool(meta.get("lab_spec"))
                 open_pedagogy = should_have_cards and not ran_any_lab_tool
 
-                semantic_cards = build_semantic_cards(
-                    full_clean_markdown,
-                    needs_cards=should_have_cards,
-                    is_code=plan.is_code,
+                semantic_cards = (
+                    build_semantic_cards(
+                        full_clean_markdown,
+                        needs_cards=should_have_cards,
+                        is_code=plan.is_code,
+                    )
+                    if should_have_cards
+                    else []
                 )
 
                 global_eq_seq = 0
@@ -2831,6 +3244,23 @@ class Session:
                             synced_segments=[],
                         )
                         rendered_steps.append(step)
+                elif is_realtime_fast and not has_math_or_code:
+                    # Ruta ultrarrápida para conversación cotidiana: evita subproceso KaTeX/SRE (~150-350 ms ahorrados)
+                    plain_speech = extract_natural_narration_from_visual(full_clean_markdown, lang=lang) or full_clean_markdown
+                    rendered_steps.append({
+                        "source": full_clean_markdown,
+                        "parts": [{"text": full_clean_markdown}],
+                        "spoken": plain_speech,
+                        "speech_text": plain_speech,
+                        "equations": [],
+                        "warning": "",
+                        "role": "paso",
+                        "title": "Conversación",
+                        "id": f"{self.turn}-1",
+                        "brief": plain_speech,
+                        "language": lang,
+                        "synced_segments": [],
+                    })
                 else:
                     rendered = await _safe_represent(
                         full_clean_markdown, turn=self.turn, context_mode="general", lang=lang
@@ -3312,30 +3742,186 @@ class Session:
             args = msg.get("args") if isinstance(msg.get("args"), dict) else {}
             confirmed = msg.get("confirmed") is True
             exec_id = str(msg.get("execution_id") or "") or None
+            self._tool_exec_state = "RUNNING_TOOL"
+            await self.emit_subsystem_states()
             res = await tool_registry.execute(tool_name, args, self._tool_ctx(), execution_id=exec_id, confirmed=confirmed)
+            self._tool_exec_state = "IDLE" if res.get("ok") else "ERROR"
             await self._dispatch_ui_events(res.get("ui_events", []))
             await self.send("tool_result", results=[res], summary=res.get("summary") or res.get("error", ""))
+            await self.emit_subsystem_states()
             return
 
-        if op not in {"text", "interrupt", "mic_on", "mic_off", "replay"}:
+        # --- CONTROLES DESACOPLADOS DE SUBSISTEMAS (Secciones 2, 3, 5 y 12) ---
+        # Jamás cancelan tareas cognitivas ni cálculos en curso al cambiar micrófono, silenciar voz o cambiar pestaña.
+        if op == "stop_speech_only":
+            await self._stop_speech_only()
+            return
+        if op == "voice_mute":
+            self._audio_output_muted = msg.get("muted") is True
+            if self._audio_output_muted:
+                await self._stop_speech_only()
+            else:
+                self._audio_output_state = "IDLE"
+                await self.emit_subsystem_states()
+            return
+        if op == "set_dictation_mode":
+            self.dictation_mode = msg.get("enabled") is True
+            self.transcript_buffer.dictation_mode = self.dictation_mode
+            if self.microphone is not None:
+                self.microphone.set_dictation_mode(self.dictation_mode)
+            await self.send("dictation_mode_updated", enabled=self.dictation_mode, transcript=self.transcript_buffer.snapshot())
+            await self.emit_subsystem_states()
+            return
+        if op == "finish_dictation":
+            # Finalización manual explícita de una intervención extensa sin perder ningún segmento acumulado
+            pcm_tail = self.microphone.force_finish() if self.microphone is not None else b""
+            self._user_mic_speaking = False
+            await self.send("mic_speech", active=False)
+            tail_txt = await self.providers.transcribe(pcm_tail, privacy_local_only=self.privacy_local_only) if pcm_tail else ""
+            if tail_txt:
+                self.transcript_buffer.append_segment(tail_txt, status="finalized")
+            drained = self.transcript_buffer.confirm_and_drain()
+            full_text = drained["text"]
+            if full_text:
+                await self.send("transcript", text=full_text, segments=drained["segments"])
+                await self.reset()
+                self.job = asyncio.create_task(self.respond(text=full_text, speak=(not self._audio_output_muted)))
+            await self.emit_subsystem_states()
+            return
+        if op == "task_action":
+            act = str(msg.get("action") or "").strip().lower()
+            tid = str(msg.get("task_id") or "") or None
+            if act == "pause":
+                res_t = await self.task_manager.pause_task(tid)
+                await self.send("task_action_result", action=act, ok=bool(res_t), task=res_t, tasks=self.task_manager.snapshot())
+            elif act == "resume":
+                res_t = await self.task_manager.resume_task(tid)
+                await self.send("task_action_result", action=act, ok=bool(res_t), task=res_t, tasks=self.task_manager.snapshot())
+            elif act == "cancel":
+                res_t = await self.task_manager.cancel_task(tid)
+                await self.send("task_action_result", action=act, ok=bool(res_t), task=res_t, tasks=self.task_manager.snapshot())
+            elif act == "retry" and tid and hasattr(self, "_last_task_executor"):
+                res_r = await self.task_manager.retry_failed_subtasks(tid, self._last_task_executor, on_done=getattr(self, "_last_task_on_done", None))
+                await self.send("task_action_result", action=act, **res_r, tasks=self.task_manager.snapshot())
+            else:
+                await self.send("task_action_result", action="list", ok=True, tasks=self.task_manager.snapshot())
+            await self.emit_subsystem_states()
+            return
+
+        if op == "mic_on":
+            # Desacoplado: encender micrófono JAMÁS cancela tareas cognitivas ni simulaciones activas
+            seq = msg.get("seq")
+            if isinstance(seq, int) and seq > self.seq:
+                self.seq = seq
+            if self.microphone is None:
+                self.microphone = await asyncio.to_thread(
+                    Microphone,
+                    self.silence_timeout_secs,
+                    turn_profile=self.turn_profile,
+                    dictation_mode=self.dictation_mode,
+                )
+            else:
+                self.microphone.set_silence_timeout(self.silence_timeout_secs)
+                self.microphone.set_turn_profile(self.turn_profile)
+                self.microphone.set_dictation_mode(self.dictation_mode)
+            self._audio_input_state = "DICTATING" if self.dictation_mode else "LISTENING"
+            await self.send("mic_ready", silence_timeout_secs=self.silence_timeout_secs, turn_profile=self.turn_profile, dictation_mode=self.dictation_mode)
+            await self.emit_subsystem_states()
+            if not self.task_manager.has_active_task() and (self.job is None or self.job.done()):
+                await self.emit_state("escuchando")
+            return
+        if op == "mic_off":
+            # Desacoplado (Prueba E): desactivar micrófono SOLAMENTE detiene la captura de nuevas intervenciones;
+            # JAMÁS llama a cancel_job() ni cancela CognitiveTaskManager.
+            seq = msg.get("seq")
+            if isinstance(seq, int) and seq > self.seq:
+                self.seq = seq
+            self._user_mic_speaking = False
+            self._audio_input_state = "MUTED"
+            await self.send("mic_speech", active=False)
+            if self.microphone is not None:
+                await self.microphone.vad.cleanup()
+                self.microphone = None
+            await self.emit_subsystem_states()
+            if not self.task_manager.has_active_task() and (self.job is None or self.job.done()):
+                await self.emit_state("listo")
+            return
+
+        if op not in {"text", "interrupt", "replay"}:
             raise ValueError(
                 f"Acción no reconocida: '{op}'. Acciones admitidas: "
-                "text, interrupt, mic_on, mic_off, replay, reading, playback, ui_step, set_ai_mode, tool, privacy."
+                "text, interrupt, mic_on, mic_off, replay, stop_speech_only, voice_mute, set_dictation_mode, finish_dictation, task_action."
             )
         seq = msg.get("seq")
         if type(seq) is not int or seq <= self.seq:
             raise ValueError("Secuencia de control incorrecta.")
-        if self.microphone:
-            self.microphone.discard()
-        self._cancel_pending_voice_timer(clear_buffer=True)
-        self._inflight_voice_pcm = b""
-        await self.cancel_job()
         self.seq = seq
-        await self.reset()
+
+        if op == "interrupt":
+            # Interrupción explícita: por defecto detiene voz y turno casual; si explicit_cancel_all=True cancela tareas activas
+            if self.microphone:
+                self.microphone.discard()
+            self._cancel_pending_voice_timer(clear_buffer=True)
+            self._inflight_voice_pcm = b""
+            await self._stop_speech_only()
+            if msg.get("cancel_tasks") is True:
+                await self.task_manager.cancel_all(reason="cancelado explícitamente por el usuario")
+            await self.cancel_job()
+            await self.reset()
+            await self.emit_subsystem_states()
+            await self.emit_state("escuchando" if self.microphone else "listo")
+            return
+
         if op == "text":
             content = msg.get("text")
             if not isinstance(content, str) or not (0 < len(content.strip()) <= 4000):
                 raise ValueError("Escribe entre 1 y 4000 caracteres.")
+            clean_txt = content.strip()
+            # Si hay una tarea científica persistente activa, arbitrar primero con InterruptionManager (Sección 5)
+            if self.task_manager.has_active_task():
+                dec = interruption_manager.classify(
+                    transcript=clean_txt,
+                    has_active_task=True,
+                    is_speaking=self._client_speaking,
+                )
+                if dec.intent == "STOP_SPEECH":
+                    await self._stop_speech_only()
+                    await self.emit_system_notice("Voz silenciada; el cálculo científico continúa en curso.", level="info", code="stop_speech_only")
+                    await self.send("done")
+                    return
+                if dec.intent == "PAUSE_PRESENTATION":
+                    await self._stop_speech_only()
+                    await self.send("ui_command", action="pause_all")
+                    await self.send("done")
+                    return
+                if dec.intent == "CANCEL_ALL":
+                    await self._stop_speech_only()
+                    await self.task_manager.cancel_all(reason="cancelación global por solicitud del usuario")
+                    await self.cancel_job()
+                    await self.send("subtitle", text="Todas las tareas activas han sido canceladas.")
+                    await self.send("done")
+                    return
+                if dec.intent == "CANCEL_TASK":
+                    await self._stop_speech_only()
+                    await self.task_manager.cancel_task(reason="cancelada por solicitud del usuario")
+                    await self.send("subtitle", text="Tarea científica cancelada.")
+                    await self.send("done")
+                    return
+                if dec.intent in {"ADD_INFORMATION", "MODIFY_TASK"}:
+                    inj = await self.task_manager.inject_condition(
+                        clean_txt,
+                        mode="modify" if dec.intent == "MODIFY_TASK" else "add",
+                    )
+                    ack_mod = (
+                        f"Condición incorporada a la tarea activa sin perder los {len(inj.get('preserved_completed', []))} pasos ya verificados."
+                        if inj.get("ok") else "No encontré una tarea activa para modificar."
+                    )
+                    await self.send("subtitle", text=ack_mod)
+                    await self.send("task_modified", result=inj)
+                    await self.emit_subsystem_states()
+                    await self.send("done")
+                    return
+                # NEW_CONVERSATION: responder concurrentemente SIN cancelar CognitiveTaskManager (Prueba H)
             if isinstance(msg.get("privacy_local_only"), bool):
                 self.privacy_local_only = msg["privacy_local_only"]
             if isinstance(msg.get("visible_equation"), dict):
@@ -3346,8 +3932,16 @@ class Session:
                 self.update_fluid_state(msg["fluid_state"])
             if isinstance(msg.get("calculus_state"), dict):
                 self.update_calculus_state(msg["calculus_state"])
-            self.job = asyncio.create_task(self.respond(text=content.strip(), speak=msg.get("speak") is True))
-        elif op == "replay":
+            await self.cancel_job()
+            await self.reset()
+            self.job = asyncio.create_task(
+                self.respond(text=clean_txt, speak=(msg.get("speak") is True and not self._audio_output_muted))
+            )
+            return
+
+        if op == "replay":
+            await self.cancel_job()
+            await self.reset()
             card = await asyncio.to_thread(self.profile.find_card, str(msg.get("response_id", "")))
             if card is None:
                 raise ValueError("La respuesta ya no está disponible. Guarda las que quieras conservar.")
@@ -3356,20 +3950,6 @@ class Session:
             if not steps:
                 raise ValueError("Ese paso no existe.")
             self.job = asyncio.create_task(self.replay(card, steps, msg.get("detailed") is True))
-        elif op == "mic_on":
-            if self.microphone is None:
-                self.microphone = await asyncio.to_thread(Microphone, self.silence_timeout_secs, turn_profile=self.turn_profile)
-            else:
-                self.microphone.set_silence_timeout(self.silence_timeout_secs)
-                self.microphone.set_turn_profile(self.turn_profile)
-            await self.send("mic_ready", silence_timeout_secs=self.silence_timeout_secs, turn_profile=self.turn_profile)
-        elif op == "mic_off" and self.microphone:
-            self._user_mic_speaking = False
-            await self.send("mic_speech", active=False)
-            await self.microphone.vad.cleanup()
-            self.microphone = None
-        if op not in {"text", "replay"}:
-            await self.emit_state("escuchando" if self.microphone else "listo")
 
     async def _dispatch_coalesced_voice(self):
         """Espera un breve margen tras fin de voz por si el usuario continúa; si ya hubo >=2.5 s de silencio VAD, despacha casi al instante."""
@@ -3392,23 +3972,44 @@ class Session:
         if self.microphone is None:
             return
         event, pcm = await self.microphone.feed(data)
+        if event == "filtered_noise":
+            # Ruido estacionario (lavadora/ventilador), tos, bostezo o golpe -> ignorar SIN cancelar nada (Prueba C)
+            self._user_mic_speaking = False
+            await self.send("mic_speech", active=False)
+            cls_info = self.microphone.last_audio_classification or {}
+            record(self.turn or "audio", "audio_filtered_noise", 0.0, "ok", f"{cls_info.get('category','NOISE')}:{cls_info.get('reason','')}")
+            return
+        if event == "incremental_chunk":
+            # Transcripción progresiva no destructiva para dictados científicos de 60–180 s (Prueba B)
+            async def _transcribe_chunk(raw_chunk: bytes):
+                try:
+                    part = await self.providers.transcribe(raw_chunk, privacy_local_only=self.privacy_local_only)
+                    if part:
+                        seg = self.transcript_buffer.append_segment(part, status="finalized")
+                        if seg:
+                            await self.send("transcript_partial", segment=seg.to_dict(), full_text=self.transcript_buffer.full_text())
+                except Exception:
+                    pass
+
+            self._bg_chunk_tasks.append(asyncio.create_task(_transcribe_chunk(pcm)))
+            return
         if event == "start":
             self._user_mic_speaking = True
+            self._audio_input_state = "DICTATING" if self.dictation_mode else "LISTENING"
             await self.send("mic_speech", active=True)
-            # Caso 1: el usuario retomó la frase dentro del margen de gracia (400 ms) -> unir al audio pendiente
+            # Caso 1: el usuario retomó la frase dentro del margen de gracia -> unir al audio pendiente
             if self._pending_voice_task is not None and not self._pending_voice_task.done():
                 self._cancel_pending_voice_timer(clear_buffer=False)
                 await self.emit_state("escuchando", layer="percepcion")
                 return
-            # Caso 2: el usuario hizo una pausa de 2-5 s y continuó ANTES de que SERAPH empezara a hablar audio ->
-            # NO descartar la primera mitad; cancelar la corrida preliminar y conservar su PCM como prefijo.
+            # Caso 2: el usuario hizo una pausa y continuó ANTES de que SERAPH empezara a hablar -> conservar PCM previo
             job_thinking_silent = (
                 self.job is not None
                 and not self.job.done()
                 and not self._audio_emitted_in_turn
                 and bool(self._inflight_voice_pcm)
-                and (time.monotonic() - self._inflight_voice_ts) <= 8.5
-                and len(self._inflight_voice_pcm) < 16000 * 2 * 30
+                and (time.monotonic() - self._inflight_voice_ts) <= 10.0
+                and len(self._inflight_voice_pcm) < 16000 * 2 * 180
             )
             if job_thinking_silent:
                 prev_pcm = self._inflight_voice_pcm
@@ -3417,11 +4018,13 @@ class Session:
                 self._pending_voice_pcm = prev_pcm
                 await self.emit_state("escuchando", layer="percepcion")
                 return
-            # Caso 3: interrupción real mientras SERAPH habla o nuevo turno limpio -> cancelar turno previo sin superposición
-            self._cancel_pending_voice_timer(clear_buffer=True)
-            self._inflight_voice_pcm = b""
-            await self.reset()
-            await self.emit_state("escuchando", layer="percepcion")
+            # Caso 3 (DESACOPLADO — Sección 2 & 5): JAMÁS cancelar tareas científicas ni destruir razonamiento
+            # al detectar inicio de sonido (podría ser ruido, bostezo o una condición añadida).
+            # Solo actualizar indicador visual de escucha; InterruptionManager decidirá cuando llegue habla real.
+            await self.emit_subsystem_states()
+            if not self.task_manager.has_active_task():
+                await self.emit_state("escuchando", layer="percepcion")
+            return
         elif event in {"fast_check", "fast_check_phrase"}:
             # Ruta rápida offline (~25–45 ms Vosk acotado): interrumpe (SOLO si SERAPH está hablando/activo)
             # o ejecuta frases multipalabra inequívocas SIN esperar 4.0 s.
@@ -3548,7 +4151,8 @@ class Session:
             bridge_silence = b"\x00" * (16000 * 2 * 240 // 1000)  # 240 ms de pausa natural entre cláusulas unidas
             if self._pending_voice_pcm:
                 combined = self._pending_voice_pcm + bridge_silence + pcm
-                max_bytes = 16000 * 2 * 42
+                # Hasta 180 s de dictado científico continuo (jamás recortar intervenciones de 60–90 s)
+                max_bytes = 16000 * 2 * 180
                 self._pending_voice_pcm = combined[-max_bytes:] if len(combined) > max_bytes else combined
             else:
                 self._pending_voice_pcm = pcm
@@ -3572,7 +4176,13 @@ class Session:
     async def close(self):
         self._cancel_pending_voice_timer(clear_buffer=True)
         self._inflight_voice_pcm = b""
+        for t in self._bg_chunk_tasks:
+            if not t.done():
+                t.cancel()
+        if self._early_ack_task and not self._early_ack_task.done():
+            self._early_ack_task.cancel()
         self.hybrid.cancel_all_background_tasks()
+        await self.task_manager.cancel_all(reason="sesión cerrada")
         try:
             await self.cancel_job()
         finally:

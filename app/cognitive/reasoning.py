@@ -61,6 +61,7 @@ class ReasoningEngine:
         turn: str = "",
         temporal_context: str = "",
         capability_context: str = "",
+        fast_mode: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         system_prompt = self.build_system_prompt(
             question,
@@ -92,6 +93,7 @@ class ReasoningEngine:
             privacy_local_only=privacy_local_only,
             turn=turn,
             profile=self.profile,
+            fast_mode=fast_mode,
         ):
             yield chunk
 

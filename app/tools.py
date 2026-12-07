@@ -751,6 +751,34 @@ class ToolRegistry:
                 ],
             }
 
+        async def physics_phi_gravity(args, ctx):
+            session = ctx.get("session")
+            params = {}
+            for k in ("alpha", "lambda_scale", "gm"):
+                if args.get(k) is not None:
+                    params[k] = float(args[k])
+            if args.get("simulate_error") is True:
+                raise RuntimeError("Fallo controlado de prueba en el simulador de perturbaciones.")
+            spec = await asyncio.to_thread(create_simulation, "phi_gravity_perturbation", params)
+            _set_active_sim(session, spec)
+            if session is not None and hasattr(session, "hybrid"):
+                session.hybrid.latest_scientific_results.append({
+                    "task_id": f"tool-{uuid4().hex[:8]}",
+                    "kind": "phi_gravity_perturbation",
+                    "title": spec.get("title", "Campo Phi y límite newtoniano"),
+                    "summary": spec.get("summary", ""),
+                    "metrics": spec.get("metrics") or {},
+                    "completed_at": time.time(),
+                })
+            return {
+                "summary": str(spec.get("summary") or "Simulación de campo escalar φ y límite newtoniano completada."),
+                "data": spec,
+                "ui_events": [
+                    {"action": "simulation_loaded", "simulation": spec, "open_lab": True},
+                    {"action": "mode", "mode": "lab"},
+                ],
+            }
+
         # ---------- INTERFAZ, ANIMACIÓN, AUDIO Y SISTEMA ----------
         async def ui_set_mode(args, ctx):
             mode = str(args.get("mode") or "entity")
@@ -2669,6 +2697,21 @@ class ToolRegistry:
                     },
                 },
                 physics_three_body_rk4,
+            ),
+
+            ToolSpec(
+                "physics.simulate_phi_gravity",
+                "Ejecuta una simulación numérica verificada del potencial gravitacional efectivo escalar-tensorial (campo φ tipo Yukawa vs límite newtoniano) y la evolución RK4 de perturbaciones δφ_k(t), abriendo el laboratorio con la gráfica.",
+                "reversible",
+                {
+                    "type": "object",
+                    "properties": {
+                        "alpha": {"type": "number", "description": "Intensidad del acoplamiento escalar α (0.0–1.5)."},
+                        "lambda_scale": {"type": "number", "description": "Longitud de alcance λ = 1/m_eff (0.25–10.0)."},
+                        "gm": {"type": "number", "description": "Parámetro gravitacional GM (0.2–5.0)."},
+                    },
+                },
+                physics_phi_gravity,
             ),
 
             ToolSpec("interface.navigate", "Navega a un modo o panel (entity, pedagogy, lab, memory, camera, settings).", "reversible",

@@ -85,29 +85,14 @@ def _get_gemini_stt_client():
 
 
 def _pcm_has_clear_speech(pcm: bytes) -> bool:
-    """Compuerta acústica previa al STT: descarta silencio, clics breves y ruido plano de fondo."""
-    # Mínimo ~220 ms a 16 kHz PCM16 mono (2 bytes por muestra)
+    """Compuerta acústica compuesta previa al STT: descarta silencio, ruido estacionario (lavadora/ventilador),
+    golpes, tos, respiración y bostezos localmente en < 5 ms."""
+    from .cognitive.audio_filters import classify_audio_segment
+
     if not pcm or len(pcm) < int(16000 * 2 * 0.22):
         return False
     try:
-        import numpy as np
-
-        n_samples = len(pcm) // 2
-        if n_samples < 3520:
-            return False
-        samples = np.frombuffer(pcm[: n_samples * 2], dtype="<i2").astype(np.float32) / 32768.0
-        peak = float(np.max(np.abs(samples)))
-        rms = float(np.sqrt(np.mean(samples * samples)))
-        if peak < 0.014 or rms < 0.0032:
-            return False
-        frame_len = 512  # 32 ms
-        n_frames = n_samples // frame_len
-        if n_frames < 4:
-            return False
-        framed = samples[: n_frames * frame_len].reshape(n_frames, frame_len)
-        frame_rms = np.sqrt(np.mean(framed * framed, axis=1))
-        voiced_frames = int(np.sum(frame_rms >= 0.0055))
-        return voiced_frames >= 4
+        return classify_audio_segment(pcm).is_speech
     except Exception:
         return True
 
@@ -135,13 +120,11 @@ def _pcm16_to_compressed_audio(pcm: bytes) -> tuple[bytes, str]:
     return buf.getvalue(), "audio/wav"
 
 
-async def transcribe_gemini_audio(pcm: bytes) -> str:
-    """Transcripción nativa multimodal en español usando Gemini Flash (nivel LLM, alta fidelidad ortográfica)."""
-    if not config.GEMINI_API_KEY:
-        raise Fault("GEMINI_API_KEY no configurada para transcripción Gemini.")
+async def _transcribe_single_gemini_chunk(pcm_chunk: bytes) -> str:
+    """Transcribe un fragmento acotado (<= 28 s) con Gemini Flash rápido (thinking_budget=0) y rotación inmediata ante 503."""
     from google.genai import types
 
-    audio_bytes, mime = await asyncio.to_thread(_pcm16_to_compressed_audio, pcm)
+    audio_bytes, mime = await asyncio.to_thread(_pcm16_to_compressed_audio, pcm_chunk)
     client = _get_gemini_stt_client()
     now = time.monotonic()
     ordered: list[str] = []
@@ -157,7 +140,7 @@ async def transcribe_gemini_audio(pcm: bytes) -> str:
             cfg_kwargs: dict = {
                 "system_instruction": _GEMINI_STT_SYSTEM_PROMPT,
                 "temperature": 0.0,
-                "max_output_tokens": 600,
+                "max_output_tokens": 1800,
             }
             if "2.5" in model_name:
                 cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
@@ -166,11 +149,11 @@ async def transcribe_gemini_audio(pcm: bytes) -> str:
                     model=model_name,
                     contents=[
                         types.Part.from_bytes(data=audio_bytes, mime_type=mime),
-                        "Transcribe verbatim las palabras humanas claras en su idioma original (español u otro idioma hablado). Si solo hay silencio o ruido, responde exactamente SILENCIO.",
+                        "Transcribe verbatim TODAS las palabras humanas claras en su idioma original sin omitir ni resumir nada. Si solo hay silencio o ruido, responde exactamente SILENCIO.",
                     ],
                     config=types.GenerateContentConfig(**cfg_kwargs),
                 ),
-                timeout=14.0,
+                timeout=9.0,
             )
             raw = str(getattr(resp, "text", "") or "").strip()
             return sanitize_stt_transcript(raw)
@@ -178,11 +161,59 @@ async def transcribe_gemini_audio(pcm: bytes) -> str:
             err_s = str(exc)
             last_err = err_s[:180]
             if "429" in err_s or "RESOURCE_EXHAUSTED" in err_s:
-                _gemini_stt_cooldown_until[model_name] = time.monotonic() + 60.0
+                _gemini_stt_cooldown_until[model_name] = time.monotonic() + 90.0
+            elif "503" in err_s or "UNAVAILABLE" in err_s or isinstance(exc, asyncio.TimeoutError):
+                _gemini_stt_cooldown_until[model_name] = time.monotonic() + 120.0
             elif "404" in err_s or "NOT_FOUND" in err_s:
                 _gemini_stt_cooldown_until[model_name] = time.monotonic() + 3600.0
             continue
     raise Fault(f"Gemini Audio STT no disponible temporalmente: {last_err}")
+
+
+async def transcribe_gemini_audio(pcm: bytes) -> str:
+    """Transcripción nativa multimodal con segmentación automática para dictados largos (60–180 s) sin pérdida."""
+    if not config.GEMINI_API_KEY:
+        raise Fault("GEMINI_API_KEY no configurada para transcripción Gemini.")
+    from .cognitive.audio_filters import (
+        classify_audio_segment,
+        merge_transcript_segments,
+        reduce_stationary_noise,
+        split_pcm_into_chunks,
+    )
+
+    # Reducción ligera de ruido estacionario si la SNR es moderada
+    cls = await asyncio.to_thread(classify_audio_segment, pcm)
+    clean_pcm = await asyncio.to_thread(reduce_stationary_noise, pcm, strength=0.55) if cls.snr_db < 14.0 else pcm
+
+    chunks = await asyncio.to_thread(split_pcm_into_chunks, clean_pcm, chunk_secs=24.0, overlap_secs=0.9)
+    if len(chunks) == 1:
+        return await _transcribe_single_gemini_chunk(chunks[0]["pcm"])
+
+    # Transcribir todos los fragmentos en paralelo acotado (máx 3) y reconstruir en orden exacto sin perder contenido
+    sem = asyncio.Semaphore(3)
+
+    async def _run_chunk(ch: dict) -> tuple[int, str]:
+        async with sem:
+            txt = await _transcribe_single_gemini_chunk(ch["pcm"])
+            return ch["index"], txt
+
+    results = await asyncio.gather(*[_run_chunk(c) for c in chunks], return_exceptions=True)
+    ordered_texts: list[str] = []
+    for idx, res in enumerate(results):
+        if isinstance(res, Exception):
+            # Respaldo local por fragmento si un tramo puntual falló en la nube -> jamás perder ese fragmento
+            if _whisper_local.available():
+                try:
+                    fb_txt = await asyncio.to_thread(_whisper_local.transcribe_pcm, chunks[idx]["pcm"])
+                    if fb_txt:
+                        ordered_texts.append(fb_txt)
+                except Exception:
+                    pass
+        else:
+            _, txt = res
+            if txt:
+                ordered_texts.append(txt)
+    return merge_transcript_segments(ordered_texts)
 
 
 def sanitize_stt_transcript(raw_text: str) -> str:

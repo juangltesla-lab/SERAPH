@@ -49,7 +49,7 @@ def endpoint(stage: str, default: str, model: str) -> Endpoint:
     if stage == "TTS" and kind in {"google", "piper"}:
         return Endpoint(kind, "", "", "")
     if stage == "STT" and kind in {"gemini", "auto", "whisper", "vosk"}:
-        return Endpoint(kind, "", os.getenv("SERAPH_GEMINI_STT_MODEL", "gemini-3.1-flash-lite").strip() if kind in {"gemini", "auto"} else model, os.getenv("GEMINI_API_KEY", "").strip() if kind in {"gemini", "auto"} else "")
+        return Endpoint(kind, "", os.getenv("SERAPH_GEMINI_STT_MODEL", "gemini-2.5-flash").strip() if kind in {"gemini", "auto"} else model, os.getenv("GEMINI_API_KEY", "").strip() if kind in {"gemini", "auto"} else "")
     if stage == "TTS" and kind == "fish":
         key = (os.getenv("FISH_API_KEY") or os.getenv("FISH_AUDIO_API_KEY") or "").strip()
         if not key and os.name == "nt":
@@ -76,7 +76,7 @@ VISION = endpoint("VISION", "local", "gpt-4.1-mini")
 CAMERA_EDGE = int(os.getenv("SERAPH_CAMERA_EDGE") or (448 if VISION.kind == "local" else 960))
 if not 224 <= CAMERA_EDGE <= 1920:
     raise ValueError("SERAPH_CAMERA_EDGE admite valores entre 224 y 1920.")
-STT = endpoint("STT", "auto", "gemini-3.1-flash-lite")
+STT = endpoint("STT", "auto", "gemini-2.5-flash")
 FISH_REFERENCE_ID = os.getenv("FISH_REFERENCE_ID", "04d7593e072941f4bae365ab23eb911a").strip()
 FISH_MODEL = os.getenv("FISH_MODEL", "s2.1-pro-free").strip()
 TTS_REQUESTED = os.getenv("SERAPH_TTS_PROVIDER", "fish").strip().lower()
@@ -142,11 +142,12 @@ PIPER_VOICE_PATH = Path(
 # Whisper local (whisper-server.exe + ggml-base.bin) como respaldo offline cuando no hay red o en modo privado
 WHISPER_DIR = Path(os.getenv("SERAPH_WHISPER_DIR") or HOME / "models" / "whisper")
 WHISPER_SERVER_PORT = int(os.getenv("SERAPH_WHISPER_PORT", "8772"))
-GEMINI_STT_MODEL = os.getenv("SERAPH_GEMINI_STT_MODEL", "gemini-3.1-flash-lite").strip() or "gemini-3.1-flash-lite"
+GEMINI_STT_MODEL = os.getenv("SERAPH_GEMINI_STT_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
 GEMINI_STT_FALLBACK_MODELS = (
     GEMINI_STT_MODEL,
     "gemini-2.5-flash",
-    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-3.1-flash-lite",
 )
 
 ENABLE_VISION = _env_bool("SERAPH_ENABLE_VISION", True)
@@ -184,9 +185,9 @@ AI_MODE = os.getenv("AI_MODE", "auto" if AI_PRIMARY_PROVIDER in {"gemini", "open
 if AI_MODE not in {"auto", "local", "gemini", "openai", "advanced"}:
     AI_MODE = "auto"
 
-# Priorizar el modelo experimentalmente más rápido y estable en esta clave (FASE 1/2: gemini-3.1-flash-lite-preview)
-GEMINI_MODEL_FAST = os.getenv("GEMINI_MODEL_FAST", os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite-preview")).strip() or "gemini-3.1-flash-lite-preview"
-GEMINI_MODEL_ADVANCED = os.getenv("GEMINI_MODEL_ADVANCED", "gemini-3-flash-preview").strip() or "gemini-3-flash-preview"
+# Priorizar gemini-2.5-flash (verificado ~1.03 s TTFT con thinking_budget=0 y sin 503 de preview)
+GEMINI_MODEL_FAST = os.getenv("GEMINI_MODEL_FAST", os.getenv("GEMINI_MODEL", "gemini-2.5-flash")).strip() or "gemini-2.5-flash"
+GEMINI_MODEL_ADVANCED = os.getenv("GEMINI_MODEL_ADVANCED", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
 AI_TIMEOUT_S = max(8.0, min(180.0, float(os.getenv("AI_TIMEOUT_S", "45"))))
 AI_COOLDOWN_S = max(10.0, min(300.0, float(os.getenv("AI_COOLDOWN_S", "45"))))
 

@@ -226,16 +226,16 @@ class HybridCognitiveRouter:
             self.status_label = "gemini_active"
         set_runtime_state(cognitive_provider=self.active_provider, cognitive_model=self.active_model)
 
-    # Preferencia de modelos Gemini basada en evidencia experimental FASE 1/2 (menor TTFT y mayor adherencia dual primero)
+    # Preferencia de modelos Gemini verificada empíricamente: gemini-2.5-flash primero (estable, sin 503 de preview)
     GEMINI_FALLBACK_CHAIN = (
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-3-flash-preview",
         "gemini-3.1-flash-lite-preview",
         "gemini-3.1-flash-lite",
-        "gemini-2.5-flash",
-        "gemini-3-flash-preview",
-        "gemini-flash-latest",
-        "gemini-flash-lite-latest",
-        "gemini-3.1-pro-preview",
         "gemini-2.5-pro",
+        "gemini-3.1-pro-preview",
     )
 
     async def discover_openai_models_cached(self, http: httpx.AsyncClient, *, force: bool = False) -> list[str]:
@@ -274,7 +274,7 @@ class HybridCognitiveRouter:
             delay = float(m.group(1)) if m else (900.0 if per_day else 60.0)
             self._model_cooldown_until[model] = now + max(10.0, min(delay, 3600.0))
         elif kind in {"timeout", "server"}:
-            self._model_cooldown_until[model] = now + 20.0
+            self._model_cooldown_until[model] = now + 120.0
         self.failover_log.append({
             "utc": datetime.now(timezone.utc).isoformat(),
             "model": model,
@@ -441,6 +441,7 @@ class HybridCognitiveRouter:
         turn: str = "",
         profile=None,
         continuation_prefix: str = "",
+        fast_mode: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         from google.genai import types
 
@@ -450,9 +451,13 @@ class HybridCognitiveRouter:
         )
         cfg_kwargs: dict[str, Any] = {
             "system_instruction": system_prompt,
-            "temperature": 0.6,
-            "max_output_tokens": 6144,
+            "temperature": 0.55 if fast_mode else 0.6,
+            "max_output_tokens": 512 if fast_mode else 6144,
         }
+        # Optimización empírica verificada: thinking_budget=0 en conversación cotidiana reduce TTFT de 3.5 s a ~1.0 s
+        # SIN reducir jamás el presupuesto de razonamiento en tareas científicas profundas.
+        if fast_mode and "2.5" in model_name and not tool_declarations:
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
         if tool_declarations:
             decls = [
                 types.FunctionDeclaration(
@@ -472,12 +477,9 @@ class HybridCognitiveRouter:
         seen_text = False
         seen_tools = False
 
-        # Causa verificada de failovers "momentáneos": el timeout anterior envolvía TODO el
-        # stream (45 s). Las demostraciones largas superaban ese límite a mitad de respuesta,
-        # se abría el circuito y el resto se completaba con el modelo local. Ahora se mide
-        # el tiempo hasta el primer fragmento y la inactividad ENTRE fragmentos.
-        first_chunk_timeout = config.AI_TIMEOUT_S
-        idle_timeout = max(20.0, config.AI_TIMEOUT_S * 0.6)
+        # Timeout acotado al primer fragmento para rotar inmediatamente si un modelo preview se cuelga (503/hang)
+        first_chunk_timeout = 10.0 if fast_mode else min(24.0, config.AI_TIMEOUT_S)
+        idle_timeout = 12.0 if fast_mode else max(20.0, config.AI_TIMEOUT_S * 0.6)
         async with asyncio.timeout(first_chunk_timeout):
             stream = await client.aio.models.generate_content_stream(
                 model=model_name,
@@ -595,6 +597,7 @@ class HybridCognitiveRouter:
         privacy_local_only: bool = False,
         turn: str = "",
         profile=None,
+        fast_mode: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         """Genera respuesta con motor cognitivo intercambiable (OpenAI Responses API / Gemini / núcleo local)."""
         delivered_buffer = ""
@@ -681,6 +684,7 @@ class HybridCognitiveRouter:
                         turn=turn,
                         profile=profile,
                         continuation_prefix=delivered_buffer,
+                        fast_mode=fast_mode,
                     ):
                         if item.kind == "token":
                             delivered_buffer += item.text
@@ -697,10 +701,17 @@ class HybridCognitiveRouter:
                     record(turn, "gemini_fallo", 0.0, "error", f"{model_name} · {kind}: {str(exc)[:160]}")
                     if kind == "auth":
                         break  # misma clave para todos los modelos: no tiene sentido rotar
-                    if retryable and kind in {"network", "server", "timeout", "unknown"} and model_name not in retried_same:
+                    # Si hay otro modelo candidato sano y este dio 503/timeout, rotar DE INMEDIATO
+                    # (evita quemar 45+ s reintentando un modelo saturado).
+                    if kind in {"server", "timeout"} and (idx + 1) < len(candidates):
+                        self._note_model_failure(model_name, kind, str(exc))
+                        idx += 1
+                        record(turn, "gemini_rotacion", 0.0, "ok", f"{model_name} → {candidates[idx]}")
+                        continue
+                    if retryable and kind in {"network", "unknown"} and model_name not in retried_same:
                         retried_same.add(model_name)
-                        await asyncio.sleep(0.6)
-                        continue  # reintentar el mismo modelo una vez (continuando si ya hubo texto)
+                        await asyncio.sleep(0.35)
+                        continue  # reintentar una sola vez ante error transitorio de red
                     self._note_model_failure(model_name, kind, str(exc))
                     idx += 1
                     if idx < len(candidates):

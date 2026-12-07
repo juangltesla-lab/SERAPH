@@ -795,7 +795,16 @@ const book = notebook({
 });
 
 setMeter(output.amplitude);
-el("mute").onchange = el("volume").oninput = output.volume;
+el("mute").onchange = () => {
+  output.volume();
+  sendSubsystemMsg({ type: "voice_mute", muted: Boolean(el("mute").checked) });
+};
+el("volume").oninput = output.volume;
+el("read")?.addEventListener("change", () => {
+  const muted = !el("read").checked;
+  if (muted) output.stop();
+  sendSubsystemMsg({ type: "voice_mute", muted });
+});
 const silenceSlider = el("silence-timeout");
 const silenceValLbl = el("silence-timeout-val");
 if (silenceSlider) {
@@ -831,15 +840,165 @@ function silence() {
 }
 async function unlockAudio() { await output.unlock(); }
 
+function sendSubsystemMsg(payload) {
+  if (!ready || !socket || socket.readyState !== WebSocket.OPEN) return false;
+  try {
+    socket.send(JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function control(type, extras = {}) {
   if (!ready) return false;
-  silence();
-  notice("");
-  infoBanner("");
+  if (type !== "mic_on" && type !== "mic_off") {
+    silence();
+    notice("");
+    infoBanner("");
+  }
   seq++;
   socket.send(JSON.stringify({ type, seq, ...extras }));
   return true;
 }
+
+// ---------- Panel discreto de Tareas Activas y Subsistemas Desacoplados (Sección 12) ----------
+let _latestSubsystems = { audio_input: "IDLE", cognitive: "IDLE", tools: "IDLE", audio_output: "IDLE", active_tasks_count: 0 };
+let _latestTasksSnapshot = { manager_state: "IDLE", active_count: 0, tasks: [] };
+
+function renderSubsystemBadges(sub) {
+  if (!sub) return;
+  _latestSubsystems = { ..._latestSubsystems, ...sub };
+  const setB = (id, active) => {
+    const n = el(id);
+    if (n) n.dataset.active = active ? "true" : "false";
+  };
+  const listening = sub.audio_input === "LISTENING" || sub.audio_input === "DICTATING" || micSpeechActive;
+  const reasoning = sub.cognitive === "REASONING" || (busy && sub.cognitive !== "VERIFYING");
+  const toolRun = sub.tools === "RUNNING_TOOL" || sub.tools === "CONFIRMING_UI";
+  const verifying = sub.cognitive === "VERIFYING";
+  const speaking = sub.audio_output === "SPEAKING" || Boolean(output.pending() && !output.isPaused());
+  setB("badge-sub-mic", listening);
+  setB("badge-sub-cog", reasoning);
+  setB("badge-sub-tool", toolRun);
+  setB("badge-sub-ver", verifying);
+  setB("badge-sub-spk", speaking);
+
+  const pill = el("pill-tasks");
+  const txt = el("pill-tasks-text");
+  const activeN = Number(sub.active_tasks_count || _latestTasksSnapshot.active_count || 0);
+  if (pill && txt) {
+    pill.dataset.status = activeN > 0 ? "gemini" : "idle";
+    txt.textContent = activeN > 0 ? `Tareas · ${activeN}` : "Tareas · 0";
+  }
+}
+
+function renderTasksPanel(tasksSnap) {
+  if (tasksSnap) _latestTasksSnapshot = tasksSnap;
+  const body = el("tasks-panel-body");
+  if (!body) return;
+  const list = Array.isArray(_latestTasksSnapshot.tasks) ? _latestTasksSnapshot.tasks.slice().reverse() : [];
+  if (!list.length) {
+    body.innerHTML = '<p class="tasks-empty">Sin tareas científicas activas en curso.</p>';
+    return;
+  }
+  body.replaceChildren();
+  for (const t of list.slice(0, 4)) {
+    const card = document.createElement("div");
+    card.className = "task-card";
+    const top = document.createElement("div");
+    top.className = "task-card-top";
+    const title = document.createElement("span");
+    title.className = "task-card-title";
+    title.textContent = t.objective || t.original_request || t.task_id;
+    title.title = t.original_request || "";
+    const pill = document.createElement("span");
+    pill.className = "task-state-pill";
+    pill.dataset.state = t.state || "PENDING";
+    pill.textContent = t.state || "PENDING";
+    top.append(title, pill);
+
+    const meta = document.createElement("div");
+    meta.className = "task-meta-row";
+    meta.textContent = `Subtareas: ${t.completed_count ?? 0}/${t.total_subtasks ?? 0} · ${Number(t.elapsed_s || 0).toFixed(1)} s` +
+      (t.tools_executed?.length ? ` · Herramientas: ${t.tools_executed.join(", ")}` : "");
+
+    const ul = document.createElement("ul");
+    ul.className = "task-sublist";
+    const iconMap = { COMPLETED: "✓", RUNNING: "▸", VERIFYING: "◎", PAUSED: "⏸", FAILED: "✕", CANCELLED: "−", PENDING: "○" };
+    for (const st of (t.subtasks || [])) {
+      const li = document.createElement("li");
+      li.className = "task-subitem";
+      li.dataset.status = st.status || "PENDING";
+      li.textContent = `${iconMap[st.status] || "○"} ${st.title}${st.error ? ` — ${st.error}` : ""}`;
+      ul.append(li);
+    }
+
+    card.append(top, meta, ul);
+
+    if (t.errors?.length) {
+      const errBox = document.createElement("div");
+      errBox.className = "task-err-box";
+      errBox.textContent = t.errors[t.errors.length - 1];
+      card.append(errBox);
+    }
+
+    const ctrls = document.createElement("div");
+    ctrls.className = "task-controls";
+    if (["RUNNING", "VERIFYING", "PENDING"].includes(t.state)) {
+      const bPause = document.createElement("button");
+      bPause.type = "button"; bPause.className = "task-ctrl-btn"; bPause.textContent = "Pausar";
+      bPause.onclick = () => sendSubsystemMsg({ type: "task_action", action: "pause", task_id: t.task_id });
+      const bCancel = document.createElement("button");
+      bCancel.type = "button"; bCancel.className = "task-ctrl-btn danger"; bCancel.textContent = "Cancelar";
+      bCancel.onclick = () => sendSubsystemMsg({ type: "task_action", action: "cancel", task_id: t.task_id });
+      ctrls.append(bPause, bCancel);
+    } else if (t.state === "PAUSED") {
+      const bRes = document.createElement("button");
+      bRes.type = "button"; bRes.className = "task-ctrl-btn"; bRes.textContent = "Continuar";
+      bRes.onclick = () => sendSubsystemMsg({ type: "task_action", action: "resume", task_id: t.task_id });
+      const bCancel = document.createElement("button");
+      bCancel.type = "button"; bCancel.className = "task-ctrl-btn danger"; bCancel.textContent = "Cancelar";
+      bCancel.onclick = () => sendSubsystemMsg({ type: "task_action", action: "cancel", task_id: t.task_id });
+      ctrls.append(bRes, bCancel);
+    } else if (t.state === "FAILED") {
+      const bRetry = document.createElement("button");
+      bRetry.type = "button"; bRetry.className = "task-ctrl-btn"; bRetry.textContent = "Reintentar fallidas";
+      bRetry.onclick = () => sendSubsystemMsg({ type: "task_action", action: "retry", task_id: t.task_id });
+      ctrls.append(bRetry);
+    }
+    if (ctrls.childElementCount > 0) card.append(ctrls);
+    body.append(card);
+  }
+}
+
+el("pill-tasks")?.addEventListener("click", () => {
+  const panel = el("seraph-tasks-panel");
+  if (!panel) return;
+  const open = panel.hidden;
+  panel.hidden = !open;
+  el("pill-tasks").setAttribute("aria-expanded", String(open));
+  if (open) renderTasksPanel();
+});
+el("tasks-panel-close")?.addEventListener("click", () => {
+  const panel = el("seraph-tasks-panel");
+  if (panel) panel.hidden = true;
+  el("pill-tasks")?.setAttribute("aria-expanded", "false");
+});
+
+let dictationModeOn = false;
+el("btn-dictation-toggle")?.addEventListener("click", () => {
+  dictationModeOn = !dictationModeOn;
+  el("btn-dictation-toggle").setAttribute("aria-pressed", String(dictationModeOn));
+  const bar = el("dictation-bar");
+  if (bar) bar.hidden = !dictationModeOn;
+  sendSubsystemMsg({ type: "set_dictation_mode", enabled: dictationModeOn });
+});
+el("btn-finish-dictation")?.addEventListener("click", () => {
+  sendSubsystemMsg({ type: "finish_dictation" });
+  const prev = el("dictation-preview");
+  if (prev) prev.textContent = "Enviando intervención completa a SERAPH…";
+});
 
 function addUserMessage(text) {
   el("empty")?.remove();
@@ -868,6 +1027,11 @@ async function handleUiCommand(cmd) {
   let ackOk = true;
   let ackDetail = action || "";
   try {
+  if (action === "stop_speech_only") {
+    silence();
+    renderSubsystemBadges({ ..._latestSubsystems, audio_output: "IDLE" });
+    return;
+  }
   if (action === "hard_stop") {
     const wasActive = Boolean(busy || output.pending() > 0);
     activeVisionRunId++;
@@ -1409,6 +1573,34 @@ function connect() {
       }
       return;
     }
+    if (m.type === "subsystem_state") {
+      if (m.subsystems) renderSubsystemBadges(m.subsystems);
+      if (m.tasks) renderTasksPanel(m.tasks);
+      return;
+    }
+    if (m.type === "task_update" || m.type === "task_action_result") {
+      if (m.tasks) renderTasksPanel(m.tasks);
+      if (m.subsystems) renderSubsystemBadges(m.subsystems);
+      const panel = el("seraph-tasks-panel");
+      if (panel && m.task && ["RUNNING", "VERIFYING", "FAILED"].includes(m.task.state)) {
+        panel.hidden = false;
+        el("pill-tasks")?.setAttribute("aria-expanded", "true");
+      }
+      return;
+    }
+    if (m.type === "transcript_partial") {
+      const bar = el("dictation-bar");
+      const prev = el("dictation-preview");
+      if (bar) bar.hidden = false;
+      if (prev && m.full_text) prev.textContent = `Dictado acumulado: ${m.full_text.slice(-140)}`;
+      return;
+    }
+    if (m.type === "dictation_mode_updated") {
+      dictationModeOn = Boolean(m.enabled);
+      el("btn-dictation-toggle")?.setAttribute("aria-pressed", String(dictationModeOn));
+      if (el("dictation-bar")) el("dictation-bar").hidden = !dictationModeOn;
+      return;
+    }
     if (m.type === "proactive_event" && m.event) {
       showSystemToast(m.event.message || m.event.title || "Evento de SERAPH", "info");
       if (m.event.message) setSubtitle(m.event.message);
@@ -1731,15 +1923,18 @@ async function openMic() {
     const MAX_PREROLL_FRAMES = 18;
     let bargeInRunFrames = 0;
     let wasGated = false;
-    const frameRms = (buf) => {
+    const frameSpeechMetrics = (buf) => {
       const pcm = new Int16Array(buf);
       let s = 0;
+      let zc = 0;
       for (let i = 0; i < pcm.length; i++) {
         const v = pcm[i] / 32768;
         s += v * v;
+        if (i > 0 && ((pcm[i] >= 0) !== (pcm[i - 1] >= 0))) zc++;
       }
-      return Math.sqrt(s / Math.max(1, pcm.length));
+      return { rms: Math.sqrt(s / Math.max(1, pcm.length)), zcr: zc / Math.max(1, pcm.length) };
     };
+    const frameRms = (buf) => frameSpeechMetrics(buf).rms;
     inputNode.port.onmessage = ({ data }) => {
       if (!ready || !micReady) return;
       const speakingNow = Boolean(output.pending() && !output.isPaused());
@@ -1748,21 +1943,20 @@ async function openMic() {
         wasGated = true;
         preRollQueue.push(data.slice(0));
         if (preRollQueue.length > MAX_PREROLL_FRAMES) preRollQueue.shift();
-        // Barge-in bidireccional en 2 etapas (Sección 7 — inspiración Reachy Mini):
-        // Etapa 1 (~96 ms / 3 tramas de voz clara): atenúa inmediatamente el volumen (ducking 20%) sin cortar falsos ruidos.
-        // Etapa 2 (~224 ms / 7 tramas sostenidas): interrupción deliberada -> detiene audio, limpia colas y conserva el pre-roll.
-        const rmsNow = frameRms(data);
-        if (speakingNow && rmsNow >= 0.055) {
+        // Barge-in inteligente en 2 etapas (Sección 4 & 5): combina RMS + tasa de cruces por cero vocal
+        // para NO interrumpir ante tos, bostezos o golpes, y SOLO detiene la voz sin destruir tareas científicas.
+        const fm = frameSpeechMetrics(data);
+        const speechLike = fm.rms >= 0.058 && fm.zcr >= 0.018 && fm.zcr <= 0.22;
+        if (speakingNow && speechLike) {
           bargeInRunFrames++;
           if (bargeInRunFrames === 3) {
-            output.duck?.(0.20, 55);
+            output.duck?.(0.18, 55);
             setExpression({ intent: "interrumpido", intensity: 0.72, gazeTarget: "front", durationMs: 650 });
           }
           if (bargeInRunFrames >= 7) {
             bargeInRunFrames = 0;
-            activeVisionRunId++;
             output.stop();
-            control("interrupt");
+            sendSubsystemMsg({ type: "stop_speech_only" });
             setExpression({ intent: "escucha", intensity: 0.9, gazeTarget: "front" });
             wasGated = false;
             while (preRollQueue.length) {
@@ -1792,17 +1986,17 @@ async function openMic() {
         }
       }
       if (socket.bufferedAmount > 131072) {
-        control("mic_off"); releaseMic(); showSystemToast("El audio se retrasó. Volvé a activar el micrófono.", "warn"); return;
+        sendSubsystemMsg({ type: "mic_off" }); releaseMic(); showSystemToast("El audio se retrasó. Volvé a activar el micrófono.", "warn"); return;
       }
       socket.send(data);
     };
-    stream.getAudioTracks()[0].onended = () => { control("mic_off"); releaseMic(); el("mic-status").textContent = "Micrófono desconectado."; };
+    stream.getAudioTracks()[0].onended = () => { sendSubsystemMsg({ type: "mic_off" }); releaseMic(); el("mic-status").textContent = "Micrófono desconectado."; };
     await inputCtx.resume();
     void unlockAudio().catch(() => {});
-    control("mic_on");
+    sendSubsystemMsg({ type: "mic_on" });
     el("mic").classList.add("recording");
     el("mic").setAttribute("aria-pressed", "true");
-    el("mic-status").textContent = "Escuchando…";
+    el("mic-status").textContent = dictationModeOn ? "Dictado científico…" : "Escuchando…";
     deviceMetric("apertura_microfono", started);
   } catch (err) {
     deviceMetric("apertura_microfono", started, err);
@@ -1820,7 +2014,15 @@ async function openMic() {
 
 el("mic").onclick = async () => {
   if (stream && inputCtx?.state === "suspended") { await inputCtx.resume(); void unlockAudio(); return; }
-  if (stream) { wantsMic = false; control("mic_off"); releaseMic(); el("mic-status").textContent = ""; idle(); return; }
+  // DESACOPLADO (Prueba E): desactivar el micrófono JAMÁS silencia la voz ni cancela cálculos científicos en curso
+  if (stream) {
+    wantsMic = false;
+    sendSubsystemMsg({ type: "mic_off" });
+    releaseMic();
+    el("mic-status").textContent = "";
+    renderSubsystemBadges({ ..._latestSubsystems, audio_input: "MUTED" });
+    return;
+  }
   wantsMic = true; void unlockAudio().catch(() => {}); await openMic();
 };
 

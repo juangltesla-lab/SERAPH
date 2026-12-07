@@ -2582,6 +2582,29 @@ async def set_default_turn_profile(body: TurnProfileBody, request: Request):
     }
 
 
+@app.get("/api/tasks")
+async def active_tasks_status(request: Request):
+    """Expone el estado persistente del CognitiveTaskManager y los 4 subsistemas desacoplados."""
+    snap = getattr(request.app.state, "last_hybrid_snapshot", None) or {}
+    return {
+        "ok": True,
+        "subsystems": snap.get("subsystems_decoupled") or {
+            "audio_input": "IDLE",
+            "cognitive": "IDLE",
+            "tools": "IDLE",
+            "audio_output": "IDLE",
+            "dictation_mode": False,
+            "active_tasks_count": 0,
+        },
+        "tasks": snap.get("tasks_snapshot") or {
+            "manager_state": "IDLE",
+            "active_task_id": None,
+            "active_count": 0,
+            "tasks": [],
+        },
+    }
+
+
 @app.get("/api/speech/diagnostics")
 def speech_diagnostics(limit: int = 25):
     from .cognitive.phonetic_dict import all_phonetic_entries

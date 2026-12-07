@@ -7,7 +7,10 @@ from collections import deque
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams, VADState
 
+from .cognitive.audio_filters import AdaptiveNoiseFloor, classify_audio_segment
+
 _SILENCE_PAD_BYTES = b"\x00" * (16000 * 2 * 160 // 1000)  # 160 ms de silencio limpio a 16 kHz mono PCM16
+MAX_UTTERANCE_SECS = 180  # Hasta 3 minutos de dictado científico continuo sin truncamiento
 
 DEFAULT_SILENCE_SECS = max(
     1.0,
@@ -39,13 +42,23 @@ class Microphone:
     - Instrumenta marcas temporales reales (`speech_start_mono`, `speech_end_mono`, `silence_detected_mono`).
     """
 
-    def __init__(self, stop_secs: float | None = None, *, turn_profile: str = "auto"):
+    def __init__(
+        self,
+        stop_secs: float | None = None,
+        *,
+        turn_profile: str = "auto",
+        pre_roll_ms: int = 960,
+        dictation_mode: bool = False,
+    ):
         self.stop_secs = self._clamp_stop_secs(
             DEFAULT_SILENCE_SECS if stop_secs is None else stop_secs
         )
         self.turn_profile = turn_profile or "auto"
+        self.dictation_mode = bool(dictation_mode)
+        self.pre_roll_frames = max(12, min(60, int(pre_roll_ms // 32)))
         self.vad = self._build_vad(self.stop_secs)
-        self.lead: deque[tuple[bytes, float]] = deque(maxlen=26)  # ~832 ms de audio previo continuo
+        self.noise_floor = AdaptiveNoiseFloor()
+        self.lead: deque[tuple[bytes, float]] = deque(maxlen=self.pre_roll_frames)  # ~960 ms de pre-roll circular configurable
         self.segment: bytearray | None = None
         self.ignore_until_quiet = False
         self.elapsed_vad = 0.0
@@ -55,10 +68,28 @@ class Microphone:
         self._fast_checked_phrase = False
         self._smart_turn_checked = False
         self._early_checked = False
+        self._last_chunk_emit_bytes = 0
+        self.last_audio_classification: dict | None = None
         # Marcas temporales de turno para telemetría de latencia
         self.speech_start_mono: float = 0.0
         self.speech_end_mono: float = 0.0
         self.silence_detected_mono: float = 0.0
+
+    def set_dictation_mode(self, enabled: bool) -> bool:
+        """Activa/desactiva modo de dictado científico con mayor tolerancia a pausas naturales (5.5 s)."""
+        self.dictation_mode = bool(enabled)
+        if self.dictation_mode and self.stop_secs < 5.0:
+            self.set_silence_timeout(5.5)
+        return self.dictation_mode
+
+    def force_finish(self) -> bytes:
+        """Finaliza manualmente la intervención activa devolviendo todo el PCM acumulado sin perder palabras."""
+        if self.segment is None or len(self.segment) < 16000 * 2 * 0.15:
+            return b""
+        raw = bytes(self.segment)
+        self.silence_detected_mono = time.perf_counter()
+        self.flush()
+        return _SILENCE_PAD_BYTES + raw + _SILENCE_PAD_BYTES
 
     def set_turn_profile(self, profile: str) -> str:
         from .cognitive.turn_detector import TURN_PROFILES
@@ -141,6 +172,7 @@ class Microphone:
         self._fast_checked_phrase = False
         self._smart_turn_checked = False
         self._early_checked = False
+        self._last_chunk_emit_bytes = 0
         self._reset_vad_state()
 
     def last_turn_marks(self) -> dict[str, float]:
@@ -165,8 +197,11 @@ class Microphone:
             return "", b""
 
         if self.segment is None:
+            rms_bg = _pcm16_rms(packet)
+            if state != VADState.SPEAKING:
+                self.noise_floor.update(rms_bg, is_voiced=False)
             self.lead.append((packet, analysis_ms))
-            if state == VADState.SPEAKING:
+            if state == VADState.SPEAKING and rms_bg >= max(0.009, self.noise_floor.noise_rms * 1.65):
                 self.segment = bytearray(b"".join(item[0] for item in self.lead))
                 self.elapsed_vad = sum(item[1] for item in self.lead)
                 self.lead.clear()
@@ -176,6 +211,7 @@ class Microphone:
                 self._fast_checked_phrase = False
                 self._smart_turn_checked = False
                 self._early_checked = False
+                self._last_chunk_emit_bytes = 0
                 self.speech_start_mono = now_m
                 self.speech_end_mono = now_m
                 self.silence_detected_mono = 0.0
@@ -184,7 +220,7 @@ class Microphone:
             self.segment.extend(packet)
             self.elapsed_vad += analysis_ms
             rms = _pcm16_rms(packet)
-            if state == VADState.SPEAKING and rms >= 0.014:
+            if state == VADState.SPEAKING and rms >= max(0.011, self.noise_floor.noise_rms * 1.55):
                 self._voiced_frames += 1
                 self._quiet_tail_frames = 0
                 self._fast_checked_burst = False
@@ -194,11 +230,22 @@ class Microphone:
                 self.speech_end_mono = now_m
             else:
                 self._quiet_tail_frames += 1
+                if rms < self.noise_floor.noise_rms * 1.3:
+                    self.noise_floor.update(rms, is_voiced=False)
+
+            # Emisión incremental no destructiva cada ~22 s en dictados largos (60–180 s):
+            # permite transcripción progresiva y vista previa en vivo sin truncar ni perder nada.
+            seg_len = len(self.segment)
+            if seg_len - self._last_chunk_emit_bytes >= int(16000 * 2 * 22) and self._quiet_tail_frames >= 4:
+                chunk_slice = bytes(self.segment[self._last_chunk_emit_bytes : seg_len])
+                self._last_chunk_emit_bytes = seg_len
+                return "incremental_chunk", _SILENCE_PAD_BYTES + chunk_slice + _SILENCE_PAD_BYTES
 
             # Ruta rápida Nivel 1 (~0.51 s tras frase breve <= 1.65 s):
             # Interrupción, pasos y High Five SIN esperar 4.0 s (no destructivo si no coincide).
             if (
-                not self._fast_checked_burst
+                not self.dictation_mode
+                and not self._fast_checked_burst
                 and 4 <= self._voiced_frames <= 52
                 and self._quiet_tail_frames == 16
                 and self.stop_secs >= 1.5
@@ -208,24 +255,27 @@ class Microphone:
                 return "fast_check", snap
 
             # Ruta adaptativa Smart Turn v3 (~0.64 s de silencio en conversación ordinaria):
-            # Permite que Pipecat Smart Turn v3 decida prosódicamente si el turno terminó en < 0.8 s
-            # sin afectar modo aula de 4 s ni dictado matemático largo.
+            # Jamás dispara en dictado científico ni en perfil classroom_4s.
             if (
-                not self._smart_turn_checked
-                and self.turn_profile not in {"classroom_4s", "long_explanation"}
-                and 6 <= self._voiced_frames <= 115
+                not self.dictation_mode
+                and not self._smart_turn_checked
+                and self.turn_profile not in {"classroom_4s", "long_explanation", "scientific", "math_dictation"}
+                and 9 <= self._voiced_frames <= 140
                 and self._quiet_tail_frames == 20
                 and self.stop_secs >= 1.4
             ):
                 self._smart_turn_checked = True
-                snap = _SILENCE_PAD_BYTES + bytes(self.segment) + _SILENCE_PAD_BYTES
-                return "smart_turn_check", snap
+                raw_snap = bytes(self.segment)
+                cls = classify_audio_segment(raw_snap, noise_floor_rms=self.noise_floor.noise_rms)
+                self.last_audio_classification = cls.to_dict()
+                if cls.is_speech:
+                    return "smart_turn_check", _SILENCE_PAD_BYTES + raw_snap + _SILENCE_PAD_BYTES
+                return "", b""
 
             # Ruta ágil Nivel 2 (~1.09 s silencio tras comando de 0.6–4.6 s):
-            # Dispara escenas de Math Studio, gráficas y navegación Aladin sin esperar los 4.0 s;
-            # si el usuario está en una explicación normal, Vosk no coincide y sigue esperando 4.0 s.
             if (
-                not self._fast_checked_phrase
+                not self.dictation_mode
+                and not self._fast_checked_phrase
                 and 18 <= self._voiced_frames <= 145
                 and self._quiet_tail_frames == 34
                 and self.stop_secs >= 1.8
@@ -234,10 +284,10 @@ class Microphone:
                 snap = _SILENCE_PAD_BYTES + bytes(self.segment) + _SILENCE_PAD_BYTES
                 return "fast_check_phrase", snap
 
-            # Ruta inteligente Nivel 3 (~1.22 s de silencio): confirma comandos completos con Whisper local
-            # sin esperar los 4.0 s; si la frase queda abierta, session.py sigue esperando.
+            # Ruta inteligente Nivel 3 (~1.22 s de silencio): confirma comandos cortos con Whisper local
             if (
-                not self._early_checked
+                not self.dictation_mode
+                and not self._early_checked
                 and 10 <= self._voiced_frames <= 235
                 and self._quiet_tail_frames == 38
                 and self.stop_secs >= 2.0
@@ -247,41 +297,56 @@ class Microphone:
                 return "early_command_check", snap
 
             # Salvaguarda anti-atasco escalada al tiempo de silencio configurado (+1.4 s de holgura)
-            quiet_limit_frames = max(70, int((self.stop_secs + 1.4) / 0.032))
+            eff_stop = max(self.stop_secs, 5.5) if self.dictation_mode else self.stop_secs
+            quiet_limit_frames = max(70, int((eff_stop + 1.4) / 0.032))
             if self._quiet_tail_frames >= quiet_limit_frames and len(self.segment) > 16000 * 2 * 1:
                 raw_pcm = bytes(self.segment)
-                had_speech = self._voiced_frames >= 6
+                cls = classify_audio_segment(raw_pcm, noise_floor_rms=self.noise_floor.noise_rms)
+                self.last_audio_classification = cls.to_dict()
+                had_speech = self._voiced_frames >= 7 and cls.is_speech
                 self.silence_detected_mono = now_m
                 self.segment = None
                 self._voiced_frames = 0
                 self._quiet_tail_frames = 0
                 self._fast_checked_burst = False
+                self._last_chunk_emit_bytes = 0
                 self._reset_vad_state()
                 if had_speech:
                     return "end", _SILENCE_PAD_BYTES + raw_pcm + _SILENCE_PAD_BYTES
-                return "", b""
+                return "filtered_noise", b""
 
-            # Tope máximo de 45 s
-            if len(self.segment) > 16000 * 2 * 45:
+            # Tope seguro extendido (180 s = 3 minutos de dictado científico continuo sin cortar hipótesis)
+            if len(self.segment) > 16000 * 2 * MAX_UTTERANCE_SECS:
                 raw_pcm = bytes(self.segment)
-                had_speech = self._voiced_frames >= 12
+                cls = classify_audio_segment(raw_pcm, noise_floor_rms=self.noise_floor.noise_rms)
+                self.last_audio_classification = cls.to_dict()
+                had_speech = self._voiced_frames >= 12 and cls.is_speech
                 self.silence_detected_mono = now_m
                 self.segment = None
                 self.lead.clear()
                 self._voiced_frames = 0
                 self._quiet_tail_frames = 0
                 self._fast_checked_burst = False
+                self._last_chunk_emit_bytes = 0
                 self._reset_vad_state()
                 if had_speech:
                     return "end", _SILENCE_PAD_BYTES + raw_pcm + _SILENCE_PAD_BYTES
-                return "", b""
+                return "filtered_noise", b""
 
             if state == VADState.QUIET:
+                # En modo dictado científico exigir la tolerancia extendida antes de cerrar turno
+                if self.dictation_mode and self._quiet_tail_frames < int(5.0 / 0.032):
+                    return "", b""
                 raw_pcm = bytes(self.segment)
+                cls = classify_audio_segment(raw_pcm, noise_floor_rms=self.noise_floor.noise_rms)
+                self.last_audio_classification = cls.to_dict()
                 self.silence_detected_mono = now_m
                 self.segment = None
                 self._voiced_frames = 0
                 self._quiet_tail_frames = 0
                 self._fast_checked_burst = False
+                self._last_chunk_emit_bytes = 0
+                if not cls.is_speech:
+                    return "filtered_noise", b""
                 return "end", _SILENCE_PAD_BYTES + raw_pcm + _SILENCE_PAD_BYTES
         return "", b""
