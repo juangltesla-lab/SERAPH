@@ -19,6 +19,11 @@ import {
   GESTURE_UI_STATUS,
   HAND_CONNECTIONS,
 } from "./gesture_controller.js";
+import {
+  applyTemporalInterpolation,
+  buildOrUpdateDynamicGroup,
+  disposeObject3D,
+} from "./sci3d_renderer.js";
 
 function el(tag, text, cls) {
   const n = document.createElement(tag);
@@ -158,23 +163,21 @@ function buildMechanicalPiece() {
   return group;
 }
 
-function disposeObject3D(root) {
-  if (!root) return;
-  root.traverse((obj) => {
-    if (obj.geometry) obj.geometry.dispose();
-    if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
-    else if (obj.material) obj.material.dispose();
-  });
-}
-
 export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, gestureManager, onSetRendererSuspended, onReflex, onSensorSync, onNotice } = {}) {
   container.replaceChildren();
 
   let active = true;
   let manipulationMode = "orbit"; // "orbit" (cámara orbital) | "object" (rotación objeto con cuaterniones)
-  let sceneKind = "surface";      // "surface" | "piece"
+  let sceneKind = "surface";      // "dynamic" | "surface" | "piece"
   let surfacePreset = "ripple";
   let showPreviewOverlay = false;
+  let dynamicScenePayload = null;
+  let dynamicUpdatedInPlace = false;
+  let simTimelineNorm = 0;
+  let simPlaying = true;
+  let lastFrameWallMs = performance.now();
+  let paramMutateTimer = 0;
+  const holoChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("seraph-hologram-sync") : null;
 
   // Estructura responsive de dos columnas: lienzo 3D + panel de control gestual
   const root = el("div", undefined, "sim3d-workbench");
@@ -231,9 +234,64 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   toggleBtn.type = "button";
   toggleBtn.setAttribute("aria-pressed", "false");
 
-  // Selector de objeto 3D (Superficie matemática / Pieza 3D)
+  // --- Motor Generativo 3D Dinámico (Fases 3 y 4 · sin límite de catálogo) ---
+  const genSec = el("div", undefined, "sim3d-section sim3d-gen-sec");
+  genSec.append(el("span", "MOTOR GENERATIVO 3D (EXPRESIÓN / MODELO)", "sim3d-sec-lbl"));
+  const genRow = el("div", undefined, "sim3d-cam-row");
+  const dynPromptInp = document.createElement("input");
+  dynPromptInp.type = "text";
+  dynPromptInp.id = "sim3d-dynamic-prompt";
+  dynPromptInp.className = "sim3d-select";
+  dynPromptInp.placeholder = "Ej: z = a*cos(k*r)*exp(-0.15*r^2), Enneper, Giroide, 3 cuerpos 3D…";
+  const dynBuildBtn = el("button", "Generar", "sim3d-seg active");
+  dynBuildBtn.id = "sim3d-build-btn";
+  dynBuildBtn.type = "button";
+  genRow.append(dynPromptInp, dynBuildBtn);
+
+  const dynOpsRow = el("div", undefined, "sim3d-seg-row sim3d-ops-row");
+  const gradBtn = el("button", "∇ Gradiente", "sim3d-seg");
+  gradBtn.id = "sim3d-grad-btn";
+  gradBtn.type = "button";
+  const secBtn = el("button", "✂ Sección", "sim3d-seg");
+  secBtn.id = "sim3d-section-btn";
+  secBtn.type = "button";
+  const undoBtn = el("button", "↩ Anterior", "sim3d-seg");
+  undoBtn.id = "sim3d-undo-btn";
+  undoBtn.type = "button";
+  const holoBtn = el("button", "◫ Holograma", "sim3d-seg");
+  holoBtn.id = "sim3d-holo-btn";
+  holoBtn.type = "button";
+  holoBtn.title = "Abrir ventana limpia sincronizada para salida holográfica";
+  dynOpsRow.append(gradBtn, secBtn, undoBtn, holoBtn);
+
+  const dynParamsWrap = el("div", undefined, "sim3d-dyn-params");
+  dynParamsWrap.id = "sim3d-dynamic-params";
+
+  const timelineWrap = el("div", undefined, "sim3d-timeline-wrap");
+  timelineWrap.id = "sim3d-timeline-wrap";
+  timelineWrap.hidden = true;
+  const playBtn = el("button", "⏸", "sim3d-icon-btn");
+  playBtn.id = "sim3d-play-btn";
+  playBtn.type = "button";
+  playBtn.title = "Pausar / Reanudar evolución temporal";
+  const timelineRange = document.createElement("input");
+  timelineRange.type = "range";
+  timelineRange.id = "sim3d-timeline-range";
+  timelineRange.min = "0";
+  timelineRange.max = "1";
+  timelineRange.step = "0.002";
+  timelineRange.value = "0";
+  const timelineLbl = el("span", "t = 0.00", "sim3d-timeline-lbl");
+  timelineWrap.append(playBtn, timelineRange, timelineLbl);
+
+  const sciMetaBox = el("div", "Listo para generar cualquier superficie explícita, paramétrica, implícita o simulación ODE 3D.", "sim3d-sci-meta");
+  sciMetaBox.id = "sim3d-sci-meta";
+
+  genSec.append(genRow, dynOpsRow, dynParamsWrap, timelineWrap, sciMetaBox);
+
+  // Selector opcional de ejemplos manuales (ya NO restringe la generación científica)
   const sceneSec = el("div", undefined, "sim3d-section");
-  sceneSec.append(el("span", "OBJETO TRIDIMENSIONAL", "sim3d-sec-lbl"));
+  sceneSec.append(el("span", "BIBLIOTECA DE EJEMPLOS (MANUAL)", "sim3d-sec-lbl"));
   const sceneRow = el("div", undefined, "sim3d-seg-row");
   const btnSurface = el("button", "Superficie 3D", "sim3d-seg active");
   btnSurface.type = "button";
@@ -358,7 +416,7 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   const errBox = el("div", "", "sim3d-error");
   errBox.hidden = true;
 
-  panel.append(panelHead, toggleBtn, sceneSec, modeSec, tuneSec, camSec, actionRow, errBox);
+  panel.append(panelHead, toggleBtn, genSec, sceneSec, modeSec, tuneSec, camSec, actionRow, errBox);
   root.append(viewportWrap, panel);
   container.append(root);
 
@@ -430,6 +488,173 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     errBox.textContent = "WebGL no disponible para el visor 3D: " + (err?.message || err);
   }
 
+  function broadcastHologramSync(kind = "state") {
+    if (!holoChannel || !camera || !controls || !targetGroup) return;
+    try {
+      const msg = {
+        type: kind === "scene" ? "hologram_scene" : "hologram_transform",
+        source: "sim3d",
+        ts: Date.now(),
+        cameraPos: [camera.position.x, camera.position.y, camera.position.z],
+        cameraTarget: [controls.target.x, controls.target.y, controls.target.z],
+        objectQuat: [targetGroup.quaternion.x, targetGroup.quaternion.y, targetGroup.quaternion.z, targetGroup.quaternion.w],
+        simTimeNorm: simTimelineNorm,
+        simPlaying,
+        sceneKind,
+        surfacePreset,
+      };
+      if (kind === "scene" && dynamicScenePayload) {
+        msg.scene = dynamicScenePayload;
+      }
+      holoChannel.postMessage(msg);
+    } catch {}
+  }
+
+  function renderDynamicControls(payload) {
+    dynParamsWrap.replaceChildren();
+    if (!payload) {
+      timelineWrap.hidden = true;
+      return;
+    }
+    const params = payload.parameters || {};
+    for (const [key, spec] of Object.entries(params)) {
+      const val = Number(spec?.value ?? 1);
+      const pmin = Number(spec?.min ?? val - 2);
+      const pmax = Number(spec?.max ?? val + 2);
+      const step = Number(spec?.step ?? 0.05);
+      const lbl = `${spec?.label || key}${spec?.unit ? ` (${spec.unit})` : ""}`;
+      const row = makeRangeRow(`sim3d-dyn-param-${key}`, lbl, pmin, pmax, step, Number(val.toFixed(3)), (nextVal) => {
+        clearTimeout(paramMutateTimer);
+        paramMutateTimer = setTimeout(() => {
+          void mutateDynamicScene({ parameters: { [key]: nextVal } });
+        }, 70);
+      });
+      dynParamsWrap.append(row.wrap);
+    }
+
+    const tl = payload.timeline || {};
+    timelineWrap.hidden = !tl.enabled;
+    if (tl.enabled) {
+      const tVal = (tl.t_min || 0) + simTimelineNorm * ((tl.t_max || 1) - (tl.t_min || 0));
+      timelineRange.value = String(simTimelineNorm.toFixed(3));
+      timelineLbl.textContent = `t = ${tVal.toFixed(2)}`;
+      playBtn.textContent = simPlaying ? "⏸" : "▶";
+    }
+
+    gradBtn.classList.toggle("active", Boolean(payload.show_gradient));
+    secBtn.classList.toggle("active", Boolean(payload.cross_section?.enabled));
+
+    const d0 = payload.diagnostics?.objects?.[0] || {};
+    const epTag = payload.epistemic_status === "established_physics"
+      ? "Física establecida"
+      : (payload.epistemic_status === "provisional_model" ? "Modelo provisional" : "Matemática pura");
+    const extraDiag = d0.relative_energy_drift !== undefined
+      ? ` · |ΔE/E₀|=${d0.relative_energy_drift} · |ΔL|=${d0.angular_momentum_drift}`
+      : (d0.triangle_count ? ` · ${d0.triangle_count} triángulos` : "");
+    sciMetaBox.textContent =
+      `${payload.title} [${epTag}] · rev.${payload.revision || 1} ` +
+      `(${dynamicUpdatedInPlace ? "in-place" : "nueva malla"} · ${payload.diagnostics?.compute_ms ?? 0} ms${extraDiag})`;
+  }
+
+  function loadDynamicScene(payload, { preserveCamera = true } = {}) {
+    if (!targetGroup || !payload || typeof payload !== "object") return false;
+    sceneKind = "dynamic";
+    btnSurface.classList.remove("active");
+    btnPiece.classList.remove("active");
+    presetSel.hidden = true;
+
+    const prevIsDynamic = Boolean(activeMeshGroup?.userData?.schema);
+    const { group, updatedInPlace } = buildOrUpdateDynamicGroup(prevIsDynamic ? activeMeshGroup : null, payload);
+    dynamicUpdatedInPlace = updatedInPlace;
+    if (!updatedInPlace) {
+      if (activeMeshGroup) {
+        targetGroup.remove(activeMeshGroup);
+        disposeObject3D(activeMeshGroup);
+      }
+      if (!preserveCamera) {
+        targetGroup.quaternion.identity();
+        simTimelineNorm = 0;
+      }
+      activeMeshGroup = group;
+      targetGroup.add(activeMeshGroup);
+    }
+    dynamicScenePayload = payload;
+    if (payload.timeline?.enabled) {
+      applyTemporalInterpolation(activeMeshGroup, simTimelineNorm);
+    }
+    renderDynamicControls(payload);
+    broadcastHologramSync("scene");
+    return true;
+  }
+
+  async function buildDynamicFromPrompt(promptText) {
+    const q = String(promptText || dynPromptInp.value || "").trim();
+    if (!q) return null;
+    dynBuildBtn.disabled = true;
+    sciMetaBox.textContent = "Formulando y calculando geometría 3D en tiempo real…";
+    try {
+      // Previsualización progresiva rápida -> refinamiento estándar
+      const rPrev = await fetch("/api/sci3d/build", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: q, resolution: "preview" }),
+      });
+      const dPrev = await rPrev.json();
+      if (!rPrev.ok || !dPrev?.scene) throw new Error(dPrev?.detail || "Error al generar la escena 3D.");
+      loadDynamicScene(dPrev.scene, { preserveCamera: false });
+
+      const rStd = await fetch("/api/sci3d/build", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ spec: dPrev.scene.spec, resolution: "standard" }),
+      });
+      if (rStd.ok) {
+        const dStd = await rStd.json();
+        if (dStd?.scene) loadDynamicScene(dStd.scene, { preserveCamera: true });
+        return dStd?.scene || dPrev.scene;
+      }
+      return dPrev.scene;
+    } catch (err) {
+      const msg = err?.message || String(err);
+      sciMetaBox.textContent = `Error: ${msg}`;
+      onNotice?.(msg, "error");
+      return null;
+    } finally {
+      dynBuildBtn.disabled = false;
+    }
+  }
+
+  async function mutateDynamicScene(patch = {}) {
+    if (!dynamicScenePayload) return null;
+    try {
+      const r = await fetch("/api/sci3d/mutate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const d = await r.json();
+      if (!r.ok || !d?.scene) throw new Error(d?.detail || "No se pudo actualizar el parámetro.");
+      loadDynamicScene(d.scene, { preserveCamera: true });
+      return d.scene;
+    } catch (err) {
+      onNotice?.(err?.message || String(err), "error");
+      return null;
+    }
+  }
+
+  async function undoDynamicScene() {
+    try {
+      const r = await fetch("/api/sci3d/undo", { method: "POST" });
+      const d = await r.json();
+      if (!r.ok || !d?.scene) throw new Error(d?.detail || "Sin estado anterior.");
+      loadDynamicScene(d.scene, { preserveCamera: true });
+      return d.scene;
+    } catch (err) {
+      onNotice?.(err?.message || String(err), "info");
+      return null;
+    }
+  }
+
   function rebuildActiveObject() {
     if (!targetGroup) return;
     if (activeMeshGroup) {
@@ -437,10 +662,14 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       disposeObject3D(activeMeshGroup);
       activeMeshGroup = null;
     }
+    dynamicScenePayload = null;
+    dynParamsWrap.replaceChildren();
+    timelineWrap.hidden = true;
     targetGroup.quaternion.identity();
     activeMeshGroup = sceneKind === "piece" ? buildMechanicalPiece() : buildSurfaceMesh(surfacePreset);
     targetGroup.add(activeMeshGroup);
     presetSel.hidden = sceneKind !== "surface";
+    broadcastHologramSync("state");
   }
   rebuildActiveObject();
 
@@ -656,6 +885,59 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     void gestureCtrl.setEnabled(next);
   };
 
+  dynBuildBtn.onclick = () => void buildDynamicFromPrompt();
+  dynPromptInp.onkeydown = (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      void buildDynamicFromPrompt();
+    }
+  };
+  gradBtn.onclick = () => {
+    if (!dynamicScenePayload) {
+      void buildDynamicFromPrompt("z = sin(a*x)*cos(b*y)*exp(-0.15*(x^2+y^2)) mostrando el gradiente");
+      return;
+    }
+    void mutateDynamicScene({ show_gradient: !dynamicScenePayload.show_gradient });
+  };
+  secBtn.onclick = () => {
+    if (!dynamicScenePayload) {
+      void buildDynamicFromPrompt("z = cos(r)*exp(-0.12*r^2) con sección transversal");
+      return;
+    }
+    const enabled = !Boolean(dynamicScenePayload.cross_section?.enabled);
+    void mutateDynamicScene({ cross_section: { enabled, axis: "y", value: 0.0 } });
+  };
+  undoBtn.onclick = () => void undoDynamicScene();
+  holoBtn.onclick = () => {
+    window.open("/hologram", "seraph_hologram_output", "width=1080,height=760,menubar=no,toolbar=no,location=no,status=no");
+    setTimeout(() => broadcastHologramSync("scene"), 450);
+  };
+  playBtn.onclick = () => {
+    simPlaying = !simPlaying;
+    playBtn.textContent = simPlaying ? "⏸" : "▶";
+    broadcastHologramSync("state");
+  };
+  timelineRange.oninput = () => {
+    simPlaying = false;
+    playBtn.textContent = "▶";
+    simTimelineNorm = Math.max(0, Math.min(1, Number(timelineRange.value) || 0));
+    if (activeMeshGroup && dynamicScenePayload?.timeline?.enabled) {
+      applyTemporalInterpolation(activeMeshGroup, simTimelineNorm);
+      const tl = dynamicScenePayload.timeline;
+      const tVal = (tl.t_min || 0) + simTimelineNorm * ((tl.t_max || 1) - (tl.t_min || 0));
+      timelineLbl.textContent = `t = ${tVal.toFixed(2)}`;
+    }
+    broadcastHologramSync("state");
+  };
+  if (holoChannel) {
+    holoChannel.onmessage = (ev) => {
+      if (ev?.data?.type === "hologram_request_sync") {
+        broadcastHologramSync("scene");
+      }
+    };
+  }
+  controls?.addEventListener?.("change", () => broadcastHologramSync("state"));
+
   btnSurface.onclick = () => {
     sceneKind = "surface";
     btnSurface.classList.add("active");
@@ -818,7 +1100,7 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     selfTestBtn.disabled = false;
   };
 
-  // Bucle de renderizado 3D (independiente de la inferencia de gestos)
+  // Bucle de renderizado 3D (independiente de la inferencia de gestos y de la integración numérica)
   function renderLoop() {
     if (!active || !renderer || !scene || !camera) {
       rafId = 0;
@@ -826,6 +1108,22 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     }
     rafId = requestAnimationFrame(renderLoop);
     if (document.hidden) return;
+    const nowFrame = performance.now();
+    const dtSec = Math.min(0.1, Math.max(0.001, (nowFrame - lastFrameWallMs) / 1000.0));
+    lastFrameWallMs = nowFrame;
+
+    // Interpolación temporal fluida sobre frames numéricos verificados
+    if (simPlaying && dynamicScenePayload?.timeline?.enabled && activeMeshGroup) {
+      const dur = Math.max(2.0, Number(dynamicScenePayload.timeline.duration_s) || 6.0);
+      simTimelineNorm = (simTimelineNorm + dtSec / dur) % 1.0;
+      applyTemporalInterpolation(activeMeshGroup, simTimelineNorm);
+      timelineRange.value = simTimelineNorm.toFixed(3);
+      const tl = dynamicScenePayload.timeline;
+      const tVal = (tl.t_min || 0) + simTimelineNorm * ((tl.t_max || 1) - (tl.t_min || 0));
+      timelineLbl.textContent = `t = ${tVal.toFixed(2)}`;
+      if ((renderFrames % 3) === 0) broadcastHologramSync("state");
+    }
+
     controls?.update();
     renderer.render(scene, camera);
 
@@ -870,8 +1168,39 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
         : gestureCtrl.setEnabled(Boolean(enabled))
     ),
     resetOrientation,
-    applyManualRotation: (delta) => applyGestureRotation(delta),
-    applyZoom: (factor) => applyGestureZoom(factor),
+    applyManualRotation: (delta) => {
+      applyGestureRotation(delta);
+      broadcastHologramSync("state");
+    },
+    applyZoom: (factor) => {
+      const ok = applyGestureZoom(factor);
+      broadcastHologramSync("state");
+      return ok;
+    },
+    loadDynamicScene,
+    buildDynamicFromPrompt,
+    mutateDynamicScene,
+    undoDynamicScene,
+    getDynamicScene: () => dynamicScenePayload,
+    wasUpdatedInPlace: () => dynamicUpdatedInPlace,
+    seekTimeline(deltaSec = 0) {
+      if (!dynamicScenePayload?.timeline?.enabled || !activeMeshGroup) return false;
+      simPlaying = false;
+      playBtn.textContent = "▶";
+      const dur = Math.max(2.0, Number(dynamicScenePayload.timeline.duration_s) || 6.0);
+      simTimelineNorm = Math.max(0, Math.min(1, simTimelineNorm + Number(deltaSec || 0) / dur));
+      applyTemporalInterpolation(activeMeshGroup, simTimelineNorm);
+      timelineRange.value = simTimelineNorm.toFixed(3);
+      broadcastHologramSync("state");
+      return true;
+    },
+    setAnimationPaused(paused) {
+      simPlaying = !Boolean(paused);
+      playBtn.textContent = simPlaying ? "⏸" : "▶";
+      broadcastHologramSync("state");
+      return !simPlaying;
+    },
+    broadcastHologramSync,
     setManipulationMode(m) {
       if (m === "object") btnObject.click();
       else btnOrbit.click();
@@ -901,6 +1230,8 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       setActive(false);
       ro.disconnect();
       if (sharedStatusTimer) { clearInterval(sharedStatusTimer); sharedStatusTimer = 0; }
+      clearTimeout(paramMutateTimer);
+      try { holoChannel?.close?.(); } catch {}
       try { unsubCamUi?.(); } catch {}
       if (ownsGestureCtrl) gestureCtrl.destroy();
       if (activeMeshGroup) disposeObject3D(activeMeshGroup);

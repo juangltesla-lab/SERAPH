@@ -1618,3 +1618,11 @@ body[data-conference="true"] .system-toasts{opacity:.55}
 .hf-diag-readout{margin:.45rem 0 0;padding:.45rem .55rem;border-radius:8px;background:#061018;border:1px solid #152b38;color:#93c5fd;font-family:ui-monospace,Consolas,monospace;font-size:.68rem;white-space:pre-wrap;line-height:1.35}
 .lab-gesture-pill-group{display:inline-flex;gap:.3rem;align-items:center}
 .lab-gesture-btn.active{border-color:#38bdf8;background:rgba(14,116,144,.32);color:#e0f2fe}
+.sim3d-gen-sec{border-color:rgba(56,189,248,.35);background:rgba(8,25,38,.55)}
+.sim3d-ops-row{flex-wrap:wrap;gap:.28rem;margin-top:.32rem}
+.sim3d-ops-row .sim3d-seg{font-size:.7rem;padding:.28rem .42rem}
+.sim3d-dyn-params{display:flex;flex-direction:column;gap:.32rem;margin-top:.38rem}
+.sim3d-timeline-wrap{display:flex;align-items:center;gap:.4rem;margin-top:.38rem}
+.sim3d-timeline-wrap input[type="range"]{flex:1}
+.sim3d-timeline-lbl{font-family:var(--mono);font-size:.7rem;color:#7dd3fc;min-width:56px;text-align:right}
+.sim3d-sci-meta{margin-top:.38rem;padding:.38rem .5rem;border-radius:8px;background:#07131e;border:1px solid #193244;font-size:.71rem;color:#cbd5e1;line-height:1.35}

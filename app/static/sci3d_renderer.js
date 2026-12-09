@@ -1,0 +1,303 @@
+/**
+ * SERAPH Dynamic 3D Geometry Engine (Fase 4B · Sección 5).
+ *
+ * Motor compartido de Three.js (`seraph.sci3d.v1`) utilizado por Simulación 3D,
+ * SERAPH CAD Studio y la Salida Holográfica Independiente:
+ * - Construye `THREE.BufferGeometry` en tiempo de ejecución a partir de vértices,
+ *   índices, normales, colores asociados a magnitudes físicas, líneas/trayectorias,
+ *   campos vectoriales y sistemas de partículas 3D.
+ * - Actualiza atributos (`position`, `normal`, `color`) in-place cuando la topología
+ *   coincide, sin destruir ni reconstruir la escena al modificar parámetros.
+ * - Interpolación temporal suave desacoplada entre la frecuencia de renderizado (RAF)
+ *   y la frecuencia de integración numérica (frames verificados).
+ */
+import * as THREE from "./vendor/three/three.module.js";
+
+export function disposeObject3D(root) {
+  if (!root) return;
+  root.traverse((obj) => {
+    if (obj.geometry) obj.geometry.dispose();
+    if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
+    else if (obj.material) obj.material.dispose();
+  });
+}
+
+function buildMeshNode(g) {
+  const geom = new THREE.BufferGeometry();
+  const verts = new Float32Array(g.vertices || []);
+  geom.setAttribute("position", new THREE.BufferAttribute(verts, 3));
+  if (Array.isArray(g.indices) && g.indices.length > 0) {
+    geom.setIndex(g.indices);
+  }
+  if (Array.isArray(g.normals) && g.normals.length === verts.length) {
+    geom.setAttribute("normal", new THREE.BufferAttribute(new Float32Array(g.normals), 3));
+  } else {
+    geom.computeVertexNormals();
+  }
+  const hasColors = Array.isArray(g.colors) && g.colors.length === verts.length;
+  if (hasColors) {
+    geom.setAttribute("color", new THREE.BufferAttribute(new Float32Array(g.colors), 3));
+  }
+
+  const matSpec = g.material || {};
+  const mat = new THREE.MeshStandardMaterial({
+    vertexColors: hasColors,
+    color: hasColors ? 0xffffff : new THREE.Color(matSpec.color || g.color || "#38bdf8"),
+    roughness: Number.isFinite(matSpec.roughness) ? matSpec.roughness : 0.36,
+    metalness: Number.isFinite(matSpec.metalness) ? matSpec.metalness : 0.22,
+    transparent: Boolean(matSpec.opacity !== undefined && matSpec.opacity < 0.99),
+    opacity: Number.isFinite(matSpec.opacity) ? matSpec.opacity : 1.0,
+    side: matSpec.double_sided === false ? THREE.FrontSide : THREE.DoubleSide,
+  });
+
+  const holder = new THREE.Group();
+  holder.name = String(g.id || "mesh");
+  holder.userData = {
+    sciId: g.id,
+    kind: "mesh",
+    name: g.name || g.id,
+    baseOffset: Array.isArray(g.explode_vec) ? g.explode_vec : [0, 0, 0],
+    frames: Array.isArray(g.frames) ? g.frames : [],
+    vertexCount: verts.length / 3,
+    indexCount: Array.isArray(g.indices) ? g.indices.length : 0,
+  };
+
+  const mesh = new THREE.Mesh(geom, mat);
+  mesh.name = `${holder.name}__solid`;
+  holder.add(mesh);
+
+  if (matSpec.wireframe_overlay) {
+    const wireMat = new THREE.MeshBasicMaterial({
+      color: 0x0b1620,
+      wireframe: true,
+      transparent: true,
+      opacity: 0.22,
+    });
+    const wire = new THREE.Mesh(geom, wireMat);
+    wire.scale.setScalar(1.002);
+    wire.name = `${holder.name}__wire`;
+    holder.add(wire);
+  }
+  return holder;
+}
+
+function buildLineNode(g) {
+  const geom = new THREE.BufferGeometry();
+  const verts = new Float32Array(g.vertices || []);
+  geom.setAttribute("position", new THREE.BufferAttribute(verts, 3));
+  const mat = new THREE.LineBasicMaterial({
+    color: new THREE.Color(g.color || "#38bdf8"),
+    transparent: true,
+    opacity: 0.94,
+  });
+  const line = new THREE.Line(geom, mat);
+  line.name = String(g.id || "line");
+  line.userData = { sciId: g.id, kind: "line", name: g.name || g.id, vertexCount: verts.length / 3 };
+  return line;
+}
+
+function buildVectorsNode(g) {
+  const grp = new THREE.Group();
+  grp.name = String(g.id || "vectors");
+  grp.userData = { sciId: g.id, kind: "vectors", name: g.name || g.id };
+  const colorHex = new THREE.Color(g.color || "#38bdf8").getHex();
+  const arr = Array.isArray(g.vectors) ? g.vectors : [];
+  for (const v of arr) {
+    if (!Array.isArray(v.origin) || !Array.isArray(v.dir)) continue;
+    const dir = new THREE.Vector3(v.dir[0], v.dir[1], v.dir[2]);
+    const len = dir.length();
+    if (len < 1e-4) continue;
+    const origin = new THREE.Vector3(v.origin[0], v.origin[1], v.origin[2]);
+    const arrow = new THREE.ArrowHelper(dir.normalize(), origin, len, colorHex, Math.min(0.18, len * 0.32), Math.min(0.10, len * 0.2));
+    grp.add(arrow);
+  }
+  return grp;
+}
+
+function buildParticlesNode(g) {
+  const grp = new THREE.Group();
+  grp.name = String(g.id || "particles");
+  const bodies = Array.isArray(g.bodies) ? g.bodies : [];
+  const frames = Array.isArray(g.frames) ? g.frames : [];
+  const spheres = [];
+  for (let i = 0; i < bodies.length; i++) {
+    const b = bodies[i];
+    const r = Math.max(0.06, Math.min(0.45, Number(b.radius) || 0.14));
+    const mat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(b.color || "#fbbf24"),
+      emissive: new THREE.Color(b.color || "#fbbf24"),
+      emissiveIntensity: 0.35,
+      roughness: 0.25,
+      metalness: 0.2,
+    });
+    const sphere = new THREE.Mesh(new THREE.SphereGeometry(r, 20, 16), mat);
+    sphere.name = b.name || `body_${i}`;
+    if (frames[0]?.positions?.[i]) {
+      const p = frames[0].positions[i];
+      sphere.position.set(p[0], p[1], p[2]);
+    }
+    grp.add(sphere);
+    spheres.push(sphere);
+  }
+  grp.userData = { sciId: g.id, kind: "particles", name: g.name || g.id, frames, spheres };
+  return grp;
+}
+
+/**
+ * Construye o actualiza in-place un grupo Three.js a partir de un payload `seraph.sci3d.v1`.
+ * Retorna `{ group, updatedInPlace }`.
+ */
+export function buildOrUpdateDynamicGroup(existingGroup, payload) {
+  const geometries = Array.isArray(payload?.geometries) ? payload.geometries : [];
+  // Intentar actualización in-place si la escena y el conjunto de geometrías mantienen idéntica topología
+  if (
+    existingGroup &&
+    existingGroup.userData?.sceneId === payload?.scene_id &&
+    existingGroup.children.length === geometries.length
+  ) {
+    let canUpdateInPlace = true;
+    for (let i = 0; i < geometries.length; i++) {
+      const g = geometries[i];
+      const child = existingGroup.children[i];
+      if (!child || child.userData?.sciId !== g.id || child.userData?.kind !== g.kind) {
+        canUpdateInPlace = false;
+        break;
+      }
+      if (g.kind === "mesh") {
+        const vCount = (g.vertices?.length || 0) / 3;
+        const iCount = g.indices?.length || 0;
+        if (child.userData.vertexCount !== vCount || child.userData.indexCount !== iCount) {
+          canUpdateInPlace = false;
+          break;
+        }
+      } else if (g.kind === "vectors") {
+        canUpdateInPlace = false;
+        break;
+      }
+    }
+
+    if (canUpdateInPlace) {
+      for (let i = 0; i < geometries.length; i++) {
+        const g = geometries[i];
+        const child = existingGroup.children[i];
+        if (g.kind === "mesh") {
+          const solid = child.children[0];
+          const geom = solid?.geometry;
+          if (geom) {
+            const posAttr = geom.getAttribute("position");
+            if (posAttr && g.vertices) {
+              posAttr.array.set(g.vertices);
+              posAttr.needsUpdate = true;
+            }
+            const normAttr = geom.getAttribute("normal");
+            if (normAttr && g.normals && g.normals.length === normAttr.array.length) {
+              normAttr.array.set(g.normals);
+              normAttr.needsUpdate = true;
+            } else {
+              geom.computeVertexNormals();
+            }
+            const colAttr = geom.getAttribute("color");
+            if (colAttr && g.colors && g.colors.length === colAttr.array.length) {
+              colAttr.array.set(g.colors);
+              colAttr.needsUpdate = true;
+            }
+          }
+          child.userData.frames = Array.isArray(g.frames) ? g.frames : [];
+        } else if (g.kind === "line") {
+          const posAttr = child.geometry?.getAttribute?.("position");
+          if (posAttr && g.vertices && g.vertices.length === posAttr.array.length) {
+            posAttr.array.set(g.vertices);
+            posAttr.needsUpdate = true;
+          }
+        } else if (g.kind === "particles") {
+          child.userData.frames = Array.isArray(g.frames) ? g.frames : [];
+        }
+      }
+      existingGroup.userData.revision = payload?.revision || 1;
+      return { group: existingGroup, updatedInPlace: true };
+    }
+  }
+
+  const root = new THREE.Group();
+  root.userData = {
+    sceneId: payload?.scene_id || "",
+    revision: payload?.revision || 1,
+    schema: payload?.schema_version || "seraph.sci3d.v1",
+  };
+  for (const g of geometries) {
+    if (g.kind === "mesh") root.add(buildMeshNode(g));
+    else if (g.kind === "line") root.add(buildLineNode(g));
+    else if (g.kind === "vectors") root.add(buildVectorsNode(g));
+    else if (g.kind === "particles") root.add(buildParticlesNode(g));
+  }
+  return { group: root, updatedInPlace: false };
+}
+
+/**
+ * Interpola suavemente estados temporales (superficies animadas y partículas 3D)
+ * para cualquier instante normalizado `u ∈ [0, 1]` sin alterar el cálculo físico.
+ */
+export function applyTemporalInterpolation(group, uNorm) {
+  if (!group) return false;
+  const u = Math.max(0, Math.min(1, Number(uNorm) || 0));
+  let updated = false;
+
+  for (const child of group.children) {
+    const frames = child.userData?.frames;
+    if (!Array.isArray(frames) || frames.length < 2) continue;
+    const fPos = u * (frames.length - 1);
+    const i0 = Math.min(frames.length - 1, Math.floor(fPos));
+    const i1 = Math.min(frames.length - 1, i0 + 1);
+    const alpha = fPos - i0;
+    const f0 = frames[i0];
+    const f1 = frames[i1];
+
+    if (child.userData.kind === "mesh" && Array.isArray(f0.y) && Array.isArray(f1.y)) {
+      const solid = child.children[0];
+      const geom = solid?.geometry;
+      const posAttr = geom?.getAttribute?.("position");
+      const colAttr = geom?.getAttribute?.("color");
+      if (posAttr && f0.y.length === posAttr.count) {
+        for (let k = 0; k < posAttr.count; k++) {
+          const yVal = f0.y[k] + (f1.y[k] - f0.y[k]) * alpha;
+          posAttr.setY(k, yVal);
+        }
+        posAttr.needsUpdate = true;
+        geom.computeVertexNormals();
+        if (colAttr && Array.isArray(f0.colors) && Array.isArray(f1.colors) && f0.colors.length === colAttr.array.length) {
+          for (let k = 0; k < colAttr.array.length; k++) {
+            colAttr.array[k] = f0.colors[k] + (f1.colors[k] - f0.colors[k]) * alpha;
+          }
+          colAttr.needsUpdate = true;
+        }
+        updated = true;
+      }
+    } else if (child.userData.kind === "particles" && Array.isArray(child.userData.spheres)) {
+      const spheres = child.userData.spheres;
+      const p0 = f0.positions || [];
+      const p1 = f1.positions || [];
+      for (let bi = 0; bi < spheres.length; bi++) {
+        if (!p0[bi] || !p1[bi]) continue;
+        spheres[bi].position.set(
+          p0[bi][0] + (p1[bi][0] - p0[bi][0]) * alpha,
+          p0[bi][1] + (p1[bi][1] - p0[bi][1]) * alpha,
+          p0[bi][2] + (p1[bi][2] - p0[bi][2]) * alpha
+        );
+      }
+      updated = true;
+    }
+  }
+  return updated;
+}
+
+/** Aplica desplazamiento de vista explosionada para ensamblajes CAD sin recrear mallas. */
+export function applyExplodeFactor(group, factor = 0) {
+  if (!group) return;
+  const f = Math.max(0, Math.min(2.5, Number(factor) || 0));
+  for (const child of group.children) {
+    const vec = child.userData?.baseOffset;
+    if (Array.isArray(vec) && vec.length === 3) {
+      child.position.set(vec[0] * f, vec[1] * f, vec[2] * f);
+    }
+  }
+}

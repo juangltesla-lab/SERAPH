@@ -1194,6 +1194,29 @@ async function handleUiCommand(cmd) {
     }
     return;
   }
+  if (action === "sci3d_load" && cmd.scene) {
+    toggleSheet(null, false);
+    if (cmd.open_lab !== false) {
+      labLockedForTurn = true;
+      setMode("lab");
+    }
+    const simCtrl = lab.openSim3D?.();
+    const ok = Boolean(simCtrl?.loadDynamicScene?.(cmd.scene, { preserveCamera: Boolean(cmd.preserve_camera) }));
+    syncUniversalGestureContext({ mode: "lab", tab: "calculus", calcDomain: "sim3d", objectId: cmd.scene.scene_id });
+    ackOk = ok;
+    ackDetail = cmd.scene.scene_id || "sci3d";
+    return;
+  }
+  if (action === "hologram_open") {
+    window.open("/hologram", "seraph_hologram_output", "width=1080,height=760,menubar=no,toolbar=no,location=no,status=no");
+    setTimeout(() => {
+      window.__SERAPH_SIM3D__?.broadcastHologramSync?.("scene");
+      window.__SERAPH_CAD__?.broadcastHologramSync?.("scene");
+    }, 450);
+    ackOk = true;
+    ackDetail = "hologram_opened";
+    return;
+  }
   if (action === "math_studio_open" && cmd.payload) {
     toggleSheet(null, false);
     if (cmd.open_lab !== false) {
