@@ -32,10 +32,10 @@ async function ensureLandmarker(delegate = "CPU") {
       delegate: normalized,
     },
     runningMode: "VIDEO",
-    numHands: 1,
-    minHandDetectionConfidence: 0.55,
-    minHandPresenceConfidence: 0.55,
-    minTrackingConfidence: 0.55,
+    numHands: 2,
+    minHandDetectionConfidence: 0.45,
+    minHandPresenceConfidence: 0.45,
+    minTrackingConfidence: 0.45,
   });
   activeDelegate = normalized;
   lastVideoTs = -1;
@@ -76,9 +76,16 @@ self.onmessage = async (event) => {
       const res = landmarker.detectForVideo(bitmap, ts);
       const inferMs = performance.now() - t0;
 
-      const hand = res?.landmarks?.[0] || null;
-      const handedness = res?.handedness?.[0]?.[0]?.categoryName || null;
-      const score = res?.handedness?.[0]?.[0]?.score ?? 0;
+      const allLandmarks = Array.isArray(res?.landmarks) ? res.landmarks : [];
+      const allHandedness = Array.isArray(res?.handedness)
+        ? res.handedness.map((h) => h?.[0]?.categoryName || null)
+        : [];
+      const allScores = Array.isArray(res?.handedness)
+        ? res.handedness.map((h) => Number(h?.[0]?.score ?? 0))
+        : [];
+      const hand = allLandmarks[0] || null;
+      const handedness = allHandedness[0] || null;
+      const score = allScores[0] ?? 0;
 
       self.postMessage({
         type: "result",
@@ -86,6 +93,9 @@ self.onmessage = async (event) => {
         landmarks: hand,
         handedness,
         score,
+        allLandmarks,
+        allHandedness,
+        allScores,
         inferMs: Number(inferMs.toFixed(2)),
         timestampMs: ts,
         delegate: activeDelegate,

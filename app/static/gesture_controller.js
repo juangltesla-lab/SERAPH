@@ -28,6 +28,48 @@ export const HIGH_FIVE_FSM = Object.freeze({
   COOLDOWN: "COOLDOWN",
 });
 
+export const HIGH_FIVE_CALIBRATION_STORAGE_KEY = "seraph.highfive.calibration.v1";
+
+export const HIGH_FIVE_DEFAULT_CALIBRATION = Object.freeze({
+  calibrated: false,
+  farScale: 0.115,
+  nearScale: 0.160,
+  lightingProfile: "normal", // "normal" | "low" | "bright_ring"
+  ambientLuma: 120,
+  cameraLabel: "",
+  updatedAt: null,
+});
+
+export function computeAdaptiveHighFiveThresholds(cal = {}) {
+  const farScale = clamp(Number(cal.farScale) || HIGH_FIVE_DEFAULT_CALIBRATION.farScale, 0.045, 0.24);
+  const rawNear = Number(cal.nearScale) || HIGH_FIVE_DEFAULT_CALIBRATION.nearScale;
+  const nearScale = clamp(Math.max(rawNear, farScale * 1.18), farScale + 0.018, 0.42);
+  const fullRatio = nearScale / Math.max(0.04, farScale);
+  const light = String(cal.lightingProfile || "normal");
+
+  // Adaptación proporcional al recorrido real calibrado (no exige un 40-60% rígido si la cámara/distancia da 22-35%)
+  const minScaleGrowth = clamp(1.0 + (fullRatio - 1.0) * 0.54, 1.16, 1.48);
+  const proximityThreshold = clamp(farScale + (nearScale - farScale) * 0.56, 0.085, 0.32);
+  const armMaxScale = clamp(nearScale * 1.04, 0.20, 0.34);
+  const withdrawRatio = clamp(0.84 - (fullRatio - 1.2) * 0.08, 0.76, 0.88);
+  const minHandConfidence = light === "low" ? 0.56 : (light === "bright_ring" ? 0.66 : 0.72);
+  const minOpenPalmConfidence = light === "low" ? 0.58 : 0.64;
+  const minApproachRelVel = light === "low" ? 0.15 : 0.18;
+
+  return {
+    farScale: Number(farScale.toFixed(4)),
+    nearScale: Number(nearScale.toFixed(4)),
+    minScaleGrowth: Number(minScaleGrowth.toFixed(3)),
+    proximityThreshold: Number(proximityThreshold.toFixed(4)),
+    armMaxScale: Number(armMaxScale.toFixed(4)),
+    withdrawRatio: Number(withdrawRatio.toFixed(3)),
+    minHandConfidence: Number(minHandConfidence.toFixed(2)),
+    minOpenPalmConfidence: Number(minOpenPalmConfidence.toFixed(2)),
+    minApproachRelVel: Number(minApproachRelVel.toFixed(2)),
+    lightingProfile: light,
+  };
+}
+
 export const ACTUATOR_SAFETY_LIMITS = Object.freeze({
   maxAngularVelRadS: 2.2,
   maxForceRatio: 0.45,
@@ -119,8 +161,10 @@ function clamp(v, lo, hi) {
 export function createGestureController({
   cameraControl,
   onRotate,
+  onTwoHandZoom,
   onReflex,
   onHandPose,
+  onHighFiveDiagnostics,
   isBusyForStop,
   isVoiceActive,
   onStateChange,
@@ -128,12 +172,24 @@ export function createGestureController({
   onTelemetry,
   onError,
 } = {}) {
+  let savedCal = { ...HIGH_FIVE_DEFAULT_CALIBRATION };
+  try {
+    if (typeof localStorage !== "undefined") {
+      const raw = localStorage.getItem(HIGH_FIVE_CALIBRATION_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") savedCal = { ...savedCal, ...parsed };
+      }
+    }
+  } catch {}
+  const initAdaptive = computeAdaptiveHighFiveThresholds(savedCal);
+
   const config = {
     enabled: false,
     visible: true,
-    manipulationEnabled: true, // Pinza 3D
-    reflexEnabled: true,       // SERAPH Reflex: High Five veloz + palma abierta (stop < 500 ms) + bajar mano (volumen)
-    targetHz: 24,              // ~24 Hz (~41 ms ciclo) para respuesta orgánica inmediata en High Five
+    manipulationEnabled: true, // Pinza 3D / universal
+    reflexEnabled: true,       // SERAPH Reflex: High Five dinámico calibrado + palma abierta STOP + bajar mano
+    targetHz: 24,              // ~24 Hz (~41 ms ciclo)
     delegate: "GPU",           // "GPU" (Intel UHD) | "CPU" con respaldo automático
     preferWorker: true,
     mirrorX: true,
@@ -142,19 +198,24 @@ export function createGestureController({
     deadzone: 0.012,           // radio en coords normalizadas [0.005, 0.04]
     pinchEnterRatio: 0.36,     // umbral entrada pinza normalizada por tamaño de mano
     pinchExitRatio: 0.48,      // histéresis de salida para evitar rebote
-    palmHoldMs: 280,           // confirmación temporal de palma abierta estática (< 500 ms)
+    palmHoldMs: 320,           // confirmación temporal de palma abierta estática (< 500 ms)
     palmCooldownMs: 1800,      // enfriamiento anti-doble disparo
     swipeCooldownMs: 1500,     // enfriamiento para gesto descendente de volumen
-    // Calibración experimental de High Five dinámico (Sección 5 — cero activación estática)
-    hfMinConfidence: 0.80,     // confianza mínima MediaPipe (80%)
-    hfWindowMinMs: 220,        // ventana mínima de trayectoria de aproximación
-    hfWindowMaxMs: 850,        // historial temporal máximo (300–800 ms)
-    hfMinScaleGrowth: 1.42,    // incremento de escala aparente mínimo (+42%, rango 40–60%)
-    hfProximityThreshold: 0.155, // umbral de proximidad de palma aparente (~15.5% de altura de cuadro)
-    hfMinConfirmFrames: 3,     // confirmación sostenida durante varios fotogramas
+    // Calibración adaptativa de High Five dinámico (Sección 8 — recuperado + calibrable)
+    hfMinConfidence: initAdaptive.minHandConfidence,
+    hfMinOpenPalmConfidence: initAdaptive.minOpenPalmConfidence,
+    hfWindowMinMs: 150,        // duración mínima de trayectoria de aproximación
+    hfWindowMaxMs: 950,        // historial temporal máximo
+    hfMinScaleGrowth: initAdaptive.minScaleGrowth,
+    hfProximityThreshold: initAdaptive.proximityThreshold,
+    hfArmMaxScale: initAdaptive.armMaxScale,
+    hfMinApproachRelVel: initAdaptive.minApproachRelVel,
+    hfMinConfirmFrames: 2,     // fotogramas consecutivos / confirmados de aproximación sostenida
+    hfTrackingLossGraceMs: 240,// tolerancia breve a pérdida de tracking durante movimiento rápido
     hfCooldownMs: 1500,        // enfriamiento mínimo de 1.5 s
-    hfWithdrawRatio: 0.78,     // rearme obligatorio tras retirar la mano (< 78% del pico)
-    hfMaxLateralRatio: 0.65,   // rechaza saludo lateral y gesticulación explicativa
+    hfWithdrawRatio: initAdaptive.withdrawRatio,
+    hfMaxLateralRatio: 0.78,   // rechaza saludo lateral sin castigar ligera curva natural del brazo
+    hfAutoContrast: true,      // asistencia ligera de contraste en poca luz
     baseGainRad: 4.4,          // rad por unidad normalizada de recorrido
     maxStepRad: 0.16,          // tope angular por paso (protección contra saltos)
     maxAngularVel: 3.0,        // rad/s máximo
@@ -188,9 +249,22 @@ export function createGestureController({
   let hfBaselineTimeMs = 0;
   let hfBaselineCenter = null;
   let hfPeakScale = 0;
+  let hfApproachPeakScale = 0;
   let hfApproachFrames = 0;
+  let hfStallFrames = 0;
+  let hfScaleEma = 0;
+  let hfLastValidMs = 0;
+  let hfConsecutiveDetected = 0;
+  let hfMissGapMs = 0;
   let hfMustWithdraw = false;
   let hfCooldownUntilMs = 0;
+  let hfCalibration = { ...savedCal, ...initAdaptive };
+  let hfCalibrationCapture = null; // { step: 'far'|'near', endsAtMs, samples: [], onProgress, onDone }
+  let lastHighFiveDiag = null;
+  const highFiveDiagLog = [];
+  let lastLightingSampleMs = 0;
+  let activeLightingInfo = { luma: 120, contrast: 40, lightingProfile: "normal", softwareFilter: "none" };
+  let prevTwoHandDist = null;
   let lastHandPose = null;   // { detected, isOpenPalm, upright, x, y, handScale, hfState, tsMs }
   const scaleTrail = [];     // historial temporal { scale, x, y, tsMs } para trayectoria 300–800 ms
   let lastCentroid = null;   // { x, y, tsMs }
@@ -285,14 +359,77 @@ export function createGestureController({
     hfBaselineScale = 0;
     hfBaselineTimeMs = 0;
     hfBaselineCenter = null;
+    hfApproachPeakScale = 0;
     hfApproachFrames = 0;
+    hfStallFrames = 0;
     if (clearWithdraw) {
       hfMustWithdraw = false;
       hfPeakScale = 0;
+      hfScaleEma = 0;
       if (highFiveFsm !== HIGH_FIVE_FSM.COOLDOWN) highFiveFsm = HIGH_FIVE_FSM.IDLE;
     } else if (highFiveFsm === HIGH_FIVE_FSM.ARMED || highFiveFsm === HIGH_FIVE_FSM.APPROACHING) {
       highFiveFsm = HIGH_FIVE_FSM.IDLE;
     }
+  }
+
+  function applyCalibration(partial = {}, { persist = true } = {}) {
+    const merged = {
+      ...hfCalibration,
+      ...partial,
+      calibrated: partial.calibrated !== undefined ? Boolean(partial.calibrated) : true,
+      updatedAt: new Date().toISOString(),
+    };
+    const adaptive = computeAdaptiveHighFiveThresholds(merged);
+    hfCalibration = { ...merged, ...adaptive };
+    config.hfMinConfidence = adaptive.minHandConfidence;
+    config.hfMinOpenPalmConfidence = adaptive.minOpenPalmConfidence;
+    config.hfMinScaleGrowth = adaptive.minScaleGrowth;
+    config.hfProximityThreshold = adaptive.proximityThreshold;
+    config.hfArmMaxScale = adaptive.armMaxScale;
+    config.hfWithdrawRatio = adaptive.withdrawRatio;
+    config.hfMinApproachRelVel = adaptive.minApproachRelVel;
+    if (persist) {
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem(HIGH_FIVE_CALIBRATION_STORAGE_KEY, JSON.stringify(hfCalibration));
+        }
+      } catch {}
+    }
+    emitState(true);
+    return { ...hfCalibration };
+  }
+
+  function resetCalibration() {
+    try {
+      if (typeof localStorage !== "undefined") localStorage.removeItem(HIGH_FIVE_CALIBRATION_STORAGE_KEY);
+    } catch {}
+    return applyCalibration({ ...HIGH_FIVE_DEFAULT_CALIBRATION, calibrated: false }, { persist: false });
+  }
+
+  function startCalibrationCapture(step = "far", { durationMs = 1500, onProgress, onDone } = {}) {
+    const mode = step === "near" ? "near" : "far";
+    const now = performance.now();
+    hfCalibrationCapture = {
+      step: mode,
+      startedAtMs: now,
+      endsAtMs: now + clamp(Number(durationMs) || 1500, 600, 4000),
+      samples: [],
+      confSamples: [],
+      onProgress,
+      onDone,
+    };
+    return { active: true, step: mode, durationMs: hfCalibrationCapture.endsAtMs - now };
+  }
+
+  function cancelCalibrationCapture() {
+    hfCalibrationCapture = null;
+  }
+
+  function pushHighFiveDiag(diag) {
+    lastHighFiveDiag = diag;
+    highFiveDiagLog.push(diag);
+    if (highFiveDiagLog.length > 60) highFiveDiagLog.shift();
+    try { onHighFiveDiagnostics?.(diag); } catch {}
   }
 
   function resetManipulationState({ resetFilters = true, handAbsent = false } = {}) {
@@ -317,12 +454,14 @@ export function createGestureController({
   }
 
   /**
-   * Clasifica postura anatómica y trayectoria dinámica de aproximación de la mano (Sección 5):
-   * - High Five FSM estricta: IDLE -> ARMED -> APPROACHING -> TRIGGERED -> COOLDOWN -> IDLE.
-   *   Jamás dispara al levantar o sostener la palma estática, al saludar lateralmente, al alejar
+   * Clasifica postura anatómica y trayectoria dinámica de aproximación de la mano (Sección 8):
+   * - High Five FSM calibrada: IDLE -> ARMED -> APPROACHING -> TRIGGERED -> COOLDOWN -> IDLE.
+   * - Registra diagnóstico completo en cada fotograma (confianza mano, confianza palma abierta,
+   *   tamaño aparente, orientación, velocidad relativa de aproximación, continuidad de seguimiento,
+   *   estado FSM y condición exacta que impide la activación).
+   * - Tolerancia controlada a breves pérdidas de tracking (hfTrackingLossGraceMs) sin falsos disparos.
+   * - Nunca dispara al levantar o sostener la palma estática, al saludar lateralmente, al alejar
    *   la mano ni al mantenerla cerca tras disparar (exige retirada obligatoria + cooldown 1.5 s).
-   * - Jamás interpreta la coordenada Z relativa de MediaPipe como distancia métrica absoluta;
-   *   estima la aproximación mediante la variación temporal del tamaño aparente 2D de la palma.
    * - Mutuamente excluyente con STOP (palma estática), saludo lateral y pinza 3D.
    */
   function evaluateReflexGestures(landmarks, handScale, pinchRatio, rawPinchRatio, nowMs, confidence = 0.92) {
@@ -334,32 +473,45 @@ export function createGestureController({
     const pinkyMcp = landmarks[17];
     const distW = (idx) => Math.hypot(landmarks[idx].x - wrist.x, landmarks[idx].y - wrist.y);
 
-    // Tamaño aparente 2D de la palma (sin depender de la coordenada Z relativa de MediaPipe)
+    // Tamaño aparente 2D de la palma (jamás usar coordenada Z relativa de MediaPipe como distancia absoluta)
     const palmWidth = Math.hypot(indexMcp.x - pinkyMcp.x, indexMcp.y - pinkyMcp.y);
     const handSpan = Math.hypot(wrist.x - middleTip.x, wrist.y - middleTip.y);
     const apparentSize = Math.max(handScale, palmWidth * 1.18, handSpan * 0.54);
+    hfScaleEma = hfScaleEma > 0 ? (hfScaleEma * 0.55 + apparentSize * 0.45) : apparentSize;
+    const smoothedSize = hfScaleEma;
 
-    const extendedCount = [
+    const fingerPairs = [
       [8, 6],   // índice
       [12, 10], // medio
       [16, 14], // anular
       [20, 18], // meñique
-    ].filter(([tip, pip]) =>
-      (distW(tip) - distW(pip)) >= 0.12 * handScale ||
-      (landmarks[tip].y < landmarks[pip].y - 0.015 * Math.max(0.08, handScale))
-    ).length;
-    const strictExtended = [
-      [8, 6], [12, 10], [16, 14], [20, 18],
-    ].filter(([tip, pip]) => (distW(tip) - distW(pip)) >= 0.20 * handScale).length;
+    ];
+    let extScoreSum = 0;
+    const extendedCount = fingerPairs.filter(([tip, pip]) => {
+      const radialExt = (distW(tip) - distW(pip)) / Math.max(0.04, handScale);
+      const vertExt = (landmarks[pip].y - landmarks[tip].y) / Math.max(0.04, handScale);
+      extScoreSum += clamp(Math.max(radialExt / 0.22, vertExt / 0.18), 0, 1);
+      return radialExt >= 0.10 || vertExt >= 0.08;
+    }).length;
+    const strictExtended = fingerPairs.filter(([tip, pip]) => (distW(tip) - distW(pip)) >= 0.18 * handScale).length;
     const thumbSpread = Math.hypot(landmarks[4].x - landmarks[5].x, landmarks[4].y - landmarks[5].y) / Math.max(0.04, handScale);
 
     const cx = (landmarks[0].x + landmarks[5].x + landmarks[9].x + landmarks[17].x) * 0.25;
     const cy = (landmarks[0].y + landmarks[5].y + landmarks[9].y + landmarks[17].y) * 0.25;
-    const isUpright = (middleTip.y < wrist.y + 0.04 * Math.max(0.08, handScale)) && (middleMcp.y < wrist.y);
+    const isUpright = (middleTip.y < wrist.y + 0.08 * Math.max(0.08, handScale)) && (middleMcp.y < wrist.y + 0.02);
 
-    // Estimación de orientación frontal de la palma (ancho de palma respecto a altura evita manos de perfil)
+    // Orientación frontal de la palma (permite leve inclinación natural sin aceptar perfil puro)
     const palmAspect = palmWidth / Math.max(0.03, handScale);
-    const palmFacingCamera = palmAspect >= 0.42;
+    const palmFacingCamera = palmAspect >= 0.36;
+
+    // Confianza continua de palma abierta (0..1) + confianza combinada de mano (evita falso rechazo por dip de handedness)
+    const pinchOpenScore = clamp((rawPinchRatio - 0.36) / 0.30, 0, 1);
+    const aspectScore = clamp((palmAspect - 0.26) / 0.30, 0, 1);
+    const openPalmConfidence = Number(
+      clamp((extScoreSum / 4) * 0.55 + pinchOpenScore * 0.25 + aspectScore * 0.20, 0, 1).toFixed(3)
+    );
+    const rawConf = Number.isFinite(Number(confidence)) ? Number(confidence) : 0.85;
+    const handConfidence = Number(clamp(rawConf, 0, 1).toFixed(3));
 
     let speedNorm = 0;
     let lateralSpeedX = 0;
@@ -370,24 +522,84 @@ export function createGestureController({
     }
     lastCentroid = { x: cx, y: cy, tsMs: nowMs };
 
-    // Mano abierta disjunta de pinza 3D (< 0.36)
-    const isOpenPalm = extendedCount >= 3 && rawPinchRatio > 0.48 && (thumbSpread > 0.24 || extendedCount === 4) && palmFacingCamera;
-    const isOpenPalmStrict = strictExtended === 4 && thumbSpread > 0.34 && pinchRatio > 0.58 && palmFacingCamera;
-    const confOk = Number(confidence) >= config.hfMinConfidence;
+    const isOpenPalm =
+      extendedCount >= 3 &&
+      rawPinchRatio > 0.44 &&
+      openPalmConfidence >= config.hfMinOpenPalmConfidence &&
+      (thumbSpread > 0.20 || extendedCount === 4) &&
+      palmFacingCamera;
+    const isOpenPalmStrict = strictExtended === 4 && thumbSpread > 0.32 && pinchRatio > 0.56 && palmFacingCamera;
+    const confOk = handConfidence >= config.hfMinConfidence;
 
-    // Historial temporal 300–800 ms para escala aparente y trayectoria lateral
-    let scaleVel = 0;
-    if (scaleTrail.length > 0) {
-      const prevS = scaleTrail[scaleTrail.length - 1];
-      const dtS = Math.max(0.012, (nowMs - prevS.tsMs) / 1000.0);
-      scaleVel = (apparentSize - prevS.scale) / dtS;
+    // Captura guiada para el modo de calibración visual (Posición distante / Posición cercana)
+    if (hfCalibrationCapture) {
+      const cap = hfCalibrationCapture;
+      if (isOpenPalm && isUpright && confOk) {
+        cap.samples.push(smoothedSize);
+        cap.confSamples.push(handConfidence);
+      }
+      const progress = clamp((nowMs - cap.startedAtMs) / Math.max(1, cap.endsAtMs - cap.startedAtMs), 0, 1);
+      try {
+        cap.onProgress?.({
+          step: cap.step,
+          progress: Number(progress.toFixed(2)),
+          sampleCount: cap.samples.length,
+          currentScale: Number(smoothedSize.toFixed(4)),
+          openPalmConfidence,
+        });
+      } catch {}
+      if (nowMs >= cap.endsAtMs) {
+        hfCalibrationCapture = null;
+        const sorted = cap.samples.slice().sort((a, b) => a - b);
+        const medianScale = sorted.length
+          ? sorted[Math.floor(sorted.length / 2)]
+          : (cap.step === "far" ? hfCalibration.farScale : hfCalibration.nearScale);
+        const ok = sorted.length >= 4;
+        const updated = ok
+          ? applyCalibration({
+              [cap.step === "far" ? "farScale" : "nearScale"]: Number(medianScale.toFixed(4)),
+              lightingProfile: activeLightingInfo.lightingProfile,
+              ambientLuma: activeLightingInfo.luma,
+              cameraLabel: cameraControl?.getStatus?.()?.deviceLabel || "",
+            })
+          : { ...hfCalibration };
+        try {
+          cap.onDone?.({
+            ok,
+            step: cap.step,
+            sampleCount: sorted.length,
+            medianScale: Number(medianScale.toFixed(4)),
+            calibration: updated,
+            message: ok
+              ? `Posición ${cap.step === "far" ? "distante" : "cercana"} calibrada (${medianScale.toFixed(3)}, ${sorted.length} muestras).`
+              : "No se captaron suficientes muestras de palma abierta. Mantén la palma frente a la cámara e inténtalo de nuevo.",
+          });
+        } catch {}
+      }
     }
-    scaleTrail.push({ scale: apparentSize, x: cx, y: cy, tsMs: nowMs });
+
+    // Historial temporal suavizado para escala aparente y trayectoria lateral
+    let scaleVel = 0;
+    let relApproachVel = 0;
+    if (scaleTrail.length > 0) {
+      // Usar referencia de ~120–260 ms atrás si existe para estabilizar la velocidad frente a ruido de 1 frame
+      let refPt = scaleTrail[scaleTrail.length - 1];
+      for (let i = scaleTrail.length - 1; i >= 0; i--) {
+        if ((nowMs - scaleTrail[i].tsMs) >= 90) {
+          refPt = scaleTrail[i];
+          break;
+        }
+      }
+      const dtS = Math.max(0.025, (nowMs - refPt.tsMs) / 1000.0);
+      scaleVel = (smoothedSize - refPt.scale) / dtS;
+      relApproachVel = scaleVel / Math.max(0.05, hfBaselineScale || refPt.scale);
+    }
+    scaleTrail.push({ scale: smoothedSize, rawScale: apparentSize, x: cx, y: cy, tsMs: nowMs });
     while (scaleTrail.length > 0 && (nowMs - scaleTrail[0].tsMs) > config.hfWindowMaxMs) {
       scaleTrail.shift();
     }
 
-    // Detectar saludo lateral (oscilación horizontal / desplazamiento X dominante -> NO es High Five ni STOP)
+    // Detectar saludo lateral (oscilación horizontal o barrido X dominante sin acercamiento real)
     let lateralSpanX = 0;
     let xDirReversals = 0;
     if (scaleTrail.length >= 3) {
@@ -396,7 +608,7 @@ export function createGestureController({
         const dx = scaleTrail[i].x - scaleTrail[i - 1].x;
         minX = Math.min(minX, scaleTrail[i].x);
         maxX = Math.max(maxX, scaleTrail[i].x);
-        if (Math.abs(dx) > 0.012) {
+        if (Math.abs(dx) > 0.015) {
           const dir = dx > 0 ? 1 : -1;
           if (prevDir !== 0 && dir !== prevDir) xDirReversals++;
           prevDir = dir;
@@ -404,140 +616,235 @@ export function createGestureController({
       }
       lateralSpanX = maxX - minX;
     }
-    const isLateralWave = (xDirReversals >= 1 && lateralSpanX >= 0.08) || (lateralSpeedX >= 0.72 && scaleVel < 0.14);
+    const isLateralWave =
+      (xDirReversals >= 1 && lateralSpanX >= 0.095) ||
+      (lateralSpeedX >= 0.78 && relApproachVel < 0.25);
 
     // --- MÁQUINA DE ESTADOS HIGH FIVE: IDLE -> ARMED -> APPROACHING -> TRIGGERED -> COOLDOWN -> IDLE ---
     const voiceArmed = nowMs <= highFiveArmedUntilMs;
-    let hfScaleGrowth = hfBaselineScale > 0.03 ? apparentSize / hfBaselineScale : 1.0;
+    let hfScaleGrowth = hfBaselineScale > 0.03 ? smoothedSize / hfBaselineScale : 1.0;
+    let rejectionReason = "idle_waiting_open_palm";
 
     // 1. COOLDOWN y rearme obligatorio tras retirada de la mano
     if (highFiveFsm === HIGH_FIVE_FSM.COOLDOWN) {
-      if (apparentSize <= hfPeakScale * config.hfWithdrawRatio) {
+      if (smoothedSize <= hfPeakScale * config.hfWithdrawRatio) {
         hfMustWithdraw = false;
       }
       if (nowMs >= hfCooldownUntilMs && !hfMustWithdraw) {
         highFiveFsm = HIGH_FIVE_FSM.IDLE;
         hfPeakScale = 0;
         resetHighFiveTrack({ clearWithdraw: true });
+      } else {
+        rejectionReason = hfMustWithdraw ? "must_withdraw_hand" : "cooldown_active";
       }
     } else if (hfMustWithdraw) {
-      if (apparentSize <= hfPeakScale * config.hfWithdrawRatio) {
+      if (smoothedSize <= hfPeakScale * config.hfWithdrawRatio) {
         hfMustWithdraw = false;
         hfPeakScale = 0;
         highFiveFsm = HIGH_FIVE_FSM.IDLE;
+      } else {
+        rejectionReason = "must_withdraw_hand";
       }
     }
 
     let highFiveEvent = null;
     if (highFiveFsm !== HIGH_FIVE_FSM.COOLDOWN && !hfMustWithdraw) {
-      if (!confOk || !isOpenPalm || !isUpright || isLateralWave) {
-        // Postura inválida, baja confianza (< 80%) o saludo lateral -> volver limpio a IDLE
+      if (!confOk) {
+        rejectionReason = "low_hand_confidence";
+        if (highFiveFsm !== HIGH_FIVE_FSM.APPROACHING || (nowMs - hfLastValidMs) > config.hfTrackingLossGraceMs) {
+          resetHighFiveTrack({ clearWithdraw: false });
+        }
+      } else if (!isOpenPalm) {
+        rejectionReason = "palm_not_open";
+        if (highFiveFsm !== HIGH_FIVE_FSM.APPROACHING || (nowMs - hfLastValidMs) > 140) {
+          resetHighFiveTrack({ clearWithdraw: false });
+        }
+      } else if (!isUpright) {
+        rejectionReason = "hand_not_upright";
         resetHighFiveTrack({ clearWithdraw: false });
-      } else if (highFiveFsm === HIGH_FIVE_FSM.IDLE) {
-        // IDLE -> ARMED: palma abierta detectada inicialmente a distancia base moderada (no ya pegada)
-        if (apparentSize >= 0.055 && apparentSize <= 0.23) {
-          highFiveFsm = HIGH_FIVE_FSM.ARMED;
-          hfBaselineScale = apparentSize;
-          hfBaselineTimeMs = nowMs;
-          hfBaselineCenter = { x: cx, y: cy };
-          hfApproachFrames = 0;
-        }
-      } else if (highFiveFsm === HIGH_FIVE_FSM.ARMED) {
-        // Si la mano se aleja o lleva demasiado tiempo estática, recalibrar la base sin disparar jamás
-        if (apparentSize < hfBaselineScale * 0.96) {
-          hfBaselineScale = apparentSize;
-          hfBaselineTimeMs = nowMs;
-          hfBaselineCenter = { x: cx, y: cy };
-          hfApproachFrames = 0;
-        } else if ((nowMs - hfBaselineTimeMs) > config.hfWindowMaxMs && apparentSize < hfBaselineScale * 1.15) {
-          // Palma estática prolongada -> mantener ARMED con base fresca (NO disparar High Five)
-          hfBaselineScale = apparentSize;
-          hfBaselineTimeMs = nowMs;
-          hfBaselineCenter = { x: cx, y: cy };
-          hfApproachFrames = 0;
-        } else if (scaleVel >= 0.12 && apparentSize >= hfBaselineScale * 1.08) {
-          // ARMED -> APPROACHING: inicio claro de aproximación hacia la lente
-          highFiveFsm = HIGH_FIVE_FSM.APPROACHING;
-          hfApproachFrames = 1;
-        }
-      } else if (highFiveFsm === HIGH_FIVE_FSM.APPROACHING) {
-        const dtApproach = nowMs - hfBaselineTimeMs;
-        const deltaScale = apparentSize - hfBaselineScale;
-        hfScaleGrowth = hfBaselineScale > 0.03 ? apparentSize / hfBaselineScale : 1.0;
-        const lateralDrift = hfBaselineCenter
-          ? Math.hypot(cx - hfBaselineCenter.x, cy - hfBaselineCenter.y)
-          : 0;
-        const lateralRatio = deltaScale > 0.005 ? (lateralDrift / Math.max(0.06, deltaScale * 3.0)) : 9.9;
+      } else if (isLateralWave) {
+        rejectionReason = "lateral_wave_rejected";
+        resetHighFiveTrack({ clearWithdraw: false });
+      } else {
+        hfLastValidMs = nowMs;
+        if (highFiveFsm === HIGH_FIVE_FSM.IDLE) {
+          // IDLE -> ARMED: palma abierta a distancia razonable (adaptada a calibración)
+          if (smoothedSize >= 0.045 && smoothedSize <= config.hfArmMaxScale) {
+            highFiveFsm = HIGH_FIVE_FSM.ARMED;
+            hfBaselineScale = smoothedSize;
+            hfBaselineTimeMs = nowMs;
+            hfBaselineCenter = { x: cx, y: cy };
+            hfApproachPeakScale = smoothedSize;
+            hfApproachFrames = 0;
+            hfStallFrames = 0;
+            rejectionReason = "armed_waiting_approach";
+          } else {
+            rejectionReason = smoothedSize > config.hfArmMaxScale
+              ? "hand_already_too_close_for_baseline"
+              : "hand_too_small";
+          }
+        } else if (highFiveFsm === HIGH_FIVE_FSM.ARMED) {
+          // Recalibrar base si la mano se aleja o permanece estática prolongadamente (nunca dispara palma estática)
+          if (smoothedSize < hfBaselineScale * 0.96) {
+            hfBaselineScale = smoothedSize;
+            hfBaselineTimeMs = nowMs;
+            hfBaselineCenter = { x: cx, y: cy };
+            hfApproachPeakScale = smoothedSize;
+            hfApproachFrames = 0;
+            rejectionReason = "hand_receding_rebaselined";
+          } else if ((nowMs - hfBaselineTimeMs) > config.hfWindowMaxMs && smoothedSize < hfBaselineScale * 1.10) {
+            hfBaselineScale = smoothedSize;
+            hfBaselineTimeMs = nowMs;
+            hfBaselineCenter = { x: cx, y: cy };
+            hfApproachPeakScale = smoothedSize;
+            hfApproachFrames = 0;
+            rejectionReason = "static_palm_no_approach";
+          } else if (relApproachVel >= config.hfMinApproachRelVel && smoothedSize >= hfBaselineScale * 1.05) {
+            // ARMED -> APPROACHING: acercamiento deliberado confirmado
+            highFiveFsm = HIGH_FIVE_FSM.APPROACHING;
+            hfApproachPeakScale = smoothedSize;
+            hfApproachFrames = 1;
+            hfStallFrames = 0;
+            rejectionReason = "approaching_accumulating";
+          } else {
+            rejectionReason = "static_palm_no_approach";
+          }
+        } else if (highFiveFsm === HIGH_FIVE_FSM.APPROACHING) {
+          const dtApproach = nowMs - hfBaselineTimeMs;
+          hfApproachPeakScale = Math.max(hfApproachPeakScale, smoothedSize);
+          const deltaScale = smoothedSize - hfBaselineScale;
+          hfScaleGrowth = hfBaselineScale > 0.03 ? smoothedSize / hfBaselineScale : 1.0;
+          const lateralDrift = hfBaselineCenter
+            ? Math.hypot(cx - hfBaselineCenter.x, cy - hfBaselineCenter.y)
+            : 0;
+          const lateralRatio = deltaScale > 0.004 ? (lateralDrift / Math.max(0.05, deltaScale * 3.4)) : 9.9;
 
-        if (dtApproach > config.hfWindowMaxMs || scaleVel < -0.06 || apparentSize < hfBaselineScale * 1.02) {
-          // Se detuvo, se alejó o expiró la ventana temporal -> volver a ARMED con base actual
-          highFiveFsm = HIGH_FIVE_FSM.ARMED;
-          hfBaselineScale = apparentSize;
-          hfBaselineTimeMs = nowMs;
-          hfBaselineCenter = { x: cx, y: cy };
-          hfApproachFrames = 0;
-        } else if (scaleVel >= 0.04) {
-          hfApproachFrames++;
-        }
+          // Solo abortar si realmente retrocede (< 93% del pico o baja de base) o expira ventana
+          const genuinelyRetreating = smoothedSize < hfApproachPeakScale * 0.93 || smoothedSize < hfBaselineScale * 1.01;
+          if (dtApproach > config.hfWindowMaxMs || genuinelyRetreating) {
+            highFiveFsm = HIGH_FIVE_FSM.ARMED;
+            hfBaselineScale = smoothedSize;
+            hfBaselineTimeMs = nowMs;
+            hfBaselineCenter = { x: cx, y: cy };
+            hfApproachPeakScale = smoothedSize;
+            hfApproachFrames = 0;
+            hfStallFrames = 0;
+            rejectionReason = genuinelyRetreating ? "approach_retreated" : "approach_window_expired";
+          } else {
+            if (relApproachVel >= config.hfMinApproachRelVel * 0.45 || smoothedSize >= hfApproachPeakScale * 0.995) {
+              hfApproachFrames++;
+              hfStallFrames = 0;
+            } else {
+              hfStallFrames++;
+              if (hfStallFrames >= 5) {
+                highFiveFsm = HIGH_FIVE_FSM.ARMED;
+                hfBaselineScale = smoothedSize;
+                hfBaselineTimeMs = nowMs;
+                hfBaselineCenter = { x: cx, y: cy };
+                hfApproachFrames = 0;
+                hfStallFrames = 0;
+                rejectionReason = "approach_stalled";
+              }
+            }
+          }
 
-        const minGrowth = voiceArmed ? Math.max(1.30, config.hfMinScaleGrowth - 0.10) : config.hfMinScaleGrowth;
-        const minConfirm = Math.max(2, config.hfMinConfirmFrames);
-        const trajectoryValid = lateralRatio <= config.hfMaxLateralRatio || lateralDrift <= 0.14;
+          const minGrowth = voiceArmed ? Math.max(1.15, config.hfMinScaleGrowth - 0.06) : config.hfMinScaleGrowth;
+          const minConfirm = Math.max(2, config.hfMinConfirmFrames);
+          const trajectoryValid = lateralRatio <= config.hfMaxLateralRatio || lateralDrift <= 0.17;
+          const proxOk = smoothedSize >= config.hfProximityThreshold;
+          const growthOk = hfScaleGrowth >= minGrowth;
+          const durationOk = dtApproach >= config.hfWindowMinMs * 0.5;
+          const framesOk = hfApproachFrames >= minConfirm;
+          const cooldownOk = (nowMs - lastHighFiveFiredMs) >= config.hfCooldownMs;
 
-        if (
-          highFiveFsm === HIGH_FIVE_FSM.APPROACHING &&
-          hfApproachFrames >= minConfirm &&
-          dtApproach >= config.hfWindowMinMs * 0.5 &&
-          hfScaleGrowth >= minGrowth &&
-          apparentSize >= config.hfProximityThreshold &&
-          trajectoryValid &&
-          (nowMs - lastHighFiveFiredMs) >= config.hfCooldownMs
-        ) {
-          // APPROACHING -> TRIGGERED -> COOLDOWN (con rearme obligatorio tras retirada)
-          highFiveFsm = HIGH_FIVE_FSM.TRIGGERED;
-          lastHighFiveFiredMs = nowMs;
-          highFiveArmedUntilMs = 0;
-          hfPeakScale = apparentSize;
-          hfMustWithdraw = true;
-          hfCooldownUntilMs = nowMs + config.hfCooldownMs;
-          palmStartMs = 0;
-          palmTrail.length = 0;
-          scaleTrail.length = 0;
-          highFiveEvent = {
-            type: "high_five",
-            fsmState: HIGH_FIVE_FSM.TRIGGERED,
-            armed: voiceArmed,
-            approaching: true,
-            heldMs: Math.round(dtApproach),
-            confirmFrames: hfApproachFrames,
-            confidence: Number(Number(confidence).toFixed(3)),
-            x: cx,
-            y: cy,
-            baselineScale: Number(hfBaselineScale.toFixed(4)),
-            handScale: Number(apparentSize.toFixed(4)),
-            scaleGrowth: Number(hfScaleGrowth.toFixed(3)),
-            scaleVel: Number(scaleVel.toFixed(3)),
-            timestampMs: nowMs,
-          };
-          highFiveFsm = HIGH_FIVE_FSM.COOLDOWN;
-          hfBaselineScale = 0;
-          hfApproachFrames = 0;
+          if (highFiveFsm === HIGH_FIVE_FSM.APPROACHING) {
+            if (!framesOk) rejectionReason = "insufficient_confirm_frames";
+            else if (!durationOk) rejectionReason = "approach_too_brief";
+            else if (!growthOk) rejectionReason = "scale_growth_below_threshold";
+            else if (!proxOk) rejectionReason = "proximity_below_near_threshold";
+            else if (!trajectoryValid) rejectionReason = "lateral_drift_too_high";
+            else if (!cooldownOk) rejectionReason = "cooldown_active";
+            else {
+              // APPROACHING -> TRIGGERED -> COOLDOWN (una sola activación + rearme tras retirada)
+              rejectionReason = "triggered";
+              highFiveFsm = HIGH_FIVE_FSM.TRIGGERED;
+              lastHighFiveFiredMs = nowMs;
+              highFiveArmedUntilMs = 0;
+              hfPeakScale = smoothedSize;
+              hfMustWithdraw = true;
+              hfCooldownUntilMs = nowMs + config.hfCooldownMs;
+              palmStartMs = 0;
+              palmTrail.length = 0;
+              scaleTrail.length = 0;
+              highFiveEvent = {
+                type: "high_five",
+                fsmState: HIGH_FIVE_FSM.TRIGGERED,
+                armed: voiceArmed,
+                approaching: true,
+                heldMs: Math.round(dtApproach),
+                confirmFrames: hfApproachFrames,
+                confidence: handConfidence,
+                openPalmConfidence,
+                x: cx,
+                y: cy,
+                baselineScale: Number(hfBaselineScale.toFixed(4)),
+                handScale: Number(smoothedSize.toFixed(4)),
+                scaleGrowth: Number(hfScaleGrowth.toFixed(3)),
+                scaleVel: Number(scaleVel.toFixed(3)),
+                relApproachVel: Number(relApproachVel.toFixed(3)),
+                calibrated: Boolean(hfCalibration.calibrated),
+                lightingProfile: activeLightingInfo.lightingProfile,
+                timestampMs: nowMs,
+              };
+              highFiveFsm = HIGH_FIVE_FSM.COOLDOWN;
+              hfBaselineScale = 0;
+              hfApproachFrames = 0;
+              hfApproachPeakScale = 0;
+            }
+          }
         }
       }
     }
 
+    pushHighFiveDiag({
+      tsMs: Math.round(nowMs),
+      handConfidence,
+      openPalmConfidence,
+      apparentSize: Number(apparentSize.toFixed(4)),
+      smoothedSize: Number(smoothedSize.toFixed(4)),
+      palmAspect: Number(palmAspect.toFixed(3)),
+      upright: isUpright,
+      facingCamera: palmFacingCamera,
+      relativeApproachVel: Number(relApproachVel.toFixed(3)),
+      scaleGrowth: Number(hfScaleGrowth.toFixed(3)),
+      trackingContinuity: hfConsecutiveDetected,
+      missGapMs: Math.round(hfMissGapMs),
+      fsmState: highFiveEvent ? HIGH_FIVE_FSM.TRIGGERED : highFiveFsm,
+      rejectionReason,
+      thresholds: {
+        minScaleGrowth: config.hfMinScaleGrowth,
+        proximityThreshold: config.hfProximityThreshold,
+        minHandConfidence: config.hfMinConfidence,
+      },
+      lightingProfile: activeLightingInfo.lightingProfile,
+      ambientLuma: activeLightingInfo.luma,
+    });
+
     const poseObj = {
       detected: true,
       isOpenPalm,
+      openPalmConfidence,
       approaching: highFiveFsm === HIGH_FIVE_FSM.APPROACHING,
       highFiveFsm,
+      rejectionReason,
       isLateralWave,
       upright: isUpright,
-      confidence: Number(Number(confidence).toFixed(3)),
+      confidence: handConfidence,
       x: Number(cx.toFixed(4)),
       y: Number(cy.toFixed(4)),
-      handScale: Number(apparentSize.toFixed(4)),
+      handScale: Number(smoothedSize.toFixed(4)),
       scaleGrowth: Number(hfScaleGrowth.toFixed(3)),
+      relativeApproachVel: Number(relApproachVel.toFixed(3)),
       tsMs: nowMs,
     };
     lastHandPose = poseObj;
@@ -552,7 +859,13 @@ export function createGestureController({
     const busyNow = typeof isBusyForStop === "function" ? Boolean(isBusyForStop()) : true;
 
     // A. Gesto de interrupción: PALMA ABIERTA ESTÁTICA (mutuamente excluyente con High Five APPROACHING y saludo lateral)
-    const isStableOpenPalm = isOpenPalmStrict && pinchRatio > 0.62 && speedNorm < 0.48 && Math.abs(scaleVel) < 0.09 && !isLateralWave && highFiveFsm !== HIGH_FIVE_FSM.APPROACHING;
+    const isStableOpenPalm =
+      isOpenPalmStrict &&
+      pinchRatio > 0.60 &&
+      speedNorm < 0.42 &&
+      Math.abs(relApproachVel) < 0.12 &&
+      !isLateralWave &&
+      highFiveFsm !== HIGH_FIVE_FSM.APPROACHING;
     if (isStableOpenPalm && busyNow && !voiceArmed) {
       if (!palmStartMs) palmStartMs = nowMs;
       const heldMs = nowMs - palmStartMs;
@@ -710,10 +1023,10 @@ export function createGestureController({
         delegate: normalized,
       },
       runningMode: "VIDEO",
-      numHands: 1,
-      minHandDetectionConfidence: 0.55,
-      minHandPresenceConfidence: 0.55,
-      minTrackingConfidence: 0.55,
+      numHands: 2,
+      minHandDetectionConfidence: 0.45,
+      minHandPresenceConfidence: 0.45,
+      minTrackingConfidence: 0.45,
     });
     executionMode = "main-thread";
     activeDelegate = normalized;
@@ -813,24 +1126,60 @@ export function createGestureController({
    * Puede recibir landmarks reales de MediaPipe o landmarks sintéticos en pruebas automatizadas.
    * Retorna el paso procesado `{ fsmState, uiStatus, dYaw, dPitch, pinchRatio, hadJumpGuard }`.
    */
-  function processLandmarks(landmarks, timestampMs = performance.now(), handedness = null, confidence = 0.92) {
+  function processLandmarks(landmarks, timestampMs = performance.now(), handedness = null, confidence = 0.92, allHands = null) {
     if (!config.enabled) {
-      return { fsmState: GESTURE_FSM.DISABLED, highFiveFsm, uiStatus, dYaw: 0, dPitch: 0, pinchRatio: 1, hadJumpGuard: false };
+      return { fsmState: GESTURE_FSM.DISABLED, highFiveFsm, uiStatus, dYaw: 0, dPitch: 0, dZoom: 0, pinchRatio: 1, hadJumpGuard: false };
     }
 
     const nowMs = Number.isFinite(timestampMs) ? timestampMs : performance.now();
     const tsSec = nowMs / 1000.0;
     lastHandedness = handedness || lastHandedness;
 
-    // 1. PÉRDIDA DE SEGUIMIENTO O AUSENCIA DE MANO -> libera rearme obligatorio de High Five
+    // 1. PÉRDIDA DE SEGUIMIENTO O AUSENCIA DE MANO
+    // Tolerancia breve a 1-3 frames perdidos (hfTrackingLossGraceMs) durante aproximación rápida sin falsos disparos
     if (!Array.isArray(landmarks) || landmarks.length < 21) {
       lastLandmarks = null;
+      prevTwoHandDist = null;
       const wasManipulating = fsmState === GESTURE_FSM.GRABBING || fsmState === GESTURE_FSM.ROTATING;
+      if (!lostTimestamp && (hadHandRecently || wasManipulating || hfLastValidMs > 0)) {
+        lostTimestamp = nowMs;
+      }
+      hfMissGapMs = lostTimestamp ? Math.max(0, nowMs - lostTimestamp) : 0;
+      const withinHighFiveGrace =
+        (highFiveFsm === HIGH_FIVE_FSM.ARMED || highFiveFsm === HIGH_FIVE_FSM.APPROACHING) &&
+        hfLastValidMs > 0 &&
+        (nowMs - hfLastValidMs) <= config.hfTrackingLossGraceMs;
+
+      if (withinHighFiveGrace) {
+        // Mantener base y trayectoria High Five brevemente ante blur de movimiento; nunca disparar sin mano
+        grabAnchor = null;
+        prevFiltered = null;
+        if (wasManipulating) setFsm(GESTURE_FSM.TRACKING, GESTURE_UI_STATUS.LOST);
+        pushHighFiveDiag({
+          tsMs: Math.round(nowMs),
+          handConfidence: 0,
+          openPalmConfidence: 0,
+          apparentSize: 0,
+          smoothedSize: Number(hfScaleEma.toFixed(4)),
+          palmAspect: 0,
+          upright: false,
+          facingCamera: false,
+          relativeApproachVel: 0,
+          scaleGrowth: hfBaselineScale > 0 ? Number((hfScaleEma / hfBaselineScale).toFixed(3)) : 1,
+          trackingContinuity: hfConsecutiveDetected,
+          missGapMs: Math.round(hfMissGapMs),
+          fsmState: highFiveFsm,
+          rejectionReason: "brief_tracking_loss_grace",
+          lightingProfile: activeLightingInfo.lightingProfile,
+          ambientLuma: activeLightingInfo.luma,
+        });
+        try { onLandmarks?.(null, snapshotState()); } catch {}
+        return { fsmState, highFiveFsm, uiStatus, dYaw: 0, dPitch: 0, dZoom: 0, pinchRatio: 1, hadJumpGuard: wasManipulating };
+      }
+
+      hfConsecutiveDetected = 0;
       if (wasManipulating || hadHandRecently) {
         resetManipulationState({ resetFilters: true, handAbsent: true });
-        if (wasManipulating || (hadHandRecently && !lostTimestamp)) {
-          lostTimestamp = nowMs;
-        }
         const elapsedLost = nowMs - (lostTimestamp || nowMs);
         if (elapsedLost < 2400) {
           setFsm(GESTURE_FSM.TRACKING, GESTURE_UI_STATUS.LOST);
@@ -846,14 +1195,64 @@ export function createGestureController({
       if (highFiveFsm === HIGH_FIVE_FSM.COOLDOWN && nowMs >= hfCooldownUntilMs) {
         highFiveFsm = HIGH_FIVE_FSM.IDLE;
       }
+      pushHighFiveDiag({
+        tsMs: Math.round(nowMs),
+        handConfidence: 0,
+        openPalmConfidence: 0,
+        apparentSize: 0,
+        smoothedSize: 0,
+        palmAspect: 0,
+        upright: false,
+        facingCamera: false,
+        relativeApproachVel: 0,
+        scaleGrowth: 1,
+        trackingContinuity: 0,
+        missGapMs: Math.round(hfMissGapMs),
+        fsmState: highFiveFsm,
+        rejectionReason: "no_hand_detected",
+        lightingProfile: activeLightingInfo.lightingProfile,
+        ambientLuma: activeLightingInfo.luma,
+      });
       try { onLandmarks?.(null, snapshotState()); } catch {}
-      return { fsmState, highFiveFsm, uiStatus, dYaw: 0, dPitch: 0, pinchRatio: 1, hadJumpGuard: wasManipulating };
+      return { fsmState, highFiveFsm, uiStatus, dYaw: 0, dPitch: 0, dZoom: 0, pinchRatio: 1, hadJumpGuard: wasManipulating };
     }
 
     // 2. MANO DETECTADA — Normalización por tamaño aparente (muñeca[0] -> MCP medio[9])
     lastLandmarks = landmarks;
     hadHandRecently = true;
+    hfConsecutiveDetected++;
+    hfMissGapMs = 0;
     lostTimestamp = 0;
+
+    // 2.1 Zoom experimental con dos manos (cuando MediaPipe entrega 2 manos válidas simultáneas)
+    let dZoom = 0;
+    if (Array.isArray(allHands) && allHands.length >= 2 && Array.isArray(allHands[0]) && Array.isArray(allHands[1]) && allHands[0].length >= 21 && allHands[1].length >= 21) {
+      const h0 = allHands[0];
+      const h1 = allHands[1];
+      const c0x = (h0[4].x + h0[8].x) * 0.5;
+      const c0y = (h0[4].y + h0[8].y) * 0.5;
+      const c1x = (h1[4].x + h1[8].x) * 0.5;
+      const c1y = (h1[4].y + h1[8].y) * 0.5;
+      const s0 = Math.max(0.04, Math.hypot(h0[0].x - h0[9].x, h0[0].y - h0[9].y));
+      const s1 = Math.max(0.04, Math.hypot(h1[0].x - h1[9].x, h1[0].y - h1[9].y));
+      const p0 = Math.hypot(h0[4].x - h0[8].x, h0[4].y - h0[8].y) / s0;
+      const p1 = Math.hypot(h1[4].x - h1[8].x, h1[4].y - h1[8].y) / s1;
+      // Activar zoom bimanual solo cuando ambas manos están en pinza o frente a frente estables
+      if (p0 < 0.55 && p1 < 0.55) {
+        const dist = Math.hypot(c1x - c0x, c1y - c0y);
+        if (prevTwoHandDist !== null && Math.abs(dist - prevTwoHandDist) >= 0.008) {
+          dZoom = clamp((dist - prevTwoHandDist) * 2.8 * clamp(config.sensitivity, 0.3, 2.5), -0.25, 0.25);
+          if (Math.abs(dZoom) > 1e-4) {
+            try { onTwoHandZoom?.({ dZoom, span: Number(dist.toFixed(4)), tsMs: nowMs }); } catch {}
+          }
+        }
+        prevTwoHandDist = dist;
+      } else {
+        prevTwoHandDist = null;
+      }
+    } else {
+      prevTwoHandDist = null;
+    }
 
     const wrist = landmarks[0];
     const thumbTip = landmarks[4];
@@ -989,6 +1388,11 @@ export function createGestureController({
       const tsMs = performance.now();
 
       if (executionMode === "worker" && worker) {
+        // Muestreo ligero de iluminación cada ~1.2 s (cero sobrecarga por frame)
+        if ((tsMs - lastLightingSampleMs) >= 1200 && cameraControl?.sampleLighting) {
+          lastLightingSampleMs = tsMs;
+          activeLightingInfo = cameraControl.sampleLighting();
+        }
         // Escalar a máximo 320x240 (MediaPipe usa 192x192 internamente): 2.25x menos carga en hilo principal
         const vw = video.videoWidth;
         const vh = video.videoHeight;
@@ -998,7 +1402,9 @@ export function createGestureController({
           captureCanvas.width = targetW;
           captureCanvas.height = targetH;
         }
+        captureCtx.filter = config.hfAutoContrast ? (activeLightingInfo.softwareFilter || "none") : "none";
         captureCtx.drawImage(video, 0, 0, targetW, targetH);
+        captureCtx.filter = "none";
         const bitmap = await createImageBitmap(captureCanvas);
         const res = await callWorker(
           { type: "detect", bitmap, timestampMs: tsMs, delegate: activeDelegate },
@@ -1006,7 +1412,7 @@ export function createGestureController({
         );
         if (!config.enabled) return;
         recordInferTelemetry(Number(res.inferMs) || 0);
-        processLandmarks(res.landmarks, tsMs, res.handedness, Number(res.score) || 0.9);
+        processLandmarks(res.landmarks, tsMs, res.handedness, Number(res.score) || 0.85, res.allLandmarks || null);
       } else if (executionMode === "main-thread" && mainLandmarker) {
         let mTs = Math.round(tsMs);
         if (mTs <= lastMainVideoTs) mTs = lastMainVideoTs + 1;
@@ -1015,10 +1421,11 @@ export function createGestureController({
         const res = mainLandmarker.detectForVideo(video, mTs);
         const inferMs = performance.now() - t0;
         recordInferTelemetry(inferMs);
-        const hand = res?.landmarks?.[0] || null;
+        const allLm = Array.isArray(res?.landmarks) ? res.landmarks : [];
+        const hand = allLm[0] || null;
         const handed = res?.handedness?.[0]?.[0]?.categoryName || null;
-        const score = Number(res?.handedness?.[0]?.[0]?.score) || 0.9;
-        processLandmarks(hand, tsMs, handed, score);
+        const score = Number(res?.handedness?.[0]?.[0]?.score) || 0.85;
+        processLandmarks(hand, tsMs, handed, score, allLm);
       }
     } catch (err) {
       lastErrorText = err?.message || String(err);
@@ -1137,6 +1544,10 @@ export function createGestureController({
     if (partial.mirrorX !== undefined) config.mirrorX = Boolean(partial.mirrorX);
     if (partial.manipulationEnabled !== undefined) config.manipulationEnabled = Boolean(partial.manipulationEnabled);
     if (partial.reflexEnabled !== undefined) config.reflexEnabled = Boolean(partial.reflexEnabled);
+    if (partial.hfAutoContrast !== undefined) {
+      config.hfAutoContrast = Boolean(partial.hfAutoContrast);
+      void cameraControl?.applyLightingAssist?.(config.hfAutoContrast);
+    }
     if (partial.targetHz !== undefined) {
       config.targetHz = clamp(Math.round(Number(partial.targetHz) || 24), 10, 30);
       if (config.enabled && config.visible) startLoop();
@@ -1286,6 +1697,13 @@ export function createGestureController({
     setVisible,
     configure,
     armHighFive,
+    applyCalibration,
+    resetCalibration,
+    startCalibrationCapture,
+    cancelCalibrationCapture,
+    getCalibration: () => ({ ...hfCalibration }),
+    getHighFiveDiagnostics: () => (lastHighFiveDiag ? { ...lastHighFiveDiag } : null),
+    getHighFiveLog: () => highFiveDiagLog.slice(),
     processLandmarks,
     benchmarkDelegates,
     getConfig: () => ({ ...config }),

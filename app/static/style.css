@@ -1608,3 +1608,11 @@ body[data-conference="true"] .system-toasts{opacity:.55}
 .task-req-chip[data-status="VERIFIED"]{background:#123426;border-color:#2c7a56;color:#86efac}
 .task-req-chip[data-status="FAILED"]{background:#3b1818;border-color:#8a3030;color:#fca5a5}
 .task-req-chip[data-status="RUNNING"]{background:#332813;border-color:#a58034;color:#fde68a}
+.hf-cal-panel{margin-top:.55rem;padding:.65rem .75rem;border-radius:12px;border:1px solid #1e3b4d;background:rgba(8,21,31,.82)}
+.hf-cal-head{display:flex;justify-content:space-between;align-items:baseline;gap:.5rem;flex-wrap:wrap;margin-bottom:.3rem}
+.hf-cal-head strong{font-size:.82rem;color:#e0f2fe}
+.hf-cal-head small{font-size:.72rem;color:#7dd3fc}
+.hf-cal-guide{margin:.2rem 0 .45rem;font-size:.76rem;color:#cbd5e1;line-height:1.35}
+.hf-cal-actions{display:flex;flex-wrap:wrap;gap:.38rem}
+.hf-cal-actions button{font-size:.74rem;padding:.35rem .58rem}
+.hf-diag-readout{margin:.45rem 0 0;padding:.45rem .55rem;border-radius:8px;background:#061018;border:1px solid #152b38;color:#93c5fd;font-family:ui-monospace,Consolas,monospace;font-size:.68rem;white-space:pre-wrap;line-height:1.35}

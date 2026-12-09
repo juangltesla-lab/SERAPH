@@ -540,7 +540,18 @@ const lab = createLabController(el("lab-host"), {
   onMountSim3D: (slot, opts = {}) => mountSim3DStage(slot, {
     cameraControl,
     onSetRendererSuspended: (flag) => setRendererSuspended(Boolean(flag) || teachingModeActive),
-    onReflex: (ev) => handleLocalReflexGesture(ev),
+    onHighFiveDiagnostics: (diag) => {
+    const out = el("hf-diag-readout");
+    if (!out || !diag) return;
+    out.textContent =
+      `FSM: ${diag.fsmState} · Conf: ${Math.round((diag.handConfidence || 0) * 100)}% · ` +
+      `Palma: ${Math.round((diag.openPalmConfidence || 0) * 100)}% · ` +
+      `Escala: ${(diag.smoothedSize || 0).toFixed(3)} (×${(diag.scaleGrowth || 1).toFixed(2)}) · ` +
+      `Vel: ${Math.round((diag.relativeApproachVel || 0) * 100)}%/s · ` +
+      `Luz: ${diag.lightingProfile || "normal"} (${Math.round(diag.ambientLuma || 0)})\n` +
+      `Condición: ${diag.rejectionReason || "ok"} · Cont: ${diag.trackingContinuity || 0}f · Gap: ${diag.missGapMs || 0} ms`;
+  },
+  onReflex: (ev) => handleLocalReflexGesture(ev),
     onSensorSync: (partial) => pushSensorStatus(partial),
     onNotice: (msg, level) => showSystemToast(msg, level),
     ...opts,
@@ -2588,6 +2599,17 @@ const globalReflexCtrl = createGestureController({
         : "Cámara · Visión activa";
     }
   },
+  onHighFiveDiagnostics: (diag) => {
+    const out = el("hf-diag-readout");
+    if (!out || !diag) return;
+    out.textContent =
+      `FSM: ${diag.fsmState} · Conf: ${Math.round((diag.handConfidence || 0) * 100)}% · ` +
+      `Palma: ${Math.round((diag.openPalmConfidence || 0) * 100)}% · ` +
+      `Escala: ${(diag.smoothedSize || 0).toFixed(3)} (×${(diag.scaleGrowth || 1).toFixed(2)}) · ` +
+      `Vel: ${Math.round((diag.relativeApproachVel || 0) * 100)}%/s · ` +
+      `Luz: ${diag.lightingProfile || "normal"} (${Math.round(diag.ambientLuma || 0)})\n` +
+      `Condición: ${diag.rejectionReason || "ok"} · Cont: ${diag.trackingContinuity || 0}f · Gap: ${diag.missGapMs || 0} ms`;
+  },
   onReflex: (ev) => handleLocalReflexGesture(ev),
   onStateChange: (snap) => {
     const st = el("reflex-status");
@@ -2649,10 +2671,105 @@ if (testHighFiveBtn) {
     void speakPaisaHighFive(phrase);
   };
 }
+
+// --- Calibrador visual de High Five + persistencia en servidor (Fase 1 · Sección 8) ---
+function updateHighFiveCalSummary(cal = globalReflexCtrl.getCalibration?.()) {
+  const sum = el("hf-cal-summary");
+  if (!sum || !cal) return;
+  const tag = cal.calibrated ? "Calibrado" : "Predeterminado adaptativo";
+  sum.textContent = `${tag} · lejos ${Number(cal.farScale).toFixed(3)} → cerca ${Number(cal.nearScale).toFixed(3)} · ×${Number(cal.minScaleGrowth).toFixed(2)}`;
+}
+updateHighFiveCalSummary();
+
+async function persistHighFiveCalibration(cal) {
+  try {
+    await fetch("/api/gestures/calibration", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cal),
+    });
+  } catch {}
+}
+
+// Sincronizar calibración guardada desde el backend si existe
+fetch("/api/gestures/calibration")
+  .then((r) => (r.ok ? r.json() : null))
+  .then((data) => {
+    if (data?.calibration?.calibrated) {
+      const applied = globalReflexCtrl.applyCalibration(data.calibration, { persist: true });
+      updateHighFiveCalSummary(applied);
+    }
+  })
+  .catch(() => {});
+
+const hfCalToggleBtn = el("btn-hf-cal-toggle");
+const hfCalPanel = el("hf-cal-panel");
+if (hfCalToggleBtn && hfCalPanel) {
+  hfCalToggleBtn.onclick = () => {
+    const nextOpen = hfCalPanel.hidden;
+    hfCalPanel.hidden = !nextOpen;
+    hfCalToggleBtn.setAttribute("aria-expanded", String(nextOpen));
+    updateHighFiveCalSummary();
+  };
+}
+
+async function runGuidedHighFiveCalibrationStep(step) {
+  const guide = el("hf-cal-guide");
+  if (!cameraControl.isActive()) {
+    if (guide) guide.textContent = "Encendiendo cámara para calibración visual…";
+    await globalReflexCtrl.setEnabled(true, { openCameraIfNeeded: true });
+  } else if (!globalReflexCtrl.getState().enabled) {
+    await globalReflexCtrl.setEnabled(true, { openCameraIfNeeded: false });
+  }
+  const label = step === "far" ? "DISTANTE" : "CERCANA";
+  if (guide) guide.textContent = `Mantén la palma abierta en posición ${label} durante 1.5 s…`;
+  globalReflexCtrl.startCalibrationCapture(step, {
+    durationMs: 1500,
+    onProgress: (p) => {
+      if (guide) {
+        guide.textContent = `Capturando posición ${label}: ${Math.round(p.progress * 100)}% (${p.sampleCount} muestras · escala ${p.currentScale.toFixed(3)})`;
+      }
+    },
+    onDone: (res) => {
+      if (guide) guide.textContent = res.message;
+      updateHighFiveCalSummary(res.calibration);
+      if (res.ok && res.calibration) {
+        void persistHighFiveCalibration(res.calibration);
+        showSystemToast(res.message, "info");
+      }
+    },
+  });
+}
+
+if (el("btn-hf-cal-far")) el("btn-hf-cal-far").onclick = () => void runGuidedHighFiveCalibrationStep("far");
+if (el("btn-hf-cal-near")) el("btn-hf-cal-near").onclick = () => void runGuidedHighFiveCalibrationStep("near");
+if (el("btn-hf-cal-reset")) {
+  el("btn-hf-cal-reset").onclick = () => {
+    const resetCal = globalReflexCtrl.resetCalibration();
+    updateHighFiveCalSummary(resetCal);
+    void persistHighFiveCalibration(resetCal);
+    if (el("hf-cal-guide")) el("hf-cal-guide").textContent = "Calibración restaurada a umbrales adaptativos base.";
+  };
+}
+if (el("hf-auto-contrast")) {
+  el("hf-auto-contrast").onchange = (ev) => {
+    globalReflexCtrl.configure({ hfAutoContrast: Boolean(ev.target.checked) });
+  };
+}
+
 window.__SERAPH_REFLEX__ = {
   controller: globalReflexCtrl,
   getSensorState: () => ({ ...sensorStateCache }),
-  triggerSynthetic: (landmarks, ts) => globalReflexCtrl.processLandmarks(landmarks, ts, "Right"),
+  getHighFiveDiagnostics: () => globalReflexCtrl.getHighFiveDiagnostics(),
+  getHighFiveLog: () => globalReflexCtrl.getHighFiveLog(),
+  applyCalibration: (cal) => {
+    const out = globalReflexCtrl.applyCalibration(cal);
+    updateHighFiveCalSummary(out);
+    return out;
+  },
+  getCalibration: () => globalReflexCtrl.getCalibration(),
+  triggerSynthetic: (landmarks, ts, handed = "Right", conf = 0.92, allHands = null) =>
+    globalReflexCtrl.processLandmarks(landmarks, ts, handed, conf, allHands),
 };
 window.__SERAPH_HIGH_FIVE__ = highFiveFx;
 

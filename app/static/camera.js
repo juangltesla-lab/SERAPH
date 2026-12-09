@@ -67,6 +67,8 @@ export function configureCamera({ render, deviceMetric, onVisionResult }) {
   let lastDeviceList = [];
   let lastFrameAt = 0;
   let cameraAuthorized = false;
+  let autoEnhanceLighting = true;
+  let lastLightingInfo = { luma: 120, contrast: 40, lightingProfile: "normal", hwAssisted: false, softwareFilter: "none" };
   const stateListeners = new Set();
 
   function emitCameraState(stateKey = null, summaryLabel = null) {
@@ -495,6 +497,72 @@ export function configureCamera({ render, deviceMetric, onVisionResult }) {
     return false;
   }
 
+  function sampleLighting() {
+    if (!stream || video.readyState < 2 || !video.videoWidth || !pixels) {
+      return { ...lastLightingInfo };
+    }
+    try {
+      pixels.drawImage(video, 0, 0, 48, 36);
+      const rgba = pixels.getImageData(0, 0, 48, 36).data;
+      const total = 48 * 36;
+      let sum = 0;
+      let sumSq = 0;
+      for (let i = 0; i < total; i++) {
+        const l = (rgba[i * 4] + 2 * rgba[i * 4 + 1] + rgba[i * 4 + 2]) * 0.25;
+        sum += l;
+        sumSq += l * l;
+      }
+      const luma = sum / total;
+      const contrast = Math.sqrt(Math.max(0, sumSq / total - luma * luma));
+      let lightingProfile = "normal";
+      let softwareFilter = "none";
+      if (luma < 68) {
+        lightingProfile = "low";
+        if (autoEnhanceLighting) softwareFilter = "contrast(1.18) brightness(1.12)";
+      } else if (luma > 188 || (luma > 160 && contrast > 68)) {
+        lightingProfile = "bright_ring";
+        if (autoEnhanceLighting) softwareFilter = "contrast(1.06) brightness(0.94)";
+      } else if (contrast < 24 && autoEnhanceLighting) {
+        softwareFilter = "contrast(1.12)";
+      }
+      lastLightingInfo = {
+        luma: Number(luma.toFixed(1)),
+        contrast: Number(contrast.toFixed(1)),
+        lightingProfile,
+        hwAssisted: lastLightingInfo.hwAssisted,
+        softwareFilter,
+      };
+    } catch {}
+    return { ...lastLightingInfo };
+  }
+
+  async function applyLightingAssist(enable = true) {
+    autoEnhanceLighting = Boolean(enable);
+    const vTrack = stream?.getVideoTracks?.()[0];
+    let hwAssisted = false;
+    if (vTrack && typeof vTrack.getCapabilities === "function" && typeof vTrack.applyConstraints === "function") {
+      try {
+        const caps = vTrack.getCapabilities() || {};
+        const adv = {};
+        if (caps.exposureMode && Array.isArray(caps.exposureMode) && caps.exposureMode.includes("continuous")) {
+          adv.exposureMode = "continuous";
+        }
+        if (autoEnhanceLighting && caps.contrast && Number.isFinite(caps.contrast.max)) {
+          const mid = (Number(caps.contrast.min || 0) + Number(caps.contrast.max)) * 0.5;
+          adv.contrast = Math.min(Number(caps.contrast.max), mid * 1.08);
+        }
+        if (Object.keys(adv).length > 0) {
+          await vTrack.applyConstraints({ advanced: [adv] });
+          hwAssisted = true;
+        }
+      } catch {
+        // Controlador de cámara sin exposición/contraste por hardware: usar filtro ligero opcional en canvas 320x240
+      }
+    }
+    lastLightingInfo = { ...lastLightingInfo, hwAssisted };
+    return sampleLighting();
+  }
+
   return {
     setEdge(value) {
       if (Number.isInteger(value) && value > 0) edge = value;
@@ -506,6 +574,9 @@ export function configureCamera({ render, deviceMetric, onVisionResult }) {
     selectDevice,
     enumerate,
     setGestureProfile,
+    sampleLighting,
+    applyLightingAssist,
+    getLightingInfo: () => ({ ...lastLightingInfo }),
     onStateChange(listener) {
       if (typeof listener !== "function") return () => {};
       stateListeners.add(listener);

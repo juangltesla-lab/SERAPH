@@ -151,9 +151,58 @@ class GestureEngine:
             "note": "MediaPipe Hand Landmarker 1.3.0 operativo localmente en Web Worker GPU/CPU (reutiliza flujo único de cámara; cero vídeo enviado a servidores externos).",
         }
 
+    def get_high_five_calibration(self) -> dict[str, Any]:
+        """Recupera la calibración visual persistida del detector High Five."""
+        default_cal = {
+            "calibrated": False,
+            "farScale": 0.115,
+            "nearScale": 0.160,
+            "minScaleGrowth": 1.211,
+            "proximityThreshold": 0.1402,
+            "withdrawRatio": 0.825,
+            "minHandConfidence": 0.58,
+            "lightingProfile": "normal",
+            "ambientLuma": 120.0,
+            "cameraLabel": "",
+            "updatedAt": None,
+        }
+        row = self.get_gesture("__high_five_calibration__")
+        if isinstance(row, dict):
+            return {**default_cal, **row}
+        return default_cal
+
+    def save_high_five_calibration(self, cal: dict[str, Any]) -> dict[str, Any]:
+        """Persiste la calibración visual adaptativa del gesto High Five en SQLite."""
+        current = self.get_high_five_calibration()
+        far_scale = max(0.045, min(0.24, float(cal.get("farScale", current["farScale"]))))
+        near_scale = max(far_scale + 0.018, min(0.42, float(cal.get("nearScale", current["nearScale"]))))
+        merged = {
+            **current,
+            "calibrated": bool(cal.get("calibrated", True)),
+            "farScale": round(far_scale, 4),
+            "nearScale": round(near_scale, 4),
+            "minScaleGrowth": round(max(1.14, min(1.55, float(cal.get("minScaleGrowth", current["minScaleGrowth"])))), 3),
+            "proximityThreshold": round(max(0.08, min(0.34, float(cal.get("proximityThreshold", current["proximityThreshold"])))), 4),
+            "withdrawRatio": round(max(0.70, min(0.90, float(cal.get("withdrawRatio", current["withdrawRatio"])))), 3),
+            "minHandConfidence": round(max(0.45, min(0.90, float(cal.get("minHandConfidence", current["minHandConfidence"])))), 2),
+            "lightingProfile": str(cal.get("lightingProfile") or current["lightingProfile"])[:24],
+            "ambientLuma": round(float(cal.get("ambientLuma", current["ambientLuma"])), 1),
+            "cameraLabel": str(cal.get("cameraLabel") or current["cameraLabel"])[:120],
+            "updatedAt": datetime.now(timezone.utc).isoformat(),
+        }
+        with closing(sqlite3.connect(self.profile.path)) as db, db:
+            db.execute(
+                "INSERT INTO gesture_registry(id, payload, updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at",
+                ("__high_five_calibration__", json.dumps(merged, ensure_ascii=False), merged["updatedAt"]),
+            )
+        return merged
+
     def list_gestures(self) -> list[dict[str, Any]]:
         with closing(sqlite3.connect(self.profile.path)) as db:
-            rows = db.execute("SELECT payload FROM gesture_registry ORDER BY id ASC").fetchall()
+            rows = db.execute(
+                "SELECT payload FROM gesture_registry WHERE id != '__high_five_calibration__' ORDER BY id ASC"
+            ).fetchall()
         return [json.loads(r[0]) for r in rows]
 
     def get_gesture(self, gesture_id: str) -> dict[str, Any] | None:
