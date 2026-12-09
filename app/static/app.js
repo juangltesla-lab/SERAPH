@@ -2616,7 +2616,7 @@ let userDisabledReflexManually = false;
 let gestureManager = null;
 
 function resolveUniversalModuleId(ctx = {}) {
-  const mode = ctx.mode || viewport?.dataset?.mode || "entity";
+  const mode = ctx.mode || (typeof getMode === "function" ? getMode() : null) || document.body?.dataset?.mode || viewport?.dataset?.mode || "entity";
   if (mode !== "lab") return "entity";
   const tab = ctx.tab || lab?.getActiveTab?.() || "calculus";
   if (tab === "calculus") {
@@ -2690,67 +2690,23 @@ gestureManager = createGestureInteractionManager({
     if (btn) {
       btn.classList.toggle("active", Boolean(snap.universalEnabled));
       btn.setAttribute("aria-pressed", String(Boolean(snap.universalEnabled)));
-      btn.textContent = snap.universalEnabled ? "✋ Gestos ON" : "✋ Gestos";
+      btn.textContent = snap.universalEnabled ? "✋ Gestos 3D ON" : "✋ Gestos 3D";
     }
   },
 });
 
-// Registrar adaptadores funcionales por módulo (pendientes integral/vectorial/tensorial quedan deshabilitados)
-gestureManager.registerAdapter("differential", {
-  label: "Cálculo diferencial",
-  primaryDrag: "pan",
-  supportsTimeline: true,
-  handleEvent(ev) {
-    const ctrl = lab.getCalculusCtrl?.();
-    if (!ctrl) return { handled: false, reason: "calc_not_mounted" };
-    if (ev.type === GESTURE_EVENTS.PAN) { ctrl.panDomain?.(ev.dx, ev.dy); return { handled: true, detail: "pan_domain" }; }
-    if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE) { ctrl.nudgeX0?.(ev.deltaNorm); return { handled: true, detail: "nudge_x0" }; }
-    if (ev.type === GESTURE_EVENTS.ZOOM) { ctrl.zoomRelative?.(ev.factor); return { handled: true, detail: "zoom_domain" }; }
-    if (ev.type === GESTURE_EVENTS.PAUSE || ev.type === GESTURE_EVENTS.RESUME) { ctrl.togglePlayPause?.(); return { handled: true, detail: "toggle_anim" }; }
-    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.SELECT || ev.type === GESTURE_EVENTS.HIGHLIGHT };
-  },
-});
-gestureManager.registerAdapter("math_studio", {
-  label: "Math Studio",
-  primaryDrag: "timeline",
-  supportsTimeline: true,
-  handleEvent(ev) {
-    const ms = lab.getMathStudioCtrl?.();
-    if (!ms) return { handled: false, reason: "math_studio_not_mounted" };
-    if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE || ev.type === GESTURE_EVENTS.PAN) {
-      const st = ms.getState?.();
-      const eng = ms.getDslEngine?.();
-      if (eng && st) {
-        const nextT = Math.max(0, Math.min(st.duration || 6, (st.current_time || 0) + (ev.deltaSec ?? (ev.dx || 0) * 2.0)));
-        eng.pause?.();
-        eng.seek?.(nextT);
-        return { handled: true, detail: `seek_${nextT.toFixed(2)}s` };
-      }
-    }
-    if (ev.type === GESTURE_EVENTS.ZOOM) {
-      ms.controlTimeline?.({ command: ev.delta > 0 ? "zoom_in" : "zoom_out" });
-      return { handled: true, detail: "math_zoom" };
-    }
-    if (ev.type === GESTURE_EVENTS.PAUSE) { ms.playback?.("pause"); return { handled: true, detail: "pause" }; }
-    if (ev.type === GESTURE_EVENTS.RESUME) { ms.playback?.("play"); return { handled: true, detail: "resume" }; }
-    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.SELECT || ev.type === GESTURE_EVENTS.HIGHLIGHT };
-  },
-});
-gestureManager.registerAdapter("multivariable", {
-  label: "Cálculo multivariable",
-  primaryDrag: "rotate",
-  supportsTimeline: true,
-  handleEvent(ev) {
-    const ctrl = lab.getCalculusCtrl?.();
-    if (!ctrl) return { handled: false, reason: "calc_not_mounted" };
-    if (ev.type === GESTURE_EVENTS.ROTATE || ev.type === GESTURE_EVENTS.PAN) { ctrl.panDomain?.(ev.dYaw ?? ev.dx, ev.dPitch ?? ev.dy); return { handled: true, detail: "pan_mv" }; }
-    if (ev.type === GESTURE_EVENTS.ZOOM) { ctrl.zoomRelative?.(ev.factor); return { handled: true, detail: "zoom_mv" }; }
-    if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE) { ctrl.nudgeX0?.(ev.deltaNorm); return { handled: true, detail: "scrub_mv" }; }
-    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.SELECT };
-  },
-});
+// Registrar adaptadores: SOLO los módulos con motor 3D real (`sim3d`, `cad`, `holography`) admiten manipulación gestual.
+gestureManager.registerAdapter("differential", { label: "Cálculo diferencial (2D)", is3DEngine: false, primaryDrag: "pan" });
+gestureManager.registerAdapter("math_studio", { label: "Math Studio (2D)", is3DEngine: false, primaryDrag: "timeline" });
+gestureManager.registerAdapter("multivariable", { label: "Cálculo multivariable (2D)", is3DEngine: false, primaryDrag: "pan" });
+gestureManager.registerAdapter("fluids", { label: "Mecánica de fluidos (2D)", is3DEngine: false, primaryDrag: "pan" });
+gestureManager.registerAdapter("hil", { label: "Robótica HIL (vídeo 2D)", is3DEngine: false, primaryDrag: "pan" });
+gestureManager.registerAdapter("astro", { label: "Astronomía (2D)", is3DEngine: false, primaryDrag: "pan" });
+gestureManager.registerAdapter("sim", { label: "Simulaciones físicas (2D)", is3DEngine: false, primaryDrag: "timeline" });
+
 gestureManager.registerAdapter("sim3d", {
   label: "Simulación 3D",
+  is3DEngine: true,
   primaryDrag: "rotate",
   supportsTimeline: true,
   handleEvent(ev) {
@@ -2766,10 +2722,11 @@ gestureManager.registerAdapter("sim3d", {
 });
 gestureManager.registerAdapter("cad", {
   label: "SERAPH CAD Studio",
+  is3DEngine: true,
   primaryDrag: "rotate",
   supportsTimeline: true,
   handleEvent(ev) {
-    const cad = window.__SERAPH_CAD__;
+    const cad = lab.getCadCtrl?.() || window.__SERAPH_CAD__;
     if (!cad) return { handled: false, reason: "cad_not_mounted" };
     if (ev.type === GESTURE_EVENTS.ROTATE) { cad.applyRotation?.({ dYaw: ev.dYaw, dPitch: ev.dPitch }); return { handled: true, detail: "rotate_cad" }; }
     if (ev.type === GESTURE_EVENTS.ZOOM) { cad.applyZoom?.(ev.factor); return { handled: true, detail: "zoom_cad" }; }
@@ -2778,69 +2735,9 @@ gestureManager.registerAdapter("cad", {
     return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.HIGHLIGHT };
   },
 });
-gestureManager.registerAdapter("fluids", {
-  label: "Mecánica de fluidos",
-  primaryDrag: "pan",
-  supportsTimeline: true,
-  handleEvent(ev) {
-    if (ev.type === GESTURE_EVENTS.PAN || ev.type === GESTURE_EVENTS.SEEK_TIMELINE) {
-      return { handled: Boolean(lab.nudgeActiveSlider?.(ev.deltaNorm ?? ev.dx)), detail: "fluid_slider" };
-    }
-    if (ev.type === GESTURE_EVENTS.SELECT || ev.type === GESTURE_EVENTS.HIGHLIGHT) {
-      const comp = lab.cycleFluidHighlight?.();
-      return { handled: Boolean(comp), detail: comp ? `fluid_${comp}` : "no_fluid_station" };
-    }
-    if (ev.type === GESTURE_EVENTS.PAUSE) { lab.pauseAllAnimations?.(); return { handled: true, detail: "pause_fluid" }; }
-    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE };
-  },
-});
-gestureManager.registerAdapter("hil", {
-  label: "Robótica HIL",
-  primaryDrag: "rotate",
-  supportsTimeline: true,
-  handleEvent(ev) {
-    if (ev.type === GESTURE_EVENTS.PAUSE) { lab.pauseAllAnimations?.(); return { handled: true, detail: "pause_hil" }; }
-    if (ev.type === GESTURE_EVENTS.ROTATE || ev.type === GESTURE_EVENTS.PAN) {
-      return { handled: Boolean(lab.nudgeActiveSlider?.(ev.dYaw ?? ev.dx)), detail: "hil_view" };
-    }
-    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.SELECT };
-  },
-});
-gestureManager.registerAdapter("astro", {
-  label: "Astronomía",
-  primaryDrag: "pan",
-  supportsTimeline: false,
-  handleEvent(ev) {
-    const al = lab.getAladinInstance?.();
-    if (!al) return { handled: false, reason: "aladin_not_mounted" };
-    if (ev.type === GESTURE_EVENTS.PAN && typeof al.getRaDec === "function" && typeof al.gotoRaDec === "function") {
-      const [ra, dec] = al.getRaDec();
-      const fov = typeof al.getFov === "function" ? (al.getFov()?.[0] || 10) : 10;
-      al.gotoRaDec(ra - (ev.dx || 0) * fov * 0.15, Math.max(-89, Math.min(89, dec + (ev.dy || 0) * fov * 0.15)));
-      return { handled: true, detail: "astro_pan" };
-    }
-    if (ev.type === GESTURE_EVENTS.ZOOM && typeof al.getFov === "function" && typeof al.setFov === "function") {
-      const curFov = al.getFov()?.[0] || 10;
-      al.setFov(Math.max(0.01, Math.min(180, curFov * (ev.factor || 1))));
-      return { handled: true, detail: "astro_zoom" };
-    }
-    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.SELECT };
-  },
-});
-gestureManager.registerAdapter("sim", {
-  label: "Simulaciones físicas",
-  primaryDrag: "timeline",
-  supportsTimeline: true,
-  handleEvent(ev) {
-    if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE || ev.type === GESTURE_EVENTS.PAN) {
-      return { handled: Boolean(lab.nudgeActiveSlider?.(ev.deltaNorm ?? ev.dx)), detail: "sim_slider" };
-    }
-    if (ev.type === GESTURE_EVENTS.PAUSE) { lab.pauseAllAnimations?.(); return { handled: true, detail: "sim_pause" }; }
-    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.SELECT };
-  },
-});
 gestureManager.registerAdapter("holography", {
-  label: "Salida holográfica",
+  label: "Salida holográfica 3D",
+  is3DEngine: true,
   primaryDrag: "rotate",
   supportsTimeline: true,
   handleEvent(ev) {
@@ -2863,6 +2760,7 @@ window.__SERAPH_HOLOGRAM_SYNC__ = {
 window.__SERAPH_GESTURE_MANAGER__ = gestureManager;
 if (typeof lab.attachGestureManager === "function") lab.attachGestureManager(gestureManager);
 
+let _prevCamActiveForReflex = false;
 cameraControl.onStateChange((cam) => {
   pushSensorStatus({
     camera_available: Boolean(cam.available),
@@ -2874,15 +2772,20 @@ cameraControl.onStateChange((cam) => {
     camera_error: cam.error ? `${cam.error.summary}: ${cam.error.message}` : "",
     last_frame_at: cam.lastFrameAt || sensorStateCache.last_frame_at,
   });
+  const camNow = Boolean(cam.active);
+  const camJustTurnedOff = !camNow && _prevCamActiveForReflex;
+  _prevCamActiveForReflex = camNow;
   // Privacidad intacta (inicia apagada); una vez el usuario enciende la cámara explícitamente,
   // SERAPH Vision + High Five + Reflex quedan automáticamente activos ("en onda") sin pasos manuales extra.
-  if (cam.active) {
+  // Solo apagar el controlador si la cámara realmente pasó de encendida a apagada (nunca en eventos intermedios
+  // como enumerate() o setGestureProfile() mientras se está iniciando).
+  if (camNow) {
     highFiveFx.prewarm?.();
     if (!userDisabledReflexManually && !globalReflexCtrl.getState().enabled) {
       if (el("reflex-toggle")) el("reflex-toggle").checked = true;
       void globalReflexCtrl.setEnabled(true, { openCameraIfNeeded: false });
     }
-  } else if (globalReflexCtrl.getState().enabled) {
+  } else if (camJustTurnedOff && globalReflexCtrl.getState().enabled) {
     if (el("reflex-toggle")) el("reflex-toggle").checked = false;
     void globalReflexCtrl.setEnabled(false);
   }

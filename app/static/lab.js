@@ -2512,27 +2512,37 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     }
     actions.append(tabs);
 
-    // Control gestual universal transversal en el Laboratorio (Fase 2 · Sección 7)
+    // Control gestual 3D: solo visible y admisible en secciones con motor de representación 3D (Simulación 3D y CAD Studio)
+    let gestureGroupEl = null;
+    function syncLabGestureBarVisibility(tabNow, calcDomNow) {
+      if (!gestureGroupEl) return;
+      const is3DSection = tabNow === "cad" || (tabNow === "calculus" && calcDomNow === "sim3d");
+      gestureGroupEl.hidden = !is3DSection;
+    }
     if (gestureMgr) {
       const gSnap = gestureMgr.getStatus();
       const gWrap = el("div", undefined, "lab-gesture-pill-group");
-      const gBtn = el("button", gSnap.universalEnabled ? "✋ Gestos ON" : "✋ Gestos", "lab-tab-btn lab-gesture-btn" + (gSnap.universalEnabled ? " active" : ""));
+      gestureGroupEl = gWrap;
+      const gBtn = el("button", gSnap.universalEnabled ? "✋ Gestos 3D ON" : "✋ Gestos 3D", "lab-tab-btn lab-gesture-btn" + (gSnap.universalEnabled ? " active" : ""));
       gBtn.id = "lab-gesture-toggle";
       gBtn.type = "button";
       gBtn.setAttribute("aria-pressed", String(Boolean(gSnap.universalEnabled)));
-      gBtn.title = `Control gestual universal sobre el módulo activo (${gSnap.activeAdapterLabel}) · Ratón y teclado siempre activos`;
+      gBtn.title = "Control gestual 3D (solo activo en Simulación 3D y CAD Studio) · Ratón y teclado siempre activos";
       gBtn.onclick = async () => {
+        const curDom = calculusCtrl?.getActiveDomain?.() || studioStore.activeCalcDomain;
+        const targetMod = activeTab === "cad" ? "cad" : (curDom === "sim3d" ? "sim3d" : activeTab);
+        gestureMgr.setActiveTarget({ moduleId: targetMod });
         const next = !gestureMgr.getStatus().universalEnabled;
         await gestureMgr.setUniversalEnabled(next, { openCameraIfNeeded: true });
         gBtn.classList.toggle("active", next);
         gBtn.setAttribute("aria-pressed", String(next));
-        gBtn.textContent = next ? "✋ Gestos ON" : "✋ Gestos";
+        gBtn.textContent = next ? "✋ Gestos 3D ON" : "✋ Gestos 3D";
       };
       const tBtn = el("button", gSnap.timelineScrubMode ? "⏱ Línea ON" : "⏱ Línea", "lab-tab-btn lab-gesture-btn" + (gSnap.timelineScrubMode ? " active" : ""));
       tBtn.id = "lab-gesture-timeline-btn";
       tBtn.type = "button";
       tBtn.setAttribute("aria-pressed", String(Boolean(gSnap.timelineScrubMode)));
-      tBtn.title = "Alternar arrastre de pinza hacia línea temporal continua";
+      tBtn.title = "Alternar arrastre de pinza hacia línea temporal 3D / explosión CAD";
       tBtn.onclick = () => {
         const next = !gestureMgr.getStatus().timelineScrubMode;
         gestureMgr.setTimelineScrubMode(next);
@@ -2541,6 +2551,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         tBtn.textContent = next ? "⏱ Línea ON" : "⏱ Línea";
       };
       gWrap.append(gBtn, tBtn);
+      syncLabGestureBarVisibility(activeTab, calculusCtrl?.getActiveDomain?.() || studioStore.activeCalcDomain);
       actions.append(gWrap);
     }
 
@@ -2573,6 +2584,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         onSetRendererSuspended: (flag) => onSetRendererSuspended?.(flag),
         onMountSim3D,
         onDomainChange: (domId) => {
+          syncLabGestureBarVisibility("calculus", domId);
           try { onLabContextChange?.({ tab: "calculus", calcDomain: domId }); } catch {}
         },
         onBack: () => {
@@ -2596,6 +2608,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       container.append(cadHost);
       cadCtrl = mountCadStudio(cadHost, {
         initialModel: cadModelPayload,
+        gestureManager: gestureMgr,
         onNotice,
         onSetRendererSuspended,
       });

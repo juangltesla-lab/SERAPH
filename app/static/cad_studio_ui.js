@@ -32,7 +32,7 @@ const QUICK_CAD_EXAMPLES = [
   { id: "hydraulic_conduit", label: "Conducto hidráulico", prompt: "Representa un conducto de una instalación hidráulica" },
 ];
 
-export function mountCadStudio(container, { initialModel = null, onNotice, onSetRendererSuspended } = {}) {
+export function mountCadStudio(container, { initialModel = null, gestureManager = null, onNotice, onSetRendererSuspended } = {}) {
   container.replaceChildren();
   let active = true;
   let activeModel = initialModel || null;
@@ -84,6 +84,25 @@ export function mountCadStudio(container, { initialModel = null, onNotice, onSet
     el("h3", "SERAPH CAD STUDIO"),
     el("small", "Modelado paramétrico B-Rep aislado · STEP / STL / Three.js", "sim3d-panel-sub")
   );
+
+  // Botón de control gestual 3D directo para CAD Studio (comparte el único MediaPipe)
+  const cadGestureBtn = el(
+    "button",
+    gestureManager?.getStatus?.()?.universalEnabled ? "Desactivar control gestual 3D" : "Activar control gestual 3D",
+    "sim3d-toggle-btn" + (gestureManager?.getStatus?.()?.universalEnabled ? " active" : "")
+  );
+  cadGestureBtn.id = "cad-gesture-toggle";
+  cadGestureBtn.type = "button";
+  cadGestureBtn.setAttribute("aria-pressed", String(Boolean(gestureManager?.getStatus?.()?.universalEnabled)));
+  cadGestureBtn.onclick = async () => {
+    if (!gestureManager) return;
+    gestureManager.setActiveTarget({ moduleId: "cad", objectId: activeModel?.model_id || null });
+    const next = !gestureManager.getStatus().universalEnabled;
+    await gestureManager.setUniversalEnabled(next, { openCameraIfNeeded: true });
+    cadGestureBtn.classList.toggle("active", next);
+    cadGestureBtn.setAttribute("aria-pressed", String(next));
+    cadGestureBtn.textContent = next ? "Desactivar control gestual 3D" : "Activar control gestual 3D";
+  };
 
   // Prompt + ejemplos
   const promptSec = el("div", undefined, "sim3d-section sim3d-gen-sec");
@@ -197,7 +216,7 @@ export function mountCadStudio(container, { initialModel = null, onNotice, onSet
   metaNote.id = "cad-meta-note";
   exportSec.append(expRow, metaNote);
 
-  panel.append(panelHead, promptSec, paramsSec, inspectSec, compSec, exportSec);
+  panel.append(panelHead, cadGestureBtn, promptSec, paramsSec, inspectSec, compSec, exportSec);
   root.append(viewportWrap, panel);
   container.append(root);
 
@@ -541,6 +560,26 @@ export function mountCadStudio(container, { initialModel = null, onNotice, onSet
     }
   }
 
+  let cadGestureStatusTimer = 0;
+  if (gestureManager) {
+    gestureManager.setActiveTarget({ moduleId: "cad", objectId: activeModel?.model_id || null });
+    cadGestureStatusTimer = setInterval(() => {
+      if (!active) return;
+      const g = gestureManager.getStatus();
+      const ctrlSnap = gestureManager.getController?.()?.getState?.();
+      cadGestureBtn.classList.toggle("active", Boolean(g.universalEnabled));
+      cadGestureBtn.setAttribute("aria-pressed", String(Boolean(g.universalEnabled)));
+      cadGestureBtn.textContent = g.universalEnabled ? "Desactivar control gestual 3D" : "Activar control gestual 3D";
+      if (g.universalEnabled && ctrlSnap) {
+        engineBadge.textContent = `CAD 3D · ${ctrlSnap.uiStatus} (${ctrlSnap.fsmState} · Pinza ${ctrlSnap.pinchRatio.toFixed(2)})`;
+        engineBadge.dataset.level = ctrlSnap.fsmState === "ROTATING" ? "manipulating" : (ctrlSnap.fsmState === "GRABBING" ? "detected" : "searching");
+      } else {
+        engineBadge.textContent = "CAD · build123d / OCCT B-Rep";
+        engineBadge.dataset.level = "detected";
+      }
+    }, 200);
+  }
+
   try { onSetRendererSuspended?.(true); } catch {}
   rafId = requestAnimationFrame(renderLoop);
   if (activeModel) {
@@ -582,6 +621,7 @@ export function mountCadStudio(container, { initialModel = null, onNotice, onSet
     destroy() {
       active = false;
       if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (cadGestureStatusTimer) { clearInterval(cadGestureStatusTimer); cadGestureStatusTimer = 0; }
       clearTimeout(rebuildTimer);
       ro.disconnect();
       try { holoChannel?.close?.(); } catch {}

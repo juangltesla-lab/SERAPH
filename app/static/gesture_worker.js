@@ -32,7 +32,7 @@ async function ensureLandmarker(delegate = "CPU") {
       delegate: normalized,
     },
     runningMode: "VIDEO",
-    numHands: 2,
+    numHands: 1,
     minHandDetectionConfidence: 0.45,
     minHandPresenceConfidence: 0.45,
     minTrackingConfidence: 0.45,

@@ -1398,6 +1398,7 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
     if (!spec) return;
     activeDomain = domId;
     studioStore.saveSceneState({ activeCalcDomain: domId });
+    try { onDomainChange?.(domId); } catch {}
     for (const [id, btn] of domainBtns.entries()) {
       btn.classList.toggle("active", id === domId);
     }

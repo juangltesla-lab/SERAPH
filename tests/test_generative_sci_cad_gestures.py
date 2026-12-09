@@ -99,8 +99,9 @@ const ctrl = createGestureController({
   onReflex: (e) => mgr?.handleReflex(e),
 });
 mgr = createGestureInteractionManager({ gestureController: ctrl });
-mgr.registerAdapter('sim3d', { label: 'Sim3D', primaryDrag: 'rotate', supportsTimeline: true, handleEvent: (ev) => { simEvents.push(ev.type); return { handled: true }; } });
-mgr.registerAdapter('differential', { label: 'Diferencial', primaryDrag: 'pan', supportsTimeline: true, handleEvent: (ev) => { diffEvents.push(ev.type); return { handled: true }; } });
+mgr.registerAdapter('sim3d', { label: 'Sim3D', is3DEngine: true, primaryDrag: 'rotate', supportsTimeline: true, handleEvent: (ev) => { simEvents.push(ev.type); return { handled: true }; } });
+mgr.registerAdapter('cad', { label: 'CAD Studio', is3DEngine: true, primaryDrag: 'rotate', supportsTimeline: true, handleEvent: (ev) => { diffEvents.push(ev.type); return { handled: true }; } });
+mgr.registerAdapter('differential', { label: 'Diferencial 2D', is3DEngine: false, primaryDrag: 'pan', handleEvent: () => ({ handled: true }) });
 await ctrl.setEnabled(true, { openCameraIfNeeded: false });
 await mgr.setUniversalEnabled(true, { openCameraIfNeeded: false });
 
@@ -113,26 +114,31 @@ ctrl.processLandmarks(makeHand(0.38, 0.45, 0.16), ts += 60, 'Right', 0.92);
 ctrl.processLandmarks(makeHand(0.35, 0.5, 0.03), ts += 60, 'Left', 0.92, [makeHand(0.35, 0.5, 0.03), makeHand(0.65, 0.5, 0.03)]);
 ctrl.processLandmarks(makeHand(0.25, 0.5, 0.03), ts += 60, 'Left', 0.92, [makeHand(0.25, 0.5, 0.03), makeHand(0.75, 0.5, 0.03)]);
 
-const beforeDiff = simEvents.length;
-mgr.setActiveTarget({ moduleId: 'differential' });
+const beforeCad = simEvents.length;
+mgr.setActiveTarget({ moduleId: 'cad' });
 ctrl.processLandmarks(makeHand(0.5, 0.5, 0.16), ts += 60, 'Right', 0.92);
 ctrl.processLandmarks(makeHand(0.5, 0.5, 0.02), ts += 60, 'Right', 0.92);
 ctrl.processLandmarks(makeHand(0.5, 0.5, 0.16), ts += 140, 'Right', 0.92);
+for (let i = 1; i <= 4; i++) ctrl.processLandmarks(makeHand(0.5 - i * 0.025, 0.5, 0.02), ts += 60, 'Right', 0.92);
+mgr.setActiveTarget({ moduleId: 'differential' });
+const blocked2D = mgr.dispatchEvent(GESTURE_EVENTS.ROTATE, { dYaw: 0.1, dPitch: 0 });
+const manip2D = ctrl.getConfig().manipulationEnabled;
 mgr.setActiveTarget({ moduleId: 'integral' });
 const pending = mgr.dispatchEvent(GESTURE_EVENTS.ROTATE, { dYaw: 0.1, dPitch: 0 });
 ctrl.destroy();
 console.log(JSON.stringify({
   rotate: simEvents.includes('ROTATE'),
   zoom: simEvents.includes('ZOOM'),
-  selectDiff: diffEvents.includes('SELECT'),
-  noLeak: simEvents.length === beforeDiff,
+  selectCad: diffEvents.includes('SELECT') && diffEvents.includes('ROTATE'),
+  noLeak: simEvents.length === beforeCad,
+  blocked2D: blocked2D.handled === false && manip2D === false,
   pendingBlocked: pending.handled === false,
 }));
 """
         proc = subprocess.run([node, "--input-type=module", "-e", script], cwd=str(ROOT), capture_output=True, text=True, timeout=20)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertTrue(out["rotate"] and out["zoom"] and out["selectDiff"] and out["noLeak"] and out["pendingBlocked"], out)
+        self.assertTrue(out["rotate"] and out["zoom"] and out["selectCad"] and out["noLeak"] and out["blocked2D"] and out["pendingBlocked"], out)
 
     def test_d_and_e_newtonian_three_body_3d_with_hamiltonian_and_requirements(self):
         """Pruebas D y E: tres cuerpos newtonianos en 3D con conservación + formulación hamiltoniana simultánea."""

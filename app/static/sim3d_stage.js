@@ -800,9 +800,10 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     statusPill.dataset.level = level;
 
     fsmBadge.textContent = `FSM: ${snap.fsmState}`;
-    toggleBtn.textContent = snap.enabled ? "Desactivar control gestual" : "Activar control gestual";
-    toggleBtn.classList.toggle("active", snap.enabled);
-    toggleBtn.setAttribute("aria-pressed", String(snap.enabled));
+    const manipOn = gestureManager ? Boolean(gestureManager.getStatus().universalEnabled) : Boolean(snap.enabled);
+    toggleBtn.textContent = manipOn ? "Desactivar control gestual" : "Activar control gestual";
+    toggleBtn.classList.toggle("active", manipOn);
+    toggleBtn.setAttribute("aria-pressed", String(manipOn));
 
     if (snap.error) {
       errBox.hidden = false;
@@ -877,6 +878,7 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   // Eventos de UI
   toggleBtn.onclick = () => {
     if (gestureManager) {
+      gestureManager.setActiveTarget({ moduleId: "sim3d", objectId: dynamicScenePayload?.scene_id || null });
       const next = !gestureManager.getStatus().universalEnabled;
       void gestureManager.setUniversalEnabled(next, { openCameraIfNeeded: true });
       return;
@@ -1031,7 +1033,14 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     selfTestBtn.disabled = true;
     diagOut.hidden = false;
     const wasEnabled = gestureCtrl.getState().enabled;
-    if (!wasEnabled) {
+    const wasUniv = Boolean(gestureManager?.getStatus?.()?.universalEnabled);
+    if (gestureManager) {
+      gestureManager.setActiveTarget({ moduleId: "sim3d", objectId: dynamicScenePayload?.scene_id || null });
+      if (!wasUniv) {
+        await gestureManager.setUniversalEnabled(true, { openCameraIfNeeded: false });
+      }
+      gestureCtrl.configure({ manipulationEnabled: true });
+    } else if (!wasEnabled) {
       await gestureCtrl.setEnabled(true, { openCameraIfNeeded: false });
     }
     resetOrientation();
@@ -1094,7 +1103,14 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       `Suelta=0: ${rRel.dYaw === 0} · Pérdida=${rLost.uiStatus} · Re-adq salto=0: ${rReacq.dYaw === 0 && rReacq.dPitch === 0}\n` +
       `Δcam: ${camMoved} · Δquat: ${quatMoved} rad · Render: ${currentRenderFps} FPS`;
 
-    if (!wasEnabled) {
+    if (gestureManager) {
+      if (!wasUniv) {
+        await gestureManager.setUniversalEnabled(false, { openCameraIfNeeded: false });
+      }
+      if (!wasEnabled && gestureCtrl.getState().enabled) {
+        await gestureCtrl.setEnabled(false, { openCameraIfNeeded: false });
+      }
+    } else if (!wasEnabled) {
       await gestureCtrl.setEnabled(false, { openCameraIfNeeded: false });
     }
     selfTestBtn.disabled = false;
@@ -1140,7 +1156,13 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   function setActive(flag) {
     const next = Boolean(flag);
     active = next;
-    gestureCtrl.setVisible(next);
+    // Jamás pausar el GestureController global compartido al salir de Sim3D (rompería CAD Studio y High Five)
+    if (ownsGestureCtrl) {
+      gestureCtrl.setVisible(next);
+    } else if (next) {
+      gestureCtrl.setVisible(true);
+      gestureManager?.setActiveTarget?.({ moduleId: "sim3d" });
+    }
     // Suspender Ophanim cuando el visor 3D está activo para proteger Intel UHD Graphics y RAM
     try { onSetRendererSuspended?.(next); } catch {}
     try { onSensorSync?.({ renderer_3d_state: next ? "active" : "suspended" }); } catch {}

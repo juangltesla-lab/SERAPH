@@ -28,6 +28,9 @@ export const GESTURE_EVENTS = Object.freeze({
 
 export const PENDING_GESTURE_MODULES = Object.freeze(["integral", "vectorial", "tensorial"]);
 
+/** Solo las secciones del laboratorio con motor de representación 3D admiten manipulación gestual. */
+export const RENDER_3D_MODULES = Object.freeze(["sim3d", "cad", "holography"]);
+
 export function createGestureInteractionManager({
   gestureController,
   onGlobalReflex,
@@ -107,6 +110,9 @@ export function createGestureInteractionManager({
     if (!adapter.implemented) {
       return recordEvent(ev, { handled: false, reason: "module_pending" });
     }
+    if (!adapter.is3DEngine) {
+      return recordEvent(ev, { handled: false, reason: "requires_3d_engine" });
+    }
     try {
       const res = adapter.handleEvent?.(ev) || { handled: false };
       return recordEvent(ev, res);
@@ -118,10 +124,12 @@ export function createGestureInteractionManager({
   function registerAdapter(moduleId, spec = {}) {
     const id = String(moduleId || "").trim();
     if (!id) throw new Error("registerAdapter requiere moduleId");
+    const default3D = RENDER_3D_MODULES.includes(id);
     adapters.set(id, {
       id,
       label: String(spec.label || id),
       implemented: spec.implemented !== false,
+      is3DEngine: spec.is3DEngine !== undefined ? Boolean(spec.is3DEngine) : default3D,
       primaryDrag: spec.primaryDrag || "rotate", // "rotate" | "pan" | "timeline"
       supportsTimeline: Boolean(spec.supportsTimeline),
       supportsZoom: spec.supportsZoom !== false,
@@ -138,13 +146,21 @@ export function createGestureInteractionManager({
     activeModuleId = nextMod;
     activeObjectId = objectId;
 
-    // Habilitar manipulación por pinza únicamente cuando el usuario la activó Y el módulo es funcional
+    // Habilitar manipulación por pinza EXCLUSIVAMENTE en secciones con motor de representación 3D
     const adapter = getActiveAdapter();
-    const canManipulate = Boolean(universalManipulationEnabled && adapter && adapter.implemented && activeModuleId !== "entity");
+    const canManipulate = Boolean(
+      universalManipulationEnabled &&
+      adapter &&
+      adapter.implemented &&
+      adapter.is3DEngine
+    );
     if (gestureController?.configure) {
       const cfg = gestureController.getConfig?.();
       if (cfg && Boolean(cfg.manipulationEnabled) !== canManipulate) {
         gestureController.configure({ manipulationEnabled: canManipulate });
+      }
+      if (canManipulate) {
+        gestureController.setVisible?.(true);
       }
     }
     if (changed) emitStatus();
@@ -154,8 +170,14 @@ export function createGestureInteractionManager({
   async function setUniversalEnabled(enabled, { openCameraIfNeeded = true } = {}) {
     universalManipulationEnabled = Boolean(enabled);
     const adapter = getActiveAdapter();
-    const canManipulate = Boolean(universalManipulationEnabled && adapter && adapter.implemented && activeModuleId !== "entity");
+    const canManipulate = Boolean(
+      universalManipulationEnabled &&
+      adapter &&
+      adapter.implemented &&
+      adapter.is3DEngine
+    );
     if (gestureController) {
+      gestureController.setVisible?.(true);
       gestureController.configure({ manipulationEnabled: canManipulate, reflexEnabled: true });
       if (universalManipulationEnabled && !gestureController.getState?.().enabled) {
         await gestureController.setEnabled(true, { openCameraIfNeeded });
@@ -286,6 +308,8 @@ export function createGestureInteractionManager({
       activeModuleId,
       activeObjectId,
       activeAdapterImplemented: Boolean(adapter?.implemented),
+      activeAdapterIs3D: Boolean(adapter?.is3DEngine),
+      manipulationActive: Boolean(universalManipulationEnabled && adapter?.implemented && adapter?.is3DEngine),
       activeAdapterLabel: adapter?.label || activeModuleId,
       activePrimaryDrag: adapter?.primaryDrag || "none",
       fsmState: ctrlState.fsmState || GESTURE_FSM.DISABLED,
@@ -295,6 +319,7 @@ export function createGestureInteractionManager({
         id: a.id,
         label: a.label,
         implemented: a.implemented,
+        is3DEngine: Boolean(a.is3DEngine),
         primaryDrag: a.primaryDrag,
         supportsTimeline: Boolean(a.supportsTimeline),
       })),

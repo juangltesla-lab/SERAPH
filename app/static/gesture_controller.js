@@ -195,9 +195,9 @@ export function createGestureController({
     mirrorX: true,
     sensitivity: 1.0,          // [0.3, 2.5]
     smoothing: 0.55,           // [0.1, 1.0] -> mapea a minCutoff del One Euro Filter
-    deadzone: 0.012,           // radio en coords normalizadas [0.005, 0.04]
-    pinchEnterRatio: 0.36,     // umbral entrada pinza normalizada por tamaño de mano
-    pinchExitRatio: 0.48,      // histéresis de salida para evitar rebote
+    deadzone: 0.008,           // radio en coords normalizadas [0.005, 0.04] — respuesta ágil al pellizcar
+    pinchEnterRatio: 0.42,     // umbral entrada pinza normalizada por tamaño de mano
+    pinchExitRatio: 0.54,      // histéresis de salida para evitar rebote
     palmHoldMs: 320,           // confirmación temporal de palma abierta estática (< 500 ms)
     palmCooldownMs: 1800,      // enfriamiento anti-doble disparo
     swipeCooldownMs: 1500,     // enfriamiento para gesto descendente de volumen
@@ -216,9 +216,9 @@ export function createGestureController({
     hfWithdrawRatio: initAdaptive.withdrawRatio,
     hfMaxLateralRatio: 0.78,   // rechaza saludo lateral sin castigar ligera curva natural del brazo
     hfAutoContrast: true,      // asistencia ligera de contraste en poca luz
-    baseGainRad: 4.4,          // rad por unidad normalizada de recorrido
-    maxStepRad: 0.16,          // tope angular por paso (protección contra saltos)
-    maxAngularVel: 3.0,        // rad/s máximo
+    baseGainRad: 5.2,          // rad por unidad normalizada de recorrido
+    maxStepRad: 0.18,          // tope angular por paso (protección contra saltos)
+    maxAngularVel: 3.4,        // rad/s máximo
   };
 
   let fsmState = GESTURE_FSM.DISABLED;
@@ -1025,7 +1025,7 @@ export function createGestureController({
         delegate: normalized,
       },
       runningMode: "VIDEO",
-      numHands: 2,
+      numHands: 1,
       minHandDetectionConfidence: 0.45,
       minHandPresenceConfidence: 0.45,
       minTrackingConfidence: 0.45,
