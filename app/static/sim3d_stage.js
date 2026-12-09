@@ -1051,7 +1051,7 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     if (gestureManager) {
       gestureManager.setActiveTarget({ moduleId: "sim3d", objectId: dynamicScenePayload?.scene_id || null });
       if (!wasUniv) {
-        await gestureManager.setUniversalEnabled(true, { openCameraIfNeeded: false });
+        await gestureManager.setUniversalEnabled(true, { openCameraIfNeeded: false, userInitiated: false });
       }
       gestureCtrl.configure({ manipulationEnabled: true });
     } else if (!wasEnabled) {
@@ -1119,7 +1119,7 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
 
     if (gestureManager) {
       if (!wasUniv) {
-        await gestureManager.setUniversalEnabled(false, { openCameraIfNeeded: false });
+        await gestureManager.setUniversalEnabled(false, { openCameraIfNeeded: false, userInitiated: false });
       }
       if (!wasEnabled && gestureCtrl.getState().enabled) {
         await gestureCtrl.setEnabled(false, { openCameraIfNeeded: false });

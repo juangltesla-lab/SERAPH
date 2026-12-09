@@ -152,11 +152,65 @@ function mountScene3D(host, sceneData) {
   canvas.className = "scene3d-canvas";
   canvas.width = 640;
   canvas.height = 380;
-  const readout = el("div", "Arrastrá para rotar la escena 3D · usá los controles para zoom, opacidad y parámetro t.", "scene3d-readout");
+  const readout = el("div", "Escena 3D (360° libre) · Arrastrá o activá la cámara para rotar con tu mano.", "scene3d-readout");
   wrap.append(canvas, readout);
 
-  let yaw = 0.72, pitch = 0.48, zoom = 1.0, opacityScale = 1.0, tNorm = 0.0;
+  // Matriz ortonormal 3×3 (rotación libre 360° × 360° × 360° en X, Y y Z sin tope de 180° ni gimbal lock)
+  let R = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  let zoom = 1.0, opacityScale = 1.0, tNorm = 0.0;
   let dragging = false, lastX = 0, lastY = 0;
+  let gestureActiveHint = false;
+  let rotOpsCount = 0;
+
+  function mulMat3(A, B) {
+    return [
+      A[0] * B[0] + A[1] * B[3] + A[2] * B[6], A[0] * B[1] + A[1] * B[4] + A[2] * B[7], A[0] * B[2] + A[1] * B[5] + A[2] * B[8],
+      A[3] * B[0] + A[4] * B[3] + A[5] * B[6], A[3] * B[1] + A[4] * B[4] + A[5] * B[7], A[3] * B[2] + A[4] * B[5] + A[5] * B[8],
+      A[6] * B[0] + A[7] * B[3] + A[8] * B[6], A[6] * B[1] + A[7] * B[4] + A[8] * B[7], A[6] * B[2] + A[7] * B[5] + A[8] * B[8],
+    ];
+  }
+  function orthonormalize(M) {
+    // Re-ortonormalización Gram-Schmidt sobre filas (rx, ry, rz)
+    let r0 = [M[0], M[1], M[2]], r1 = [M[3], M[4], M[5]];
+    const n0 = Math.hypot(r0[0], r0[1], r0[2]) || 1;
+    r0 = [r0[0] / n0, r0[1] / n0, r0[2] / n0];
+    const d01 = r0[0] * r1[0] + r0[1] * r1[1] + r0[2] * r1[2];
+    r1 = [r1[0] - d01 * r0[0], r1[1] - d01 * r0[1], r1[2] - d01 * r0[2]];
+    const n1 = Math.hypot(r1[0], r1[1], r1[2]) || 1;
+    r1 = [r1[0] / n1, r1[1] / n1, r1[2] / n1];
+    const r2 = [
+      r0[1] * r1[2] - r0[2] * r1[1],
+      r0[2] * r1[0] - r0[0] * r1[2],
+      r0[0] * r1[1] - r0[1] * r1[0],
+    ];
+    return [r0[0], r0[1], r0[2], r1[0], r1[1], r1[2], r2[0], r2[1], r2[2]];
+  }
+  function applyIncrementalRotation(dYaw = 0, dPitch = 0, dRoll = 0) {
+    if (Math.abs(dYaw) > 1e-6) {
+      const c = Math.cos(dYaw), s = Math.sin(dYaw);
+      // Giro alrededor de eje vertical de pantalla (rz)
+      R = mulMat3([c, -s, 0, s, c, 0, 0, 0, 1], R);
+    }
+    if (Math.abs(dPitch) > 1e-6) {
+      const c = Math.cos(dPitch), s = Math.sin(dPitch);
+      // Giro alrededor de eje horizontal de pantalla (rx)
+      R = mulMat3([1, 0, 0, 0, c, -s, 0, s, c], R);
+    }
+    if (Math.abs(dRoll) > 1e-6) {
+      const c = Math.cos(dRoll), s = Math.sin(dRoll);
+      // Giro axial alrededor del eje de profundidad (ry)
+      R = mulMat3([c, 0, -s, 0, 1, 0, s, 0, c], R);
+    }
+    rotOpsCount++;
+    if ((rotOpsCount % 16) === 0) R = orthonormalize(R);
+  }
+  function resetView() {
+    R = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    applyIncrementalRotation(0.72, 0.48, 0);
+    zoom = 1.0;
+    draw();
+  }
+  applyIncrementalRotation(0.72, 0.48, 0);
 
   const [cx, cy, cz] = sceneData.center || [0, 0, 0];
   const span = Math.max(sceneData.span || 4, 1);
@@ -165,12 +219,9 @@ function mountScene3D(host, sceneData) {
     const nx = (x - cx) / (span * 0.65);
     const ny = (y - cy) / (span * 0.65);
     const nz = (z - cz) / (span * 0.65);
-    const cyaw = Math.cos(yaw), syaw = Math.sin(yaw);
-    const cp = Math.cos(pitch), sp = Math.sin(pitch);
-    const rx = nx * cyaw - ny * syaw;
-    const ry0 = nx * syaw + ny * cyaw;
-    const ry = ry0 * cp - nz * sp;
-    const rz = ry0 * sp + nz * cp;
+    const rx = R[0] * nx + R[1] * ny + R[2] * nz;
+    const ry = R[3] * nx + R[4] * ny + R[5] * nz;
+    const rz = R[6] * nx + R[7] * ny + R[8] * nz;
     const dist = 4.6;
     const persp = (dist / Math.max(0.8, dist - ry)) * zoom * (Math.min(canvas.width, canvas.height) * 0.36);
     return { x: canvas.width * 0.5 + rx * persp, y: canvas.height * 0.52 - rz * persp, depth: ry };
@@ -281,14 +332,19 @@ function mountScene3D(host, sceneData) {
       ctx.fillStyle = c.color || "#ff8f6b";
       ctx.fillText("● " + c.label, 14, ly); ly += 15;
     }
-    if (activePointInfo) readout.textContent = activePointInfo;
+    if (activePointInfo) {
+      readout.textContent = gestureActiveHint ? `✋ Gestos 3D ON · ${activePointInfo}` : activePointInfo;
+    } else {
+      readout.textContent = gestureActiveHint
+        ? "✋ Control gestual 3D activo (360° libre) · Pellizca con pulgar e índice para rotar la escena."
+        : "Escena 3D (360° libre) · Arrastrá con ratón o encendé la cámara para rotar con gestos.";
+    }
   }
 
   canvas.addEventListener("pointerdown", (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; canvas.setPointerCapture(e.pointerId); });
   canvas.addEventListener("pointermove", (e) => {
     if (!dragging) return;
-    yaw += (e.clientX - lastX) * 0.012;
-    pitch = Math.max(-1.45, Math.min(1.45, pitch + (e.clientY - lastY) * 0.012));
+    applyIncrementalRotation((e.clientX - lastX) * 0.012, (e.clientY - lastY) * 0.012, 0);
     lastX = e.clientX; lastY = e.clientY;
     draw();
   });
@@ -299,7 +355,7 @@ function mountScene3D(host, sceneData) {
     draw();
   }, { passive: false });
 
-  // Controles táctiles de zoom, opacidad y parámetro angular t
+  // Controles táctiles de zoom, opacidad, reinicio 3D y parámetro angular t
   const ctrl = el("div", undefined, "lab-controls");
   ctrl.append(
     sliderControl({ key: "zoom", label: "Zoom", min: 0.5, max: 2.2, step: 0.05, value: 1.0 }, (_, v) => { zoom = v; draw(); }),
@@ -310,9 +366,39 @@ function mountScene3D(host, sceneData) {
       sliderControl({ key: "t", label: "Parámetro angular t / r(t)", min: 0, max: 1, step: 0.01, value: 0 }, (_, v) => { tNorm = v; draw(); })
     );
   }
+  const reset3dBtn = el("button", "↺ Restablecer 3D", "ghost-btn");
+  reset3dBtn.type = "button";
+  reset3dBtn.onclick = resetView;
+  ctrl.append(reset3dBtn);
   wrap.append(ctrl);
   host.append(wrap);
   draw();
+
+  return {
+    applyRotation({ dYaw = 0, dPitch = 0, dRoll = 0 } = {}) {
+      applyIncrementalRotation(Number(dYaw) || 0, Number(dPitch) || 0, Number(dRoll) || 0);
+      draw();
+    },
+    applyZoom(factor = 1.0) {
+      const f = Math.max(0.75, Math.min(1.35, Number(factor) || 1.0));
+      zoom = Math.max(0.45, Math.min(2.4, zoom / f));
+      draw();
+    },
+    seekTimeline(deltaNorm = 0) {
+      if (!(sceneData.curves || []).length) return false;
+      tNorm = Math.max(0, Math.min(1, tNorm + (Number(deltaNorm) || 0) * 0.25));
+      draw();
+      return true;
+    },
+    resetOrientation: resetView,
+    setGestureBadge(active) {
+      gestureActiveHint = Boolean(active);
+      draw();
+    },
+    getOrientation() {
+      return { matrix: R.slice(), zoom: Number(zoom.toFixed(3)) };
+    },
+  };
 }
 
 /**
@@ -781,7 +867,22 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
   let liveRefs = {};
   let activeTab = studioStore.activeLabTab || "calculus"; // calculus | sim | fluids | hil | astro | web
   let activePlayback = null;
+  let activeSimScene3DCtrl = null;
+  let gestureGroupEl = null;
   let calculusPayload = null;
+
+  function isSim3D(sim) {
+    return Boolean(sim && sim.viz_type === "scene_3d" && sim.scene_3d);
+  }
+
+  function syncLabGestureBarVisibility(tabNow, calcDomNow) {
+    if (!gestureGroupEl) return;
+    const is3DSection =
+      tabNow === "cad" ||
+      (tabNow === "calculus" && calcDomNow === "sim3d") ||
+      (tabNow === "sim" && isSim3D(activeSimulation));
+    gestureGroupEl.hidden = !is3DSection;
+  }
   let calculusCtrl = null;
   let cadModelPayload = null;
   let cadCtrl = null;
@@ -2324,13 +2425,27 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
 
   function mountVisualInHost(svgHost, sim) {
     stopPlayback();
+    activeSimScene3DCtrl = null;
     svgHost.replaceChildren();
-    if (sim.viz_type === "scene_3d" && sim.scene_3d) {
-      mountScene3D(svgHost, sim.scene_3d);
+    if (isSim3D(sim)) {
+      activeSimScene3DCtrl = mountScene3D(svgHost, sim.scene_3d);
     } else if (sim.playback?.kind === "nbody_2d") {
       activePlayback = mountNBodyPlayback(svgHost, sim.playback, { initialRunning: sim.running !== false });
     } else if (sim.svg) {
       appendSafeSvg(svgHost, sim.svg);
+    }
+    // Detectar dinámicamente 3D vs 2D en la pestaña Simulación y notificar al gestor gestual
+    syncLabGestureBarVisibility(activeTab, calculusCtrl?.getActiveDomain?.() || studioStore.activeCalcDomain);
+    try {
+      onLabContextChange?.({
+        tab: activeTab,
+        calcDomain: calculusCtrl?.getActiveDomain?.() || studioStore.activeCalcDomain,
+        simIs3D: isSim3D(sim),
+        objectId: sim?.id || null,
+      });
+    } catch {}
+    if (activeSimScene3DCtrl && gestureMgr) {
+      activeSimScene3DCtrl.setGestureBadge(Boolean(gestureMgr.getStatus?.()?.manipulationActive));
     }
   }
 
@@ -2512,13 +2627,8 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     }
     actions.append(tabs);
 
-    // Control gestual 3D: solo visible y admisible en secciones con motor de representación 3D (Simulación 3D y CAD Studio)
-    let gestureGroupEl = null;
-    function syncLabGestureBarVisibility(tabNow, calcDomNow) {
-      if (!gestureGroupEl) return;
-      const is3DSection = tabNow === "cad" || (tabNow === "calculus" && calcDomNow === "sim3d");
-      gestureGroupEl.hidden = !is3DSection;
-    }
+    // Control gestual 3D: visible y admisible únicamente en motores 3D reales (Simulación 3D, CAD Studio y simulaciones 3D en Simulación)
+    gestureGroupEl = null;
     if (gestureMgr) {
       const gSnap = gestureMgr.getStatus();
       const gWrap = el("div", undefined, "lab-gesture-pill-group");
@@ -2527,13 +2637,13 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       gBtn.id = "lab-gesture-toggle";
       gBtn.type = "button";
       gBtn.setAttribute("aria-pressed", String(Boolean(gSnap.universalEnabled)));
-      gBtn.title = "Control gestual 3D (solo activo en Simulación 3D y CAD Studio) · Ratón y teclado siempre activos";
+      gBtn.title = "Control gestual 3D (activo automáticamente en escenas 3D si la cámara está encendida; filtrado en 2D)";
       gBtn.onclick = async () => {
         const curDom = calculusCtrl?.getActiveDomain?.() || studioStore.activeCalcDomain;
-        const targetMod = activeTab === "cad" ? "cad" : (curDom === "sim3d" ? "sim3d" : activeTab);
+        const targetMod = activeTab === "cad" ? "cad" : (activeTab === "sim" ? "sim" : (curDom === "sim3d" ? "sim3d" : activeTab));
         gestureMgr.setActiveTarget({ moduleId: targetMod });
         const next = !gestureMgr.getStatus().universalEnabled;
-        await gestureMgr.setUniversalEnabled(next, { openCameraIfNeeded: true });
+        await gestureMgr.setUniversalEnabled(next, { openCameraIfNeeded: true, userInitiated: true });
         gBtn.classList.toggle("active", next);
         gBtn.setAttribute("aria-pressed", String(next));
         gBtn.textContent = next ? "✋ Gestos 3D ON" : "✋ Gestos 3D";
@@ -4629,5 +4739,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     },
     releaseHeavyResources,
     getActiveSimulation: () => activeSimulation,
+    isActiveSimulation3D: () => isSim3D(activeSimulation),
+    getSimScene3DCtrl: () => activeSimScene3DCtrl,
   };
 }

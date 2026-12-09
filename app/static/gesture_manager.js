@@ -43,11 +43,19 @@ export function createGestureInteractionManager({
   let activeObjectId = null;
   let timelineScrubMode = false;
   let universalManipulationEnabled = false;
+  let userExplicitlyDisabledUniversal = false;
   let prevFsm = GESTURE_FSM.DISABLED;
   let grabStartedAtMs = 0;
   let grabbedMoved = false;
   let lastHighlightMs = 0;
   let pauseToggledState = false;
+
+  function isAdapter3D(adapter) {
+    if (!adapter) return false;
+    return typeof adapter.is3DEngine === "function"
+      ? Boolean(adapter.is3DEngine())
+      : Boolean(adapter.is3DEngine);
+  }
 
   // Registrar módulos pendientes explícitamente deshabilitados (Sección 7)
   for (const pendingId of PENDING_GESTURE_MODULES) {
@@ -110,7 +118,7 @@ export function createGestureInteractionManager({
     if (!adapter.implemented) {
       return recordEvent(ev, { handled: false, reason: "module_pending" });
     }
-    if (!adapter.is3DEngine) {
+    if (!isAdapter3D(adapter)) {
       return recordEvent(ev, { handled: false, reason: "requires_3d_engine" });
     }
     try {
@@ -125,11 +133,14 @@ export function createGestureInteractionManager({
     const id = String(moduleId || "").trim();
     if (!id) throw new Error("registerAdapter requiere moduleId");
     const default3D = RENDER_3D_MODULES.includes(id);
+    const is3DVal = typeof spec.is3DEngine === "function"
+      ? spec.is3DEngine
+      : (spec.is3DEngine !== undefined ? Boolean(spec.is3DEngine) : default3D);
     adapters.set(id, {
       id,
       label: String(spec.label || id),
       implemented: spec.implemented !== false,
-      is3DEngine: spec.is3DEngine !== undefined ? Boolean(spec.is3DEngine) : default3D,
+      is3DEngine: is3DVal,
       primaryDrag: spec.primaryDrag || "rotate", // "rotate" | "pan" | "timeline"
       supportsTimeline: Boolean(spec.supportsTimeline),
       supportsZoom: spec.supportsZoom !== false,
@@ -140,19 +151,14 @@ export function createGestureInteractionManager({
     return id;
   }
 
-  function setActiveTarget({ moduleId, objectId = null } = {}) {
-    const nextMod = String(moduleId || "entity").trim();
-    const changed = nextMod !== activeModuleId || objectId !== activeObjectId;
-    activeModuleId = nextMod;
-    activeObjectId = objectId;
-
-    // Habilitar manipulación por pinza EXCLUSIVAMENTE en secciones con motor de representación 3D
+  function syncControllerManipulation() {
     const adapter = getActiveAdapter();
+    const is3D = isAdapter3D(adapter);
     const canManipulate = Boolean(
       universalManipulationEnabled &&
       adapter &&
       adapter.implemented &&
-      adapter.is3DEngine
+      is3D
     );
     if (gestureController?.configure) {
       const cfg = gestureController.getConfig?.();
@@ -163,19 +169,51 @@ export function createGestureInteractionManager({
         gestureController.setVisible?.(true);
       }
     }
-    if (changed) emitStatus();
+    return { adapter, is3D, canManipulate };
+  }
+
+  function setActiveTarget({ moduleId, objectId = null, autoAttachIfCameraOn = false, cameraActive = false } = {}) {
+    const nextMod = String(moduleId || "entity").trim();
+    activeModuleId = nextMod;
+    activeObjectId = objectId;
+
+    const adapter = getActiveAdapter();
+    const is3D = isAdapter3D(adapter);
+    // Anexar automáticamente el control gestual 3D cuando la cámara ya está encendida y entramos a una escena 3D
+    if (autoAttachIfCameraOn && cameraActive && is3D && adapter?.implemented && !userExplicitlyDisabledUniversal && !universalManipulationEnabled) {
+      universalManipulationEnabled = true;
+      if (gestureController && !gestureController.getState?.().enabled) {
+        void gestureController.setEnabled(true, { openCameraIfNeeded: false });
+      }
+    }
+
+    syncControllerManipulation();
+    emitStatus();
     return getStatus();
   }
 
-  async function setUniversalEnabled(enabled, { openCameraIfNeeded = true } = {}) {
-    universalManipulationEnabled = Boolean(enabled);
+  function autoAttachIf3DAndCameraOn(cameraActive = false) {
     const adapter = getActiveAdapter();
-    const canManipulate = Boolean(
-      universalManipulationEnabled &&
-      adapter &&
-      adapter.implemented &&
-      adapter.is3DEngine
-    );
+    const is3D = isAdapter3D(adapter);
+    if (cameraActive && is3D && adapter?.implemented && !userExplicitlyDisabledUniversal) {
+      universalManipulationEnabled = true;
+      if (gestureController) {
+        gestureController.setVisible?.(true);
+        if (!gestureController.getState?.().enabled) {
+          void gestureController.setEnabled(true, { openCameraIfNeeded: false });
+        }
+      }
+    }
+    syncControllerManipulation();
+    return emitStatus();
+  }
+
+  async function setUniversalEnabled(enabled, { openCameraIfNeeded = true, userInitiated = true } = {}) {
+    universalManipulationEnabled = Boolean(enabled);
+    if (userInitiated) {
+      userExplicitlyDisabledUniversal = !universalManipulationEnabled;
+    }
+    const { canManipulate } = syncControllerManipulation();
     if (gestureController) {
       gestureController.setVisible?.(true);
       gestureController.configure({ manipulationEnabled: canManipulate, reflexEnabled: true });
@@ -304,6 +342,7 @@ export function createGestureInteractionManager({
 
   function getStatus() {
     const adapter = getActiveAdapter();
+    const is3D = isAdapter3D(adapter);
     const ctrlState = gestureController?.getState?.() || {};
     return {
       universalEnabled: universalManipulationEnabled,
@@ -311,8 +350,8 @@ export function createGestureInteractionManager({
       activeModuleId,
       activeObjectId,
       activeAdapterImplemented: Boolean(adapter?.implemented),
-      activeAdapterIs3D: Boolean(adapter?.is3DEngine),
-      manipulationActive: Boolean(universalManipulationEnabled && adapter?.implemented && adapter?.is3DEngine),
+      activeAdapterIs3D: is3D,
+      manipulationActive: Boolean(universalManipulationEnabled && adapter?.implemented && is3D),
       activeAdapterLabel: adapter?.label || activeModuleId,
       activePrimaryDrag: adapter?.primaryDrag || "none",
       fsmState: ctrlState.fsmState || GESTURE_FSM.DISABLED,
@@ -322,7 +361,7 @@ export function createGestureInteractionManager({
         id: a.id,
         label: a.label,
         implemented: a.implemented,
-        is3DEngine: Boolean(a.is3DEngine),
+        is3DEngine: isAdapter3D(a),
         primaryDrag: a.primaryDrag,
         supportsTimeline: Boolean(a.supportsTimeline),
       })),
@@ -333,6 +372,8 @@ export function createGestureInteractionManager({
     EVENTS: GESTURE_EVENTS,
     registerAdapter,
     setActiveTarget,
+    autoAttachIf3DAndCameraOn,
+    refreshTarget: () => { syncControllerManipulation(); return emitStatus(); },
     setUniversalEnabled,
     setTimelineScrubMode,
     dispatchEvent,

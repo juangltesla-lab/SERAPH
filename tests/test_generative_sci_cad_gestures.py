@@ -416,6 +416,140 @@ console.log(JSON.stringify({ tp, fp }));
         self.assertEqual(res["tp"], 20, res)
         self.assertEqual(res["fp"], 0, res)
 
+    def test_i2_high_five_all_xyz_heights_speeds_phantom_filter_and_dynamic_sim3d(self):
+        """Verifica High Five en todas las alturas/posiciones XYZ (lento y rápido), cero falsas palmas fantasma y detección 3D/2D dinámica en Simulación."""
+        node = shutil.which("node")
+        self.assertIsNotNone(node)
+        script = r"""
+globalThis.document = { hidden: false, createElement: () => ({ width: 320, height: 240, getContext: () => ({ drawImage() {}, filter: 'none' }) }), addEventListener() {}, removeEventListener() {} };
+globalThis.performance = globalThis.performance || { now: () => Date.now() };
+const store = new Map();
+globalThis.localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
+import { createGestureController } from './app/static/gesture_controller.js';
+import { createGestureInteractionManager } from './app/static/gesture_manager.js';
+
+function makeHand({ cx = 0.5, cy = 0.55, scale = 0.11, open = true, aspect = 0.65, tiltX = 0 } = {}) {
+  const lm = Array.from({ length: 21 }, () => ({ x: cx, y: cy, z: 0 }));
+  lm[0] = { x: cx - tiltX * scale, y: cy + scale * 0.95, z: 0 };
+  lm[5] = { x: cx - scale * aspect * 0.5, y: cy, z: 0 };
+  lm[9] = { x: cx, y: cy, z: 0 };
+  lm[13] = { x: cx + scale * aspect * 0.25, y: cy, z: 0 };
+  lm[17] = { x: cx + scale * aspect * 0.5, y: cy + 0.01 * scale, z: 0 };
+  const ext = open ? 1.0 : 0.08;
+  const xs = [-0.45, -0.1, 0.22, 0.52];
+  const pairs = [[8, 6], [12, 10], [16, 14], [20, 18]];
+  for (let i = 0; i < 4; i++) {
+    const [tip, pip] = pairs[i];
+    const fx = cx + xs[i] * scale * aspect + tiltX * 0.35 * scale;
+    lm[pip] = { x: fx, y: cy - scale * 0.45, z: 0 };
+    lm[tip] = { x: fx, y: cy - scale * (0.45 + 0.55 * ext), z: 0 };
+  }
+  lm[4] = open
+    ? { x: lm[5].x - scale * 0.45, y: cy - scale * 0.22, z: 0 }
+    : { x: lm[5].x + scale * 0.1, y: cy - scale * 0.1, z: 0 };
+  return lm;
+}
+
+// 1. 12 pruebas reales en distintas alturas Y (baja levantando hacia cámara, media, alta), X (izq/centro/der) y velocidades (rápida ~180 ms y lenta ~1.2 s)
+const scenarios = [
+  { name: 'low_lift_slow', x0: 0.50, y0: 0.86, y1: 0.46, far: 0.095, near: 0.168, steps: 14, dt: 80, openAt: 2 },
+  { name: 'low_lift_fast', x0: 0.52, y0: 0.84, y1: 0.44, far: 0.100, near: 0.175, steps: 4,  dt: 50, openAt: 0 },
+  { name: 'chest_normal_slow', x0: 0.48, y0: 0.72, y1: 0.52, far: 0.105, near: 0.170, steps: 12, dt: 85, openAt: 1 },
+  { name: 'chest_normal_fast', x0: 0.50, y0: 0.70, y1: 0.54, far: 0.105, near: 0.178, steps: 4,  dt: 55, openAt: 0 },
+  { name: 'left_low', x0: 0.20, y0: 0.80, y1: 0.55, far: 0.098, near: 0.168, steps: 7, dt: 65, openAt: 1 },
+  { name: 'right_low', x0: 0.80, y0: 0.80, y1: 0.55, far: 0.098, near: 0.168, steps: 7, dt: 65, openAt: 1 },
+  { name: 'left_high', x0: 0.22, y0: 0.26, y1: 0.24, far: 0.100, near: 0.170, steps: 6, dt: 60, openAt: 0 },
+  { name: 'right_high', x0: 0.78, y0: 0.26, y1: 0.28, far: 0.100, near: 0.170, steps: 6, dt: 60, openAt: 0 },
+  { name: 'tilted_palm_low', x0: 0.45, y0: 0.78, y1: 0.48, far: 0.100, near: 0.172, steps: 8, dt: 65, openAt: 1, tiltX: 0.35, aspect: 0.45 },
+  { name: 'slight_angle_far', x0: 0.55, y0: 0.65, y1: 0.45, far: 0.088, near: 0.160, steps: 9, dt: 70, openAt: 1, aspect: 0.34 },
+  { name: 'high_center_fast', x0: 0.50, y0: 0.25, y1: 0.30, far: 0.105, near: 0.175, steps: 4, dt: 50, openAt: 0 },
+  { name: 'mid_closer_base', x0: 0.50, y0: 0.62, y1: 0.50, far: 0.135, near: 0.195, steps: 7, dt: 65, openAt: 0 },
+];
+let xyzPass = 0;
+const xyzFailed = [];
+for (const sc of scenarios) {
+  store.clear();
+  const events = [];
+  const ctrl = createGestureController({ cameraControl: { isActive: () => true, onStateChange: () => () => {} }, onReflex: (e) => events.push(e) });
+  await ctrl.setEnabled(true, { openCameraIfNeeded: false });
+  let ts = 1000;
+  for (let i = 0; i <= sc.steps; i++) {
+    const f = i / sc.steps;
+    const isOpen = i >= sc.openAt;
+    ctrl.processLandmarks(
+      makeHand({ cx: sc.x0, cy: sc.y0 + (sc.y1 - sc.y0) * f, scale: sc.far + (sc.near - sc.far) * f, open: isOpen, aspect: sc.aspect || 0.65, tiltX: sc.tiltX || 0 }),
+      ts += sc.dt,
+      'Right',
+      0.86
+    );
+  }
+  ctrl.processLandmarks(makeHand({ cx: sc.x0, cy: sc.y1, scale: sc.near, open: true, aspect: sc.aspect || 0.65 }), ts += sc.dt, 'Right', 0.86);
+  if (events.filter((e) => e.type === 'high_five').length === 1) xyzPass++;
+  else xyzFailed.push({ name: sc.name, diag: ctrl.getHighFiveDiagnostics().slice(-1)[0] });
+  ctrl.destroy();
+}
+
+// 2. Filtro anti-palma fantasma: 1 frame aislado o baja confianza NO debe activar detected/isOpenPalm
+let phantomFlagged = false;
+const pCtrl = createGestureController({
+  cameraControl: { isActive: () => true, onStateChange: () => () => {} },
+  onHandPose: (p) => { if (p.detected || p.isOpenPalm) phantomFlagged = true; },
+});
+await pCtrl.setEnabled(true, { openCameraIfNeeded: false });
+pCtrl.processLandmarks(makeHand({ scale: 0.12 }), 2000, 'Right', 0.50); // baja confianza
+pCtrl.processLandmarks(makeHand({ scale: 0.12 }), 2060, 'Right', 0.52); // baja confianza
+pCtrl.processLandmarks(null, 2120, null, 0);
+pCtrl.processLandmarks(makeHand({ scale: 0.12 }), 2180, 'Right', 0.90); // 1 único frame aislado (debe exigir >= 2)
+pCtrl.destroy();
+
+// 3. Detección dinámica 3D vs 2D en pestaña Simulación + auto-anexado con cámara encendida
+let simIs3D = true;
+let rotCount = 0;
+let manipCfg = false;
+const fakeCtrl = {
+  getConfig: () => ({ manipulationEnabled: manipCfg }),
+  configure: (c) => { if (c.manipulationEnabled !== undefined) manipCfg = Boolean(c.manipulationEnabled); },
+  getState: () => ({ enabled: true, fsmState: 'TRACKING', uiStatus: 'Mano detectada' }),
+  setEnabled: async () => true,
+  setVisible: () => {},
+};
+const mgr = createGestureInteractionManager({ gestureController: fakeCtrl });
+mgr.registerAdapter('sim', {
+  label: 'Simulación dinámica',
+  is3DEngine: () => simIs3D,
+  primaryDrag: 'rotate',
+  handleEvent: (ev) => {
+    if (ev.type === 'ROTATE') { rotCount++; return { handled: true }; }
+    return { handled: false };
+  },
+});
+// Con escena 3D y cámara encendida -> se anexa automáticamente
+const st3d = mgr.setActiveTarget({ moduleId: 'sim', autoAttachIfCameraOn: true, cameraActive: true });
+const manipCfg3d = manipCfg;
+const r3d = mgr.handleDragDelta({ dYaw: 0.2, dPitch: 0.1 });
+// Cambiar a simulación 2D -> se filtra automáticamente y bloquea manipulación
+simIs3D = false;
+const st2d = mgr.setActiveTarget({ moduleId: 'sim', autoAttachIfCameraOn: true, cameraActive: true });
+const r2d = mgr.handleDragDelta({ dYaw: 0.2, dPitch: 0.1 });
+
+console.log(JSON.stringify({
+  xyzPass,
+  xyzTotal: scenarios.length,
+  xyzFailed,
+  phantomClean: !phantomFlagged,
+  sim3dAutoAttached: Boolean(st3d.activeAdapterIs3D && st3d.manipulationActive && manipCfg3d && r3d.handled && rotCount === 1),
+  sim2dFiltered: Boolean(!st2d.activeAdapterIs3D && !st2d.manipulationActive && !manipCfg && !r2d.handled && r2d.detail === 'requires_3d_engine'),
+}));
+process.exit(0);
+"""
+        proc = subprocess.run([node, "--input-type=module", "-e", script], cwd=str(ROOT), capture_output=True, text=True, timeout=25)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(res["xyzPass"], res["xyzTotal"], res)
+        self.assertTrue(res["phantomClean"], res)
+        self.assertTrue(res["sim3dAutoAttached"], res)
+        self.assertTrue(res["sim2dFiltered"], res)
+
     async def test_j_and_k_mic_off_persistence_and_concurrent_chat(self):
         """Pruebas J y K: desactivar micrófono no cancela tarea científica y charla sencilla convive con ella."""
         mgr = CognitiveTaskManager()

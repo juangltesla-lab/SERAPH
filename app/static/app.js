@@ -2629,8 +2629,15 @@ function resolveUniversalModuleId(ctx = {}) {
 function syncUniversalGestureContext(ctx = {}) {
   if (!gestureManager) return;
   const moduleId = resolveUniversalModuleId(ctx);
-  gestureManager.setActiveTarget({ moduleId, objectId: ctx.objectId || null });
+  gestureManager.setActiveTarget({
+    moduleId,
+    objectId: ctx.objectId || null,
+    autoAttachIfCameraOn: true,
+    cameraActive: Boolean(cameraControl?.isActive?.()),
+  });
 }
+
+let handPillStaleTimer = 0;
 
 // Controlador global ÚNICO de SERAPH Vision + Reflex + Gestos Universales (reutiliza el mismo <video> de cameraControl)
 const globalReflexCtrl = createGestureController({
@@ -2646,9 +2653,17 @@ const globalReflexCtrl = createGestureController({
     gestureManager?.handleHandPose?.(pose);
     const pillTxt = el("pill-camera-text");
     if (pillTxt && cameraControl.isActive()) {
-      pillTxt.textContent = pose?.detected
-        ? (pose.isOpenPalm ? "Cámara · ✋ Palma lista" : "Cámara · Mano detectada")
-        : "Cámara · Visión activa";
+      clearTimeout(handPillStaleTimer);
+      if (pose?.detected) {
+        pillTxt.textContent = pose.isOpenPalm ? "Cámara · ✋ Palma lista" : "Cámara · Mano detectada";
+        handPillStaleTimer = setTimeout(() => {
+          if (cameraControl.isActive() && el("pill-camera-text")) {
+            el("pill-camera-text").textContent = "Cámara · Visión activa";
+          }
+        }, 650);
+      } else {
+        pillTxt.textContent = "Cámara · Visión activa";
+      }
     }
   },
   onHighFiveDiagnostics: (diag) => {
@@ -2692,6 +2707,9 @@ gestureManager = createGestureInteractionManager({
       btn.setAttribute("aria-pressed", String(Boolean(snap.universalEnabled)));
       btn.textContent = snap.universalEnabled ? "✋ Gestos 3D ON" : "✋ Gestos 3D";
     }
+    try {
+      lab.getSimScene3DCtrl?.()?.setGestureBadge?.(Boolean(snap.manipulationActive && snap.activeModuleId === "sim"));
+    } catch {}
   },
 });
 
@@ -2702,7 +2720,20 @@ gestureManager.registerAdapter("multivariable", { label: "Cálculo multivariable
 gestureManager.registerAdapter("fluids", { label: "Mecánica de fluidos (2D)", is3DEngine: false, primaryDrag: "pan" });
 gestureManager.registerAdapter("hil", { label: "Robótica HIL (vídeo 2D)", is3DEngine: false, primaryDrag: "pan" });
 gestureManager.registerAdapter("astro", { label: "Astronomía (2D)", is3DEngine: false, primaryDrag: "pan" });
-gestureManager.registerAdapter("sim", { label: "Simulaciones físicas (2D)", is3DEngine: false, primaryDrag: "timeline" });
+gestureManager.registerAdapter("sim", {
+  label: "Simulaciones científicas (3D automático / 2D filtrado)",
+  is3DEngine: () => Boolean(lab.isActiveSimulation3D?.()),
+  primaryDrag: "rotate",
+  supportsTimeline: true,
+  handleEvent(ev) {
+    const s3 = lab.getSimScene3DCtrl?.();
+    if (!s3 || !lab.isActiveSimulation3D?.()) return { handled: false, reason: "requires_3d_engine" };
+    if (ev.type === GESTURE_EVENTS.ROTATE) { s3.applyRotation?.({ dYaw: ev.dYaw, dPitch: ev.dPitch, dRoll: ev.dRoll || 0 }); return { handled: true, detail: "rotate_sim_scene3d" }; }
+    if (ev.type === GESTURE_EVENTS.ZOOM) { s3.applyZoom?.(ev.factor); return { handled: true, detail: "zoom_sim_scene3d" }; }
+    if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE) { s3.seekTimeline?.(ev.deltaNorm); return { handled: true, detail: "seek_sim_scene3d" }; }
+    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.SELECT || ev.type === GESTURE_EVENTS.HIGHLIGHT };
+  },
+});
 
 gestureManager.registerAdapter("sim3d", {
   label: "Simulación 3D",
@@ -2785,6 +2816,8 @@ cameraControl.onStateChange((cam) => {
       if (el("reflex-toggle")) el("reflex-toggle").checked = true;
       void globalReflexCtrl.setEnabled(true, { openCameraIfNeeded: false });
     }
+    // Si ya estamos en una sección 3D (Simulación 3D, CAD Studio o Simulación con escena 3D), anexar gestos automáticamente
+    gestureManager?.autoAttachIf3DAndCameraOn?.(true);
   } else if (camJustTurnedOff && globalReflexCtrl.getState().enabled) {
     if (el("reflex-toggle")) el("reflex-toggle").checked = false;
     void globalReflexCtrl.setEnabled(false);

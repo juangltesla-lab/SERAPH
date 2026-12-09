@@ -1164,18 +1164,20 @@ class _PersistentCadWorker:
 
     async def execute(self, worker_req: dict[str, Any], *, base_dir: Path, timeout_s: float = 35.0) -> None:
         async with self._lock:
-            if self._proc is None or self._proc.poll() is not None:
+            cold_spawn = self._proc is None or self._proc.poll() is not None
+            if cold_spawn:
                 self._proc = self._spawn(base_dir)
             req_line = json.dumps(worker_req, ensure_ascii=False)
+            eff_timeout = max(55.0 if cold_spawn else 5.0, float(timeout_s))
             fut = asyncio.create_task(asyncio.to_thread(self._roundtrip_sync, req_line))
             try:
-                tok = await asyncio.wait_for(asyncio.shield(fut), timeout=max(5.0, float(timeout_s)))
+                tok = await asyncio.wait_for(asyncio.shield(fut), timeout=eff_timeout)
                 self._last_used = time.monotonic()
                 if not tok:
                     self.stop()
             except TimeoutError as exc:
                 self.stop()
-                raise RuntimeError(f"El trabajador CAD superó el límite de {timeout_s:.0f} s.") from exc
+                raise RuntimeError(f"El trabajador CAD superó el límite de {eff_timeout:.0f} s.") from exc
             except asyncio.CancelledError:
                 self.stop()
                 raise
