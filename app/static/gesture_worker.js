@@ -33,9 +33,9 @@ async function ensureLandmarker(delegate = "CPU") {
     },
     runningMode: "VIDEO",
     numHands: 1,
-    minHandDetectionConfidence: 0.45,
-    minHandPresenceConfidence: 0.45,
-    minTrackingConfidence: 0.45,
+    minHandDetectionConfidence: 0.62,
+    minHandPresenceConfidence: 0.62,
+    minTrackingConfidence: 0.58,
   });
   activeDelegate = normalized;
   lastVideoTs = -1;
