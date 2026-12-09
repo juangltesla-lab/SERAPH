@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="es-CO">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#000000">
+<title>SERAPH · Salida Holográfica</title>
+<link rel="icon" href="data:,">
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000;color:#e0f2fe;font-family:system-ui,-apple-system,sans-serif}
+#holo-stage{position:fixed;inset:0;width:100vw;height:100vh;background:#000}
+#holo-stage canvas{display:block;width:100%;height:100%;background:#000}
+/* Sin botones, menús ni paneles técnicos; aviso efímero opcional solo por 2 s al cambiar modo por teclado */
+#holo-hud-toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);padding:6px 12px;border-radius:999px;background:rgba(4,12,18,.72);border:1px solid rgba(56,189,248,.35);color:#7dd3fc;font-size:12px;letter-spacing:.04em;pointer-events:none;opacity:0;transition:opacity .25s ease}
+#holo-hud-toast.show{opacity:1}
+</style>
+<script type="module" src="/static/hologram.js"></script>
+</head>
+<body>
+<div id="holo-stage" aria-label="Salida gráfica independiente de SERAPH"></div>
+<div id="holo-hud-toast" role="status" aria-live="polite"></div>
+</body>
+</html>

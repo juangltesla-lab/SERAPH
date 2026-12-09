@@ -201,6 +201,11 @@ async def index():
     return FileResponse(static / "index.html")
 
 
+@app.get("/hologram")
+async def hologram_output():
+    return FileResponse(static / "hologram.html")
+
+
 @app.get("/api/status")
 async def status(request: Request):
     voice = voice_status()

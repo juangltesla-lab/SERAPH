@@ -2851,6 +2851,15 @@ gestureManager.registerAdapter("holography", {
     return { handled: false, reason: "hologram_sync_inactive" };
   },
 });
+window.__SERAPH_HOLOGRAM_SYNC__ = {
+  channel: typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("seraph-hologram-sync") : null,
+  forwardGesture(ev) {
+    try { this.channel?.postMessage({ type: "hologram_gesture", gesture: ev, ts: Date.now() }); } catch {}
+  },
+  setProjectionMode(mode) {
+    try { this.channel?.postMessage({ type: "hologram_mode", mode, ts: Date.now() }); } catch {}
+  },
+};
 window.__SERAPH_GESTURE_MANAGER__ = gestureManager;
 if (typeof lab.attachGestureManager === "function") lab.attachGestureManager(gestureManager);
 
