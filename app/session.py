@@ -1786,10 +1786,63 @@ class Session:
             reply = self.chronos.spoken_status()
             ui_payload = {"action": "chronos_update", "chronos": snap} if snap["state"] != "idle" else None
 
-        elif action in {"pause_all", "resume_all", "calculus_toggle", "calculus_zoom", "reset_view", "volume_step", "rotate_3d"}:
+        elif action in {"pause_all", "resume_all", "calculus_toggle", "calculus_zoom", "reset_view", "volume_step", "rotate_3d", "hologram_open"}:
             if action == "calculus_zoom":
                 await self.send("ui_command", action="mode", mode="lab", focus="visual")
             ui_payload = {k: v for k, v in cmd.items() if k not in {"reply", "intent_class", "requires_ack"}}
+
+        elif action in {"sci3d_build", "sci3d_mutate", "sci3d_mutate_param", "sci3d_undo"}:
+            from .cognitive.scientific_scene import (
+                ScientificSceneSessionStore,
+                build_scene_from_prompt,
+            )
+            store = getattr(self, "_sci3d_store", None)
+            if store is None:
+                store = getattr(self.socket.app.state, "sci3d_store", None)
+                if store is None:
+                    store = ScientificSceneSessionStore()
+                    self.socket.app.state.sci3d_store = store
+                self._sci3d_store = store
+
+            if action == "sci3d_mutate_param" and store.active_payload is None and self.math_studio_scene is not None:
+                # Si no hay escena 3D activa pero sí Math Studio, delegar limpiamente a MathSceneDSL
+                from .cognitive.math_scene_dsl import mutate_dsl_scene
+                mut = mutate_dsl_scene(self.math_studio_scene, cmd.get("raw_text") or f"cambia {cmd.get('param_name')} por {cmd.get('param_value')}")
+                if mut and mut.get("ok"):
+                    self.math_studio_scene = mut
+                    req_id = f"req-{uuid.uuid4().hex[:10]}"
+                    mut["request_id"] = req_id
+                    ui_payload = {"action": "math_studio_open", "payload": mut, "request_id": req_id, "preserve_time": True, "morph": True, "open_lab": True}
+                    reply = f"Actualizado {cmd.get('param_name')} a {cmd.get('param_value'):g}."
+            else:
+                try:
+                    if action == "sci3d_build":
+                        compiled = await asyncio.to_thread(build_scene_from_prompt, str(cmd.get("prompt") or ""))
+                        store.set_scene(compiled)
+                        reply = f"{compiled['title']} lista en Simulación 3D."
+                    elif action == "sci3d_mutate":
+                        compiled = await asyncio.to_thread(
+                            store.mutate,
+                            show_gradient=cmd.get("show_gradient"),
+                            cross_section=cmd.get("cross_section"),
+                        )
+                    elif action == "sci3d_mutate_param":
+                        pname = str(cmd.get("param_name") or "")
+                        pval = float(cmd.get("param_value") or 0.0)
+                        compiled = await asyncio.to_thread(store.mutate, param_updates={pname: pval})
+                        reply = f"Parámetro {pname} actualizado a {pval:g} sin reiniciar la escena."
+                    else:
+                        compiled = await asyncio.to_thread(store.undo)
+                        reply = "Estado anterior de la escena 3D restaurado."
+                    ui_payload = {
+                        "action": "sci3d_load",
+                        "scene": compiled,
+                        "preserve_camera": action != "sci3d_build",
+                        "open_lab": True,
+                    }
+                except ValueError as exc:
+                    reply = str(exc)
+                    ui_payload = None
 
         marks["tool_exec_ms"] = (time.perf_counter() - t_tool0) * 1000.0
 

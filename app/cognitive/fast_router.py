@@ -547,11 +547,76 @@ class FastCommandRouter:
             return {"action": "volume_step", "delta": 0.25, "intent_class": "ACTION", "requires_ack": True, "reply": "Volumen aumentado."}
         if re.fullmatch(r"(?:silencia|silenciar|mutea|pon\s+en\s+silencio)\s+(?:el\s+)?(?:volumen|audio|sonido)", q):
             return {"action": "volume_step", "mute": True, "intent_class": "ACTION", "requires_ack": True, "reply": ""}
-        m_rot = re.fullmatch(r"(?:rota|rotar|gira|girar)\s+(?:el\s+)?(?:objeto|modelo|superficie|pieza)(?:\s+(?:a\s+la\s+|hacia\s+(?:la\s+|el\s+)?)?(derecha|izquierda|arriba|abajo))?", q)
+        m_rot = re.fullmatch(r"(?:rota(?:la|lo)?|rotar|gira(?:la|lo)?|girar)(?:\s+(?:el\s+|la\s+)?(?:objeto|modelo|superficie|pieza))?(?:\s+(?:a\s+la\s+|hacia\s+(?:la\s+|el\s+)?)?(derecha|izquierda|arriba|abajo))?", q)
         if m_rot:
             direction = (m_rot.group(1) or "derecha").lower()
             yaw, pitch = {"derecha": (0.45, 0.0), "izquierda": (-0.45, 0.0), "arriba": (0.0, -0.35), "abajo": (0.0, 0.35)}[direction]
             return {"action": "rotate_3d", "dYaw": yaw, "dPitch": pitch, "intent_class": "ACTION", "requires_ack": True, "reply": "Listo."}
+
+        # D2. Control de escena científica 3D dinámica, CAD y salida holográfica (Secciones 3, 6, 10 y 11)
+        if re.search(r"\b(?:envia|abre|abrir|muestra|lanza|proyecta)\b.*\b(?:salida\s+holografica|ventana\s+holografica|banco\s+holografico|holograma\s+externo)\b", q):
+            return {
+                "action": "hologram_open",
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": "Salida holográfica independiente sincronizada.",
+            }
+        if re.fullmatch(r"(?:vuelve|regresa|volver|regresar)\s+al\s+estado\s+anterior", q):
+            return {
+                "action": "sci3d_undo",
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": "Estado anterior restaurado.",
+            }
+        if re.search(r"\b(?:haz|muestra(?:me)?|activa|pon)\s+(?:una\s+)?secci[oó]n\s+transversal\b", q):
+            axis = "x" if re.search(r"\ben\s+x\b|\beje\s+x\b", q) else "y"
+            m_val = re.search(r"(?:en\s+[xy]\s*=?\s*|valor\s+)([+-]?\d+(?:[.,]\d+)?)", q)
+            val = float(m_val.group(1).replace(",", ".")) if m_val else 0.0
+            return {
+                "action": "sci3d_mutate",
+                "cross_section": {"enabled": True, "axis": axis, "value": val},
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": f"Sección transversal en {axis} = {val:g} aplicada.",
+            }
+        if re.search(r"\b(?:muestra(?:me)?|activa|dibuja)\s+(?:el\s+)?(?:campo\s+)?gradiente\b", q):
+            return {
+                "action": "sci3d_mutate",
+                "show_gradient": True,
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": "Campo gradiente activado sobre la superficie.",
+            }
+        m_param3d = re.search(
+            r"\b(?:cambia|ajusta|pon|modifica|sube|baja)\s+(?:el\s+)?(?:parametro\s+)?([a-zA-Z]\w{0,10})\s+(?:a|por|=|en)\s+([+-]?\d+(?:[.,]\d+)?)\b",
+            text,
+            re.I,
+        )
+        if m_param3d and not re.search(r"\b(?:binomio|pitagoras|recta|triangulo|cateto)\b", q):
+            pname = m_param3d.group(1)
+            pval = float(m_param3d.group(2).replace(",", "."))
+            if pname.lower() not in {"a", "b"} or not re.search(r"\bsin\s+reiniciar\s+toda\s+la\s+demostracion\b", q):
+                # Si ya hay una escena 3D dinámica activa, session.py muta esa escena sin reiniciarla
+                return {
+                    "action": "sci3d_mutate_param",
+                    "param_name": pname,
+                    "param_value": pval,
+                    "raw_text": text,
+                    "intent_class": "ACTION",
+                    "requires_ack": True,
+                    "reply": f"Parámetro {pname} actualizado a {pval:g}.",
+                }
+        if re.search(
+            r"\b(?:genera|construye|grafica|muestra(?:me)?|crea|dibuja|simula)\b.*\b(?:superficie\s+(?:parametrica|implicita|3d|matematica|minimal|de\s+enneper)|z\s*\(?\s*x\s*,\s*y\s*\)?\s*=|z\s*=|cinta\s+de\s+mobius|helicoide|giroide|hiperboloide|sombrero\s+mexicano|atractor\s+de\s+lorenz|toro\s+parametrico)\b",
+            q,
+        ) and not EXPLANATION_PATTERNS.search(q):
+            return {
+                "action": "sci3d_build",
+                "prompt": text.strip(),
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": "Superficie 3D dinámica lista en el laboratorio.",
+            }
 
         # E. Observatorio astronómico rápido (navegación estable & análisis de puntero)
         if re.search(r"\b(?:analiza|explica|identifica|que\s+es)\s+(?:lo\s+que\s+estoy\s+senalando|esta\s+region|el\s+puntero|lo\s+senalado)\b", q):

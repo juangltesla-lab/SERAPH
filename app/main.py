@@ -90,6 +90,11 @@ from .tts_manager import prewarm_fast_tts_cache, tts_manager
 from .cognitive.math_studio import math_scene_registry
 from .cognitive.manim_runner import manim_runner
 from .cognitive.capabilities import capability_registry, get_capability_snapshot
+from .cognitive.scientific_scene import (
+    ScientificSceneSessionStore,
+    build_scene_from_prompt,
+    compile_scientific_scene,
+)
 
 
 @asynccontextmanager
@@ -99,6 +104,7 @@ async def lifespan(app: FastAPI):
     app.state.temporal = TemporalService(app.state.profile)
     app.state.events = EventEngine(app.state.temporal, app.state.profile)
     app.state.gestures = GestureEngine(app.state.profile)
+    app.state.sci3d_store = ScientificSceneSessionStore()
     app.state.events.start()
     async with httpx.AsyncClient(timeout=config.TIMEOUT, trust_env=False) as http:
         app.state.providers = Providers(http)
@@ -1572,6 +1578,68 @@ def save_high_five_calibration_endpoint(body: dict[str, Any], request: Request):
         return {"ok": True, "calibration": saved}
     except (ValueError, TypeError) as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+# --- SERAPH Generative Scientific Engine 3D (Fases 3 y 4 · Secciones 3 y 5) ---
+@app.get("/api/sci3d/state")
+def get_sci3d_state_endpoint(request: Request):
+    store = getattr(request.app.state, "sci3d_store", None)
+    return {
+        "ok": True,
+        "active": store.active_payload if store else None,
+        "history_depth": len(store.history) if store else 0,
+    }
+
+
+@app.post("/api/sci3d/build")
+def build_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
+    store = getattr(request.app.state, "sci3d_store", None)
+    if store is None:
+        store = request.app.state.sci3d_store = ScientificSceneSessionStore()
+    resolution = str((body or {}).get("resolution") or "standard")
+    try:
+        if isinstance((body or {}).get("spec"), dict):
+            payload = compile_scientific_scene(body["spec"], resolution=resolution)
+        else:
+            prompt = str((body or {}).get("prompt") or "").strip()
+            if not prompt:
+                raise ValueError("Se requiere `prompt` o `spec` para construir la escena 3D.")
+            payload = build_scene_from_prompt(prompt)
+            if resolution != "standard":
+                payload = compile_scientific_scene(payload["spec"], resolution=resolution)
+        store.set_scene(payload)
+        return {"ok": True, "scene": payload}
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/sci3d/mutate")
+def mutate_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
+    store = getattr(request.app.state, "sci3d_store", None)
+    if store is None or store.active_payload is None:
+        raise HTTPException(404, "No hay una escena 3D dinámica activa para modificar.")
+    try:
+        payload = store.mutate(
+            param_updates=body.get("parameters") or body.get("param_updates"),
+            show_gradient=body.get("show_gradient"),
+            cross_section=body.get("cross_section"),
+            resolution=str(body.get("resolution") or "standard"),
+        )
+        return {"ok": True, "scene": payload}
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/sci3d/undo")
+def undo_sci3d_scene_endpoint(request: Request):
+    store = getattr(request.app.state, "sci3d_store", None)
+    if store is None:
+        raise HTTPException(404, "No hay historial 3D disponible.")
+    try:
+        payload = store.undo()
+        return {"ok": True, "scene": payload}
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @app.post("/api/gestures")
