@@ -103,6 +103,7 @@ from .cognitive.scientific_sandbox import (
 from .cognitive.cad_studio import (
     CAD_EXAMPLES,
     CadSessionStore,
+    build_cad_from_prompt,
     cad_engine_status,
     parse_cad_prompt,
     run_cad_worker,
@@ -1705,12 +1706,13 @@ async def cad_build_endpoint(body: dict[str, Any], request: Request):
     try:
         if isinstance((body or {}).get("spec"), dict):
             spec = dict(body["spec"])
+            model = await run_cad_worker(spec)
         else:
             prompt = str((body or {}).get("prompt") or "").strip()
             if not prompt:
                 raise ValueError("Se requiere `prompt` o `spec` para diseñar el modelo CAD.")
-            spec = parse_cad_prompt(prompt)
-        model = await run_cad_worker(spec)
+            use_ai = (body or {}).get("use_ai", True) is not False
+            model = await build_cad_from_prompt(prompt, use_ai=use_ai)
         store.register(model)
         return {"ok": True, "model": model}
     except ValueError as exc:

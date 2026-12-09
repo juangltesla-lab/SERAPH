@@ -1792,14 +1792,13 @@ class Session:
             ui_payload = {k: v for k, v in cmd.items() if k not in {"reply", "intent_class", "requires_ack"}}
 
         elif action == "cad_build":
-            from .cognitive.cad_studio import CadSessionStore, parse_cad_prompt, run_cad_worker
+            from .cognitive.cad_studio import CadSessionStore, build_cad_from_prompt
             store = getattr(self.socket.app.state, "cad_store", None)
             if store is None:
                 store = CadSessionStore()
                 self.socket.app.state.cad_store = store
             try:
-                spec = parse_cad_prompt(str(cmd.get("prompt") or ""))
-                model = await run_cad_worker(spec)
+                model = await build_cad_from_prompt(str(cmd.get("prompt") or ""))
                 store.register(model)
                 ui_payload = {"action": "cad_open", "model": model, "open_lab": True}
                 reply = f"{model['title']} listo en CAD Studio con exportación STEP y STL."

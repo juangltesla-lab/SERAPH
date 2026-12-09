@@ -9,8 +9,10 @@ Se ejecuta como subproceso aislado (nunca bloquea FastAPI ni el bucle conversaci
 """
 from __future__ import annotations
 
+import ast
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -33,10 +35,14 @@ from build123d import (
     Polygon,
     Pos,
     Rectangle,
+    RegularPolygon,
     Rot,
+    Sphere,
+    Torus,
     export_step,
     export_stl,
     extrude,
+    loft,
     revolve,
 )
 
@@ -322,11 +328,438 @@ def _build_hydraulic_conduit(p: dict[str, float]) -> list[tuple[str, str, str, l
     ]
 
 
+_SAFE_MATH_FUNCS: dict[str, Any] = {
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "sqrt": math.sqrt,
+    "abs": abs,
+    "min": min,
+    "max": max,
+    "round": round,
+    "floor": math.floor,
+    "ceil": math.ceil,
+    "radians": math.radians,
+    "degrees": math.degrees,
+}
+
+_SAFE_MATH_CONSTS: dict[str, float] = {
+    "pi": math.pi,
+    "tau": math.tau,
+    "e": math.e,
+}
+
+
+def _eval_ast_node(node: ast.AST, env: dict[str, float]) -> float:
+    if isinstance(node, ast.Expression):
+        return _eval_ast_node(node.body, env)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return float(node.value)
+    if isinstance(node, ast.Name):
+        if node.id in env:
+            return float(env[node.id])
+        if node.id in _SAFE_MATH_CONSTS:
+            return float(_SAFE_MATH_CONSTS[node.id])
+        raise ValueError(f"Parámetro desconocido en expresión CAD: {node.id}")
+    if isinstance(node, ast.UnaryOp):
+        v = _eval_ast_node(node.operand, env)
+        if isinstance(node.op, ast.UAdd):
+            return +v
+        if isinstance(node.op, ast.USub):
+            return -v
+        raise ValueError("Operador unario no permitido en expresión CAD")
+    if isinstance(node, ast.BinOp):
+        a = _eval_ast_node(node.left, env)
+        b = _eval_ast_node(node.right, env)
+        if isinstance(node.op, ast.Add):
+            return a + b
+        if isinstance(node.op, ast.Sub):
+            return a - b
+        if isinstance(node.op, ast.Mult):
+            return a * b
+        if isinstance(node.op, ast.Div):
+            return a / (b if abs(b) > 1e-9 else 1e-9)
+        if isinstance(node.op, ast.FloorDiv):
+            return a // (b if abs(b) > 1e-9 else 1e-9)
+        if isinstance(node.op, ast.Mod):
+            return a % (b if abs(b) > 1e-9 else 1e-9)
+        if isinstance(node.op, ast.Pow):
+            return float(a ** max(-6.0, min(6.0, b)))
+        raise ValueError("Operador binario no permitido en expresión CAD")
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _SAFE_MATH_FUNCS:
+        args = [_eval_ast_node(arg, env) for arg in node.args]
+        return float(_SAFE_MATH_FUNCS[node.func.id](*args))
+    raise ValueError(f"Nodo AST no permitido en expresión CAD: {type(node).__name__}")
+
+
+def _eval_num(val: Any, params: dict[str, float], default: float = 0.0, *, lo: float | None = None, hi: float | None = None) -> float:
+    """Evalúa un número o una expresión aritmética segura con referencias `$param`."""
+    if val is None:
+        out = float(default)
+    elif isinstance(val, (int, float)) and not isinstance(val, bool):
+        out = float(val)
+    elif isinstance(val, str):
+        expr = val.strip()
+        if not expr:
+            out = float(default)
+        else:
+            # Convertir $param -> param para parseo AST limpio
+            cleaned = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*)", r"\1", expr).replace("^", "**")
+            tree = ast.parse(cleaned, mode="eval")
+            out = _eval_ast_node(tree, params)
+    else:
+        out = float(default)
+    if not math.isfinite(out):
+        out = float(default)
+    if lo is not None:
+        out = max(lo, out)
+    if hi is not None:
+        out = min(hi, out)
+    return float(out)
+
+
+def _eval_vec3(val: Any, params: dict[str, float], default: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> tuple[float, float, float]:
+    if not isinstance(val, (list, tuple)) or len(val) < 3:
+        return default
+    return (
+        _eval_num(val[0], params, default[0]),
+        _eval_num(val[1], params, default[1]),
+        _eval_num(val[2], params, default[2]),
+    )
+
+
+def _align_tuple(align_spec: Any) -> tuple[Align, Align, Align]:
+    mode = str(align_spec or "center").strip().lower()
+    if mode in {"bottom", "min_z", "base", "zmin"}:
+        return (Align.CENTER, Align.CENTER, Align.MIN)
+    if mode in {"top", "max_z", "zmax"}:
+        return (Align.CENTER, Align.CENTER, Align.MAX)
+    return (Align.CENTER, Align.CENTER, Align.CENTER)
+
+
+def _build_spur_gear_solid(op: dict[str, Any], params: dict[str, float]) -> Any:
+    """Construye un engranaje recto paramétrico real (perfil trapezoidal involutivo) como sólido B-Rep."""
+    teeth = int(round(_eval_num(op.get("teeth"), params, 18.0, lo=6.0, hi=64.0)))
+    pitch_d = _eval_num(op.get("pitch_d", op.get("diameter")), params, 0.0, lo=0.0, hi=400.0)
+    module_mm = _eval_num(op.get("module_mm", op.get("module")), params, 3.0 if pitch_d <= 0 else pitch_d / teeth, lo=0.8, hi=20.0)
+    if pitch_d <= 0:
+        pitch_d = module_mm * teeth
+    else:
+        module_mm = pitch_d / teeth
+
+    thickness = _eval_num(op.get("thickness", op.get("h")), params, 12.0, lo=2.0, hi=120.0)
+    bore_d = _eval_num(op.get("bore_d", op.get("bore")), params, pitch_d * 0.24, lo=0.0, hi=pitch_d * 0.72)
+    hub_d = _eval_num(op.get("hub_d"), params, max(bore_d * 1.9, pitch_d * 0.42) if bore_d > 0 else 0.0, lo=0.0, hi=pitch_d * 0.85)
+    hub_h = _eval_num(op.get("hub_h"), params, thickness * 0.45 if hub_d > 0 else 0.0, lo=0.0, hi=80.0)
+
+    r_pitch = pitch_d * 0.5
+    r_add = r_pitch + 0.95 * module_mm
+    r_root = max(2.0, r_pitch - 1.15 * module_mm)
+    step_ang = (2.0 * math.pi) / teeth
+
+    pts: list[tuple[float, float]] = []
+    for k in range(teeth):
+        a0 = k * step_ang
+        # 4 vértices por diente: raíz izq -> cresta izq -> cresta der -> raíz der
+        angles_radii = [
+            (a0 + 0.00 * step_ang, r_root),
+            (a0 + 0.14 * step_ang, r_root),
+            (a0 + 0.24 * step_ang, r_add),
+            (a0 + 0.42 * step_ang, r_add),
+            (a0 + 0.52 * step_ang, r_root),
+        ]
+        for ang, rad in angles_radii:
+            pts.append((rad * math.cos(ang), rad * math.sin(ang)))
+
+    with BuildPart() as bp:
+        with BuildSketch(Plane.XY):
+            Polygon(pts, align=None)
+        extrude(amount=thickness)
+    gear = bp.part
+
+    if hub_d > max(4.0, bore_d + 2.5) and hub_h > 0.5:
+        gear = gear + Pos(0, 0, thickness) * Cylinder(hub_d * 0.5, hub_h, align=(Align.CENTER, Align.CENTER, Align.MIN))
+    if bore_d > 1.0 and bore_d < r_root * 1.75:
+        gear = gear - Pos(0, 0, -2.0) * Cylinder(bore_d * 0.5, thickness + hub_h + 6.0, align=(Align.CENTER, Align.CENTER, Align.MIN))
+
+    if str(op.get("align") or "center").strip().lower() == "center":
+        gear = Pos(0, 0, -0.5 * thickness) * gear
+    return gear
+
+
+def _build_primitive(op: dict[str, Any], params: dict[str, float]) -> Any | None:
+    kind = str(op.get("op") or op.get("type") or "box").strip().lower()
+    al = _align_tuple(op.get("align"))
+
+    if kind == "box":
+        sx = _eval_num(op.get("x", op.get("length", op.get("w"))), params, 40.0, lo=0.5, hi=800.0)
+        sy = _eval_num(op.get("y", op.get("width", op.get("d"))), params, 40.0, lo=0.5, hi=800.0)
+        sz = _eval_num(op.get("z", op.get("height", op.get("h"))), params, 20.0, lo=0.5, hi=800.0)
+        return Box(sx, sy, sz, align=al)
+
+    if kind == "cylinder":
+        if "d" in op or "diameter" in op:
+            r = _eval_num(op.get("d", op.get("diameter")), params, 30.0, lo=0.8, hi=800.0) * 0.5
+        else:
+            r = _eval_num(op.get("r", op.get("radius")), params, 15.0, lo=0.4, hi=400.0)
+        h = _eval_num(op.get("h", op.get("height")), params, 30.0, lo=0.5, hi=800.0)
+        return Cylinder(r, h, align=al)
+
+    if kind in {"tube", "pipe", "ring", "hollow_cylinder"}:
+        if "outer_d" in op:
+            r_out = _eval_num(op.get("outer_d"), params, 50.0, lo=2.0, hi=800.0) * 0.5
+        else:
+            r_out = _eval_num(op.get("outer_r", op.get("r")), params, 25.0, lo=1.0, hi=400.0)
+        if "inner_d" in op:
+            r_in = _eval_num(op.get("inner_d"), params, r_out * 1.2, lo=0.4, hi=r_out * 1.92) * 0.5
+        else:
+            r_in = _eval_num(op.get("inner_r"), params, r_out * 0.65, lo=0.2, hi=r_out * 0.96)
+        h = _eval_num(op.get("h", op.get("height")), params, 40.0, lo=0.5, hi=800.0)
+        outer = Cylinder(r_out, h, align=al)
+        inner = Cylinder(min(r_in, r_out - 0.4), h + 4.0, align=al)
+        return outer - inner
+
+    if kind == "cone":
+        if "d1" in op:
+            r1 = _eval_num(op.get("d1"), params, 40.0, lo=0.5, hi=800.0) * 0.5
+        else:
+            r1 = _eval_num(op.get("r1", op.get("bottom_r")), params, 20.0, lo=0.25, hi=400.0)
+        if "d2" in op:
+            r2 = _eval_num(op.get("d2"), params, 16.0, lo=0.0, hi=800.0) * 0.5
+        else:
+            r2 = _eval_num(op.get("r2", op.get("top_r")), params, 8.0, lo=0.0, hi=400.0)
+        h = _eval_num(op.get("h", op.get("height")), params, 30.0, lo=0.5, hi=800.0)
+        return Cone(r1, r2, h, align=al)
+
+    if kind == "sphere":
+        if "d" in op or "diameter" in op:
+            r = _eval_num(op.get("d", op.get("diameter")), params, 40.0, lo=1.0, hi=600.0) * 0.5
+        else:
+            r = _eval_num(op.get("r", op.get("radius")), params, 20.0, lo=0.5, hi=300.0)
+        return Sphere(r)
+
+    if kind == "torus":
+        major_r = _eval_num(op.get("major_r", op.get("R")), params, 30.0, lo=2.0, hi=350.0)
+        minor_r = _eval_num(op.get("minor_r", op.get("r")), params, min(8.0, major_r * 0.3), lo=0.5, hi=major_r * 0.90)
+        return Torus(major_r, minor_r)
+
+    if kind in {"polygon_prism", "prism", "hex_prism", "nut_blank"}:
+        sides = int(round(_eval_num(op.get("sides"), params, 6.0, lo=3.0, hi=24.0)))
+        if "across_flats" in op or "af" in op:
+            af = _eval_num(op.get("across_flats", op.get("af")), params, 24.0, lo=3.0, hi=400.0)
+            rad = af / (2.0 * math.cos(math.pi / sides))
+        elif "d" in op or "diameter" in op:
+            rad = _eval_num(op.get("d", op.get("diameter")), params, 30.0, lo=2.0, hi=600.0) * 0.5
+        else:
+            rad = _eval_num(op.get("radius", op.get("r")), params, 18.0, lo=1.0, hi=300.0)
+        h = _eval_num(op.get("h", op.get("height")), params, 15.0, lo=0.5, hi=600.0)
+        with BuildPart() as bp:
+            with BuildSketch(Plane.XY):
+                RegularPolygon(radius=rad, side_count=sides)
+            extrude(amount=h)
+        shp = bp.part
+        if al[2] == Align.CENTER:
+            shp = Pos(0, 0, -0.5 * h) * shp
+        elif al[2] == Align.MAX:
+            shp = Pos(0, 0, -h) * shp
+        return shp
+
+    if kind in {"gear", "spur_gear"}:
+        return _build_spur_gear_solid(op, params)
+
+    if kind == "sketch_extrude":
+        raw_pts = op.get("points") or [[0, 0], [30, 0], [30, 20], [0, 20]]
+        pts = [(_eval_num(pt[0], params), _eval_num(pt[1], params)) for pt in raw_pts if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+        if len(pts) < 3:
+            raise ValueError("sketch_extrude requiere al menos 3 puntos.")
+        pl_name = str(op.get("plane") or "XY").strip().upper()
+        plane = {"XY": Plane.XY, "XZ": Plane.XZ, "YZ": Plane.YZ}.get(pl_name, Plane.XY)
+        amt = _eval_num(op.get("amount", op.get("h")), params, 10.0, lo=0.5, hi=600.0)
+        both = bool(op.get("both", False))
+        with BuildPart() as bp:
+            with BuildSketch(plane):
+                Polygon(pts, align=None)
+            extrude(amount=amt, both=both)
+        return bp.part
+
+    if kind == "revolve":
+        raw_pts = op.get("points") or [[5, 0], [20, 0], [16, 25], [5, 25]]
+        pts = [(max(0.0, _eval_num(pt[0], params)), _eval_num(pt[1], params)) for pt in raw_pts if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+        if len(pts) < 3:
+            raise ValueError("revolve requiere al menos 3 puntos.")
+        # Asegurar radio positivo en al menos un punto para evitar degeneración OCCT
+        if max(x for x, _ in pts) < 0.25:
+            raise ValueError("revolve requiere radios > 0.")
+        ang = _eval_num(op.get("angle"), params, 360.0, lo=10.0, hi=360.0)
+        with BuildPart() as bp:
+            with BuildSketch(Plane.XZ):
+                Polygon(pts, align=None)
+            revolve(axis=Axis.Z, revolution_arc=ang)
+        return bp.part
+
+    if kind == "loft":
+        sections = op.get("sections") or []
+        if len(sections) < 2:
+            raise ValueError("loft requiere al menos 2 secciones.")
+        with BuildPart() as bp:
+            for sec in sections[:8]:
+                z_val = _eval_num(sec.get("z"), params, 0.0)
+                s_kind = str(sec.get("shape") or "circle").strip().lower()
+                with BuildSketch(Plane.XY.offset(z_val)):
+                    if s_kind == "rect":
+                        rw = _eval_num(sec.get("w", sec.get("x")), params, 30.0, lo=1.0, hi=600.0)
+                        rh = _eval_num(sec.get("h", sec.get("y")), params, 30.0, lo=1.0, hi=600.0)
+                        Rectangle(rw, rh)
+                    elif s_kind == "polygon":
+                        ns = int(round(_eval_num(sec.get("sides"), params, 6.0, lo=3.0, hi=24.0)))
+                        rad = _eval_num(sec.get("r", sec.get("radius")), params, 15.0, lo=0.6, hi=300.0)
+                        RegularPolygon(radius=rad, side_count=ns)
+                    else:
+                        if "d" in sec:
+                            rad = _eval_num(sec.get("d"), params, 30.0, lo=1.0, hi=600.0) * 0.5
+                        else:
+                            rad = _eval_num(sec.get("r", sec.get("radius")), params, 15.0, lo=0.5, hi=300.0)
+                        Circle(rad)
+            loft()
+        return bp.part
+
+    return None
+
+
+def _expand_and_transform_op(op: dict[str, Any], shp: Any, params: dict[str, float]) -> list[Any]:
+    """Aplica posición/rotación y patrones (polar_count, linear_count, grid) a un sólido B-Rep."""
+    px, py, pz = _eval_vec3(op.get("pos"), params, (0.0, 0.0, 0.0))
+    rx, ry, rz = _eval_vec3(op.get("rot"), params, (0.0, 0.0, 0.0))
+
+    # 1. Patrón polar (ej. pernos circulares, aspas de hélice, aletas radiales)
+    polar_n = int(round(_eval_num(op.get("polar_count"), params, 0.0, lo=0.0, hi=48.0)))
+    if polar_n >= 2:
+        p_rad = _eval_num(op.get("polar_radius"), params, 0.0, lo=0.0, hi=400.0)
+        p_start = _eval_num(op.get("polar_start_deg"), params, 0.0)
+        p_arc = _eval_num(op.get("polar_arc_deg"), params, 360.0, lo=10.0, hi=360.0)
+        p_axis = str(op.get("polar_axis") or "Z").strip().upper()
+        p_rot = op.get("polar_rotate", True) is not False
+        out_list: list[Any] = []
+        base_local = Rot(rx, ry, rz) * shp
+        for i in range(polar_n):
+            frac = i / polar_n if abs(p_arc - 360.0) < 1e-3 else i / max(1, polar_n - 1)
+            ang_deg = p_start + frac * p_arc
+            ang_rad = math.radians(ang_deg)
+            if p_axis == "X":
+                inst = Pos(px, py + p_rad * math.cos(ang_rad), pz + p_rad * math.sin(ang_rad)) * (Rot(ang_deg, 0, 0) if p_rot else Pos(0, 0, 0)) * base_local
+            elif p_axis == "Y":
+                inst = Pos(px + p_rad * math.cos(ang_rad), py, pz + p_rad * math.sin(ang_rad)) * (Rot(0, ang_deg, 0) if p_rot else Pos(0, 0, 0)) * base_local
+            else:
+                inst = Pos(px + p_rad * math.cos(ang_rad), py + p_rad * math.sin(ang_rad), pz) * (Rot(0, 0, ang_deg) if p_rot else Pos(0, 0, 0)) * base_local
+            out_list.append(inst)
+        return out_list
+
+    # 2. Patrón lineal (ej. aletas de disipador, pilares, ranuras paralelas)
+    lin_n = int(round(_eval_num(op.get("linear_count"), params, 0.0, lo=0.0, hi=40.0)))
+    if lin_n >= 2:
+        dx, dy, dz = _eval_vec3(op.get("linear_step"), params, (10.0, 0.0, 0.0))
+        centered = op.get("linear_centered", True) is not False
+        offset0 = -0.5 * (lin_n - 1) if centered else 0.0
+        base = Rot(rx, ry, rz) * shp
+        return [
+            Pos(px + (offset0 + i) * dx, py + (offset0 + i) * dy, pz + (offset0 + i) * dz) * base
+            for i in range(lin_n)
+        ]
+
+    # 3. Patrón en rejilla 2D (ej. 4 patas de mesa, 4 perforaciones de placa, matriz de postes)
+    grid = op.get("grid")
+    if isinstance(grid, dict):
+        nx = int(round(_eval_num(grid.get("nx"), params, 2.0, lo=1.0, hi=12.0)))
+        ny = int(round(_eval_num(grid.get("ny"), params, 2.0, lo=1.0, hi=12.0)))
+        gx = _eval_num(grid.get("dx"), params, 30.0)
+        gy = _eval_num(grid.get("dy"), params, 30.0)
+        base = Rot(rx, ry, rz) * shp
+        out_g: list[Any] = []
+        for ix in range(nx):
+            ox = (ix - 0.5 * (nx - 1)) * gx
+            for iy in range(ny):
+                oy = (iy - 0.5 * (ny - 1)) * gy
+                out_g.append(Pos(px + ox, py + oy, pz) * base)
+        return out_g
+
+    return [Pos(px, py, pz) * Rot(rx, ry, rz) * shp]
+
+
+def _apply_boolean_safe(acc: Any, shp: Any, mode: str) -> Any:
+    """Ejecuta unión/corte/intersección B-Rep con recuperación ante degeneraciones coplanares."""
+    if acc is None:
+        return shp if mode != "cut" else None
+    try:
+        if mode == "cut":
+            return acc - shp
+        if mode == "intersect":
+            return acc & shp
+        return acc + shp
+    except Exception:
+        # Micro-desplazamiento de 0.02 mm resuelve caras coplanares exactas en OpenCascade
+        shifted = Pos(0.017, -0.013, 0.019) * shp
+        if mode == "cut":
+            return acc - shifted
+        if mode == "intersect":
+            return acc & shifted
+        return acc + shifted
+
+
+def _compile_op_list(ops: list[dict[str, Any]], params: dict[str, float]) -> Any:
+    acc: Any = None
+    for op in ops:
+        if not isinstance(op, dict):
+            continue
+        mode = str(op.get("mode") or "union").strip().lower()
+        prim = _build_primitive(op, params)
+        if prim is None:
+            continue
+        instances = _expand_and_transform_op(op, prim, params)
+        for inst in instances:
+            try:
+                acc = _apply_boolean_safe(acc, inst, mode)
+            except Exception:
+                # Si una operación booleana secundaria falla sobre un sólido ya válido, continuar sin abortar
+                if acc is None:
+                    raise
+    return acc
+
+
 def _build_custom_parametric(spec: dict[str, Any], p: dict[str, float]) -> list[tuple[str, str, str, list[float], Any]]:
-    """Compila una lista arbitraria de operaciones CAD declarativas (croquis, extrusiones, revoluciones, booleanos)."""
+    """Compila ensamblajes y operaciones CAD paramétricas declarativas (`seraph.cad.dsl.v1`)."""
+    palette = ["#38bdf8", "#0284c7", "#64748b", "#e8b86d", "#0e7490", "#34d399", "#f59e0b"]
+    comp_specs = spec.get("components")
+    if isinstance(comp_specs, list) and comp_specs:
+        built: list[tuple[str, str, str, list[float], Any]] = []
+        for idx, cspec in enumerate(comp_specs):
+            if not isinstance(cspec, dict):
+                continue
+            c_ops = cspec.get("operations") or []
+            if not c_ops:
+                continue
+            shp = _compile_op_list(c_ops, p)
+            if shp is None:
+                continue
+            try:
+                if abs(float(shp.volume)) < 1e-3:
+                    continue
+            except Exception:
+                pass
+            ev = cspec.get("explode_vec")
+            evec = [float(ev[0]), float(ev[1]), float(ev[2])] if isinstance(ev, (list, tuple)) and len(ev) >= 3 else [0.0, round(0.45 * idx, 2), 0.0]
+            built.append((
+                str(cspec.get("id") or f"comp_{idx}"),
+                str(cspec.get("name") or f"Componente {idx + 1}"),
+                str(cspec.get("color") or palette[idx % len(palette)]),
+                evec,
+                shp,
+            ))
+        if built:
+            return built
+
     ops = spec.get("operations") or []
     if not ops:
-        # Pieza paramétrica genérica: bloque o cilindro con taladro central
+        # Fallback mínimo solo cuando no llegaron operaciones
         d = float(p.get("diameter_mm", p.get("length_mm", 60.0)))
         h = float(p.get("height_mm", 40.0))
         bore = float(p.get("bore_mm", d * 0.42))
@@ -338,51 +771,34 @@ def _build_custom_parametric(spec: dict[str, Any], p: dict[str, float]) -> list[
     components: list[tuple[str, str, str, list[float], Any]] = []
     acc: Any = None
     for idx, op in enumerate(ops):
-        kind = str(op.get("op") or "box").lower()
-        mode = str(op.get("mode") or "union").lower()
-        pos = op.get("pos") or [0.0, 0.0, 0.0]
-        rot = op.get("rot") or [0.0, 0.0, 0.0]
-
-        if kind == "box":
-            shp = Box(float(op.get("x", 40)), float(op.get("y", 40)), float(op.get("z", 20)))
-        elif kind == "cylinder":
-            shp = Cylinder(float(op.get("r", 15)), float(op.get("h", 30)))
-        elif kind == "cone":
-            shp = Cone(float(op.get("r1", 20)), float(op.get("r2", 8)), float(op.get("h", 30)))
-        elif kind == "sketch_extrude":
-            pts = op.get("points") or [[0, 0], [30, 0], [30, 20], [0, 20]]
-            with BuildPart() as bp:
-                with BuildSketch():
-                    Polygon([(float(a), float(b)) for a, b in pts], align=None)
-                extrude(amount=float(op.get("amount", 10.0)))
-            shp = bp.part
-        elif kind == "revolve":
-            pts = op.get("points") or [[5, 0], [20, 0], [16, 25], [5, 25]]
-            with BuildPart() as bp:
-                with BuildSketch(Plane.XZ):
-                    Polygon([(float(a), float(b)) for a, b in pts], align=None)
-                revolve(axis=Axis.Z, revolution_arc=float(op.get("angle", 360.0)))
-            shp = bp.part
-        else:
+        if not isinstance(op, dict):
             continue
-
-        shp = Pos(float(pos[0]), float(pos[1]), float(pos[2])) * Rot(float(rot[0]), float(rot[1]), float(rot[2])) * shp
+        mode = str(op.get("mode") or "union").strip().lower()
+        prim = _build_primitive(op, p)
+        if prim is None:
+            continue
+        instances = _expand_and_transform_op(op, prim, p)
         if mode == "component":
-            components.append((
-                str(op.get("id") or f"comp_{idx}"),
-                str(op.get("name") or f"Componente {idx + 1}"),
-                str(op.get("color") or "#38bdf8"),
-                list(op.get("explode_vec") or [0.0, 0.4 * idx, 0.0]),
-                shp,
-            ))
-        elif acc is None:
-            acc = shp
-        elif mode == "cut":
-            acc = acc - shp
-        elif mode == "intersect":
-            acc = acc & shp
+            comp_shp: Any = None
+            for inst in instances:
+                comp_shp = _apply_boolean_safe(comp_shp, inst, "union")
+            if comp_shp is not None:
+                ev = op.get("explode_vec")
+                evec = [float(ev[0]), float(ev[1]), float(ev[2])] if isinstance(ev, (list, tuple)) and len(ev) >= 3 else [0.0, round(0.4 * idx, 2), 0.0]
+                components.append((
+                    str(op.get("id") or f"comp_{idx}"),
+                    str(op.get("name") or f"Componente {idx + 1}"),
+                    str(op.get("color") or palette[idx % len(palette)]),
+                    evec,
+                    comp_shp,
+                ))
         else:
-            acc = acc + shp
+            for inst in instances:
+                try:
+                    acc = _apply_boolean_safe(acc, inst, mode)
+                except Exception:
+                    if acc is None:
+                        raise
 
     if acc is not None:
         components.insert(0, ("custom_main", str(spec.get("title") or "Cuerpo principal CAD"), "#38bdf8", [0.0, 0.0, 0.0], acc))

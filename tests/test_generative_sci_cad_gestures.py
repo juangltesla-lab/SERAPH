@@ -10,7 +10,14 @@ import unittest
 
 from fastapi.testclient import TestClient
 
-from app.cognitive.cad_studio import _cad_worker_pool, cad_engine_status, check_cad_safety, parse_cad_prompt, run_cad_worker
+from app.cognitive.cad_studio import (
+    _cad_worker_pool,
+    build_cad_from_prompt,
+    cad_engine_status,
+    check_cad_safety,
+    parse_cad_prompt,
+    run_cad_worker,
+)
 from app.cognitive.conference_mode import ConferenceModeController
 from app.cognitive.fast_router import fast_command_router
 from app.cognitive.personality import REALTIME_CONVERSATION_PROMPT_ES, build_persona_prompt
@@ -140,6 +147,72 @@ console.log(JSON.stringify({
         out = json.loads(proc.stdout.strip().splitlines()[-1])
         self.assertTrue(out["rotate"] and out["zoom"] and out["selectCad"] and out["noLeak"] and out["blocked2D"] and out["pendingBlocked"], out)
 
+    def test_c2_unbounded_360_roll_and_pitch_without_180_limit(self):
+        """Verifica que la manipulación gestual soporta >270° continuos en yaw, pitch y roll (eje Z) sin tope ni salto en ±180°."""
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "Node.js requerido para pruebas de gesture_controller.js")
+        js = f"""
+import {{ createGestureController }} from {(ROOT / "app/static/gesture_controller.js").as_uri()!r};
+globalThis.document = {{
+  createElement: () => ({{ width: 320, height: 240, getContext: () => ({{}}) }}),
+  hidden: false,
+  addEventListener: () => {{}},
+  removeEventListener: () => {{}},
+}};
+let totalYaw = 0, totalPitch = 0, totalRoll = 0, maxSingleStep = 0;
+const ctrl = createGestureController({{
+  cameraControl: {{ isActive: () => true, onStateChange: () => () => {{}} }},
+  onRotate: ({{ dYaw, dPitch, dRoll }}) => {{
+    totalYaw += dYaw;
+    totalPitch += dPitch;
+    totalRoll += dRoll || 0;
+    maxSingleStep = Math.max(maxSingleStep, Math.abs(dYaw), Math.abs(dPitch), Math.abs(dRoll || 0));
+  }},
+}});
+await ctrl.setEnabled(true, {{ openCameraIfNeeded: false }});
+function handAt(cx, cy, rollAng, pinchGap = 0.03) {{
+  const scale = 0.22;
+  const lm = Array.from({{ length: 21 }}, () => ({{ x: cx, y: cy, z: 0 }}));
+  lm[0] = {{ x: cx - Math.cos(rollAng) * scale, y: cy - Math.sin(rollAng) * scale, z: 0 }};
+  lm[9] = {{ x: cx, y: cy, z: 0 }};
+  lm[4] = {{ x: cx - pinchGap * 0.5, y: cy - 0.04, z: 0 }};
+  lm[8] = {{ x: cx + pinchGap * 0.5, y: cy - 0.04, z: 0 }};
+  lm[5] = {{ x: cx - 0.04, y: cy, z: 0 }};
+  lm[17] = {{ x: cx + 0.06, y: cy + 0.02, z: 0 }};
+  return lm;
+}}
+let ts = 2000;
+// 1. Giro continuo en roll (eje Z) cruzando explícitamente la frontera ±π (> 280° acumulados)
+ctrl.processLandmarks(handAt(0.5, 0.5, 0, 0.16), ts += 50, "Right");
+ctrl.processLandmarks(handAt(0.5, 0.5, 0, 0.03), ts += 50, "Right");
+for (let k = 1; k <= 36; k++) {{
+  const ang = k * (Math.PI / 11); // > 580° continuos cruzando ±180° múltiples veces
+  ctrl.processLandmarks(handAt(0.5, 0.5, ang, 0.03), ts += 50, "Right");
+}}
+// 2. Giro continuo en pitch (> 220° sin tope 180°) mediante dos barridos verticales
+ctrl.processLandmarks(handAt(0.5, 0.5, 0, 0.16), ts += 50, "Right");
+for (let rep = 0; rep < 2; rep++) {{
+  ctrl.processLandmarks(handAt(0.5, 0.85, 0, 0.03), ts += 50, "Right");
+  for (let s = 1; s <= 16; s++) {{
+    ctrl.processLandmarks(handAt(0.5, 0.85 - s * 0.045, 0, 0.03), ts += 50, "Right");
+  }}
+  ctrl.processLandmarks(handAt(0.5, 0.13, 0, 0.16), ts += 50, "Right");
+}}
+console.log(JSON.stringify({{
+  totalRollRad: Number(totalRoll.toFixed(3)),
+  totalPitchRad: Number(totalPitch.toFixed(3)),
+  maxSingleStep: Number(maxSingleStep.toFixed(3)),
+  over180Roll: Math.abs(totalRoll) > Math.PI * 1.35,
+  over180Pitch: Math.abs(totalPitch) > Math.PI * 1.15,
+  noWrapSpike: maxSingleStep <= 0.30,
+}}));
+ctrl.destroy();
+process.exit(0);
+"""
+        proc = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertTrue(out["over180Roll"] and out["over180Pitch"] and out["noWrapSpike"], out)
+
     def test_d_and_e_newtonian_three_body_3d_with_hamiltonian_and_requirements(self):
         """Pruebas D y E: tres cuerpos newtonianos en 3D con conservación + formulación hamiltoniana simultánea."""
         prompt = "Simula tres cuerpos gravitacionales en 3D, muéstrame el Hamiltoniano y representa la evolución tridimensional"
@@ -181,6 +254,48 @@ console.log(JSON.stringify({
         self.assertGreater(m2["total_volume_mm3"], m1["total_volume_mm3"])
         self.assertTrue(pathlib.Path(m2["exports"]["step_path"]).is_file())
         self.assertTrue(pathlib.Path(m2["exports"]["stl_path"]).is_file())
+
+    async def test_f2_novel_non_template_cad_pieces_and_parametric_dsl(self):
+        """Verifica generación libre de piezas CAD fuera de las 5 plantillas + mutación paramétrica real + ruta rápida."""
+        # 1. Enrutamiento por voz para piezas nuevas fuera del catálogo
+        for phrase in [
+            "Diseña un engranaje recto de 20 dientes",
+            "Construye un disipador de calor con 8 aletas",
+            "Modela una hélice de 3 palas en CAD",
+        ]:
+            cmd = fast_command_router.route(phrase)
+            self.assertIsNotNone(cmd, phrase)
+            self.assertEqual(cmd["action"], "cad_build", phrase)
+
+        # 2. Compilación B-Rep real de piezas paramétricas diversas fuera de las 5 plantillas
+        novel_prompts = [
+            ("Engranaje recto de 18 dientes módulo 3 mm espesor 12 mm", "teeth", 24.0),
+            ("Disipador de calor de 90 mm con 7 aletas", "fin_count", 11.0),
+            ("Hélice de 3 palas de diámetro 120 mm", "blades", 5.0),
+            ("Satélite CubeSat 1U con paneles solares", "side_mm", 120.0),
+        ]
+        for prompt, param_key, next_val in novel_prompts:
+            spec = parse_cad_prompt(prompt)
+            self.assertEqual(spec["template"], "custom_cad", prompt)
+            self.assertTrue(spec.get("components") or spec.get("operations"), prompt)
+            m1 = await run_cad_worker(spec)
+            self.assertTrue(m1["ok"], prompt)
+            self.assertGreater(m1["total_volume_mm3"], 500.0, prompt)
+            self.assertGreater(m1["exports"]["step_bytes"], 500, prompt)
+            self.assertIn(param_key, spec["parameters"], prompt)
+
+            spec["parameters"][param_key]["value"] = next_val
+            m2 = await run_cad_worker(spec, model_id=m1["model_id"])
+            self.assertNotAlmostEqual(m2["total_volume_mm3"], m1["total_volume_mm3"], places=1, msg=prompt)
+
+        # 3. Generación libre con Arquitecto IA Gemini -> OCCT B-Rep para una pieza inédita fuera de todo patrón local
+        novel_ai_prompt = "Diseña una lámpara de escritorio articulada con base circular pesada de 100 mm, mástil inclinado y pantalla cónica hueca"
+        m_ai = await build_cad_from_prompt(novel_ai_prompt, use_ai=True)
+        self.assertTrue(m_ai["ok"])
+        self.assertGreater(m_ai["total_volume_mm3"], 500.0)
+        self.assertGreater(m_ai["exports"]["step_bytes"], 500)
+        self.assertGreater(m_ai["exports"]["stl_bytes"], 500)
+        self.assertGreaterEqual(len(m_ai["components"]), 1)
 
     async def test_g_sandbox_controlled_error_debug_and_isolation(self):
         """Prueba G: error controlado en sandbox aislado, depuración acotada y cero fabricación."""

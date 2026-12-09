@@ -553,11 +553,16 @@ class FastCommandRouter:
             yaw, pitch = {"derecha": (0.45, 0.0), "izquierda": (-0.45, 0.0), "arriba": (0.0, -0.35), "abajo": (0.0, 0.35)}[direction]
             return {"action": "rotate_3d", "dYaw": yaw, "dPitch": pitch, "intent_class": "ACTION", "requires_ack": True, "reply": "Listo."}
 
-        # D2. Control de escena científica 3D dinámica, CAD y salida holográfica (Secciones 3, 6, 10 y 11)
+        # D2. Control de escena científica 3D dinámica, CAD generativo y salida holográfica (Secciones 3, 6, 10 y 11)
         if re.search(
-            r"\b(?:disena|genera|construye|crea|modela|representa|abre)\b.*\b(?:cad\s+studio|carcasa\s+para\s+raspberry|soporte\s+mecanico|cuatro\s+perforaciones|4\s+perforaciones|brazo\s+robotico\s+articulado|pieza\s+de\s+union.*capsula\s+holografica|conducto.*instalacion\s+hidraulica|modelo\s+cad|pieza\s+cad|pieza\s+parametrica)\b",
+            r"\b(?:disena|genera|construye|crea|modela|fabrica|haz(?:me)?|representa|abre)\b.*"
+            r"\b(?:cad\s+studio|en\s+cad|modelo\s+cad|pieza\s+cad|pieza\s+parametrica|solido\s+cad|"
+            r"carcasa|soporte\s+mecanico|cuatro\s+perforaciones|4\s+perforaciones|brazo\s+robotico|brazo\s+articulado|"
+            r"capsula\s+holografica|conducto.*hidraulic\w*|engranaje|pinon|rueda\s+dentada|disipador|heatsink|"
+            r"tuerca|perno|tornillo|helice|turbina|polea|cubesat|satelite\s+en\s+3d|dron|cuadricoptero|"
+            r"caja\s+con\s+tapa|gabinete|tobera|boquilla|abrazadera|brida|rodamiento|valvula|chasis|cohete\s+en\s+cad)\b",
             q,
-        ):
+        ) and not re.search(r"\b(?:superficie|ecuacion|funcion|grafica|derivada|integral|taylor|newton)\b", q):
             return {
                 "action": "cad_build",
                 "prompt": text.strip(),

@@ -35,6 +35,7 @@ const QUICK_CAD_EXAMPLES = [
 export function mountCadStudio(container, { initialModel = null, gestureManager = null, onNotice, onSetRendererSuspended } = {}) {
   container.replaceChildren();
   let active = true;
+  let manipulationMode = "object"; // "object" (rotación 360° libre por cuaterniones) | "orbit" (cámara orbital)
   let activeModel = initialModel || null;
   let explodeFactor = 0.0;
   let sectionEnabled = false;
@@ -104,15 +105,48 @@ export function mountCadStudio(container, { initialModel = null, gestureManager 
     cadGestureBtn.textContent = next ? "Desactivar control gestual 3D" : "Activar control gestual 3D";
   };
 
+  // Selector de modo de rotación 360° libre (sin límite 180°) + restablecer vista
+  const rotModeRow = el("div", undefined, "sim3d-seg-row sim3d-ops-row");
+  const cadModeObjBtn = el("button", "Rotar 360° libre", "sim3d-seg active");
+  cadModeObjBtn.id = "cad-mode-object";
+  cadModeObjBtn.type = "button";
+  const cadModeOrbBtn = el("button", "Órbita cámara", "sim3d-seg");
+  cadModeOrbBtn.id = "cad-mode-orbit";
+  cadModeOrbBtn.type = "button";
+  const cadResetViewBtn = el("button", "↺ Vista", "sim3d-seg");
+  cadResetViewBtn.id = "cad-reset-view";
+  cadResetViewBtn.type = "button";
+  cadModeObjBtn.onclick = () => {
+    manipulationMode = "object";
+    cadModeObjBtn.classList.add("active");
+    cadModeOrbBtn.classList.remove("active");
+  };
+  cadModeOrbBtn.onclick = () => {
+    manipulationMode = "orbit";
+    cadModeOrbBtn.classList.add("active");
+    cadModeObjBtn.classList.remove("active");
+  };
+  cadResetViewBtn.onclick = () => {
+    if (camera && controls) {
+      camera.position.copy(DEFAULT_CAM);
+      controls.target.copy(DEFAULT_TARGET);
+      camera.lookAt(DEFAULT_TARGET);
+      controls.update();
+    }
+    if (targetGroup) targetGroup.quaternion.identity();
+    broadcastHologramSync("state");
+  };
+  rotModeRow.append(cadModeObjBtn, cadModeOrbBtn, cadResetViewBtn);
+
   // Prompt + ejemplos
   const promptSec = el("div", undefined, "sim3d-section sim3d-gen-sec");
-  promptSec.append(el("span", "DISEÑO PARAMÉTRICO POR INSTRUCCIÓN", "sim3d-sec-lbl"));
+  promptSec.append(el("span", "DISEÑO PARAMÉTRICO LIBRE (CUALQUIER PIEZA B-REP)", "sim3d-sec-lbl"));
   const promptRow = el("div", undefined, "sim3d-cam-row");
   const promptInp = document.createElement("input");
   promptInp.type = "text";
   promptInp.id = "cad-prompt-input";
   promptInp.className = "sim3d-select";
-  promptInp.placeholder = "Ej: soporte mecánico con 4 perforaciones de 10 mm…";
+  promptInp.placeholder = "Ej: engranaje 20 dientes, disipador 8 aletas, dron, CubeSat 1U, tuerca M12…";
   const buildBtn = el("button", "Construir", "sim3d-seg active");
   buildBtn.id = "cad-build-btn";
   buildBtn.type = "button";
@@ -216,7 +250,7 @@ export function mountCadStudio(container, { initialModel = null, gestureManager 
   metaNote.id = "cad-meta-note";
   exportSec.append(expRow, metaNote);
 
-  panel.append(panelHead, cadGestureBtn, promptSec, paramsSec, inspectSec, compSec, exportSec);
+  panel.append(panelHead, cadGestureBtn, rotModeRow, promptSec, paramsSec, inspectSec, compSec, exportSec);
   root.append(viewportWrap, panel);
   container.append(root);
 
@@ -392,7 +426,10 @@ export function mountCadStudio(container, { initialModel = null, gestureManager 
     stlLink.href = model.exports?.stl_url || "#";
     stlLink.setAttribute("download", `${model.model_id}.stl`);
     stlLink.textContent = `⬇ STL (${Math.max(1, Math.round((model.exports?.stl_bytes || 0) / 1024))} KB)`;
-    metaNote.textContent = `${model.title} · ${model.components?.length || 1} pieza(s) · ${model.total_triangles || 0} triángulos · ${model.compute_ms || 0} ms. ${model.disclaimer || ""}`;
+    const srcTag = model.design_source === "gemini_generative_brep" || model.design_source === "gemini_generative_brep_repaired"
+      ? "Diseño generativo IA + OCCT B-Rep"
+      : (model.design_source === "parametric_procedural_brep" ? "Motor paramétrico libre OCCT B-Rep" : "OCCT B-Rep");
+    metaNote.textContent = `${model.title} [${srcTag}] · ${model.components?.length || 1} pieza(s) · ${model.total_triangles || 0} triángulos · ${model.compute_ms || 0} ms. ${model.disclaimer || ""}`;
 
     broadcastHologramSync("scene");
     return true;
@@ -402,7 +439,8 @@ export function mountCadStudio(container, { initialModel = null, gestureManager 
     const q = String(promptText || promptInp.value || "").trim();
     if (!q) return null;
     buildBtn.disabled = true;
-    metricsBadge.textContent = "Generando sólido B-Rep…";
+    metricsBadge.textContent = "Diseñando geometría B-Rep…";
+    metaNote.textContent = "Formulando ensamblaje CAD paramétrico y compilando sólido exacto en OpenCascade…";
     try {
       const r = await fetch("/api/cad/build", {
         method: "POST",
@@ -521,16 +559,44 @@ export function mountCadStudio(container, { initialModel = null, gestureManager 
 
   const _spherical = new THREE.Spherical();
   const _offset = new THREE.Vector3();
-  function applyRotation({ dYaw = 0, dPitch = 0 } = {}) {
-    if (!camera || !controls) return;
-    _offset.copy(camera.position).sub(controls.target);
-    _spherical.setFromVector3(_offset);
-    _spherical.theta -= dYaw;
-    _spherical.phi = Math.max(0.14, Math.min(Math.PI - 0.14, _spherical.phi - dPitch));
-    _offset.setFromSpherical(_spherical);
-    camera.position.copy(controls.target).add(_offset);
-    camera.lookAt(controls.target);
-    controls.update();
+  const _camUp = new THREE.Vector3();
+  const _camRight = new THREE.Vector3();
+  const _camForward = new THREE.Vector3();
+  const _qYaw = new THREE.Quaternion();
+  const _qPitch = new THREE.Quaternion();
+  const _qRoll = new THREE.Quaternion();
+
+  function applyRotation({ dYaw = 0, dPitch = 0, dRoll = 0 } = {}) {
+    if (!camera || !controls || !targetGroup) return;
+    if (manipulationMode === "object") {
+      // Rotación libre 360° × 360° × 360° por cuaterniones (cero límite 180° en X, Y o Z)
+      _camUp.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
+      _camRight.set(1, 0, 0).applyQuaternion(camera.quaternion).normalize();
+      _camForward.set(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
+      _qYaw.setFromAxisAngle(_camUp, dYaw);
+      _qPitch.setFromAxisAngle(_camRight, dPitch);
+      _qRoll.setFromAxisAngle(_camForward, dRoll);
+      targetGroup.quaternion.premultiply(_qYaw).premultiply(_qPitch).premultiply(_qRoll).normalize();
+    } else {
+      _offset.copy(camera.position).sub(controls.target);
+      _spherical.setFromVector3(_offset);
+      _spherical.theta -= dYaw;
+      const desiredPhi = _spherical.phi - dPitch;
+      const clampedPhi = Math.max(0.06, Math.min(Math.PI - 0.06, desiredPhi));
+      const overflowPitch = clampedPhi - desiredPhi;
+      _spherical.phi = clampedPhi;
+      _offset.setFromSpherical(_spherical);
+      camera.position.copy(controls.target).add(_offset);
+      camera.lookAt(controls.target);
+      controls.update();
+      if (Math.abs(overflowPitch) > 1e-5 || Math.abs(dRoll) > 1e-5) {
+        _camRight.set(1, 0, 0).applyQuaternion(camera.quaternion).normalize();
+        _camForward.set(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
+        _qPitch.setFromAxisAngle(_camRight, overflowPitch);
+        _qRoll.setFromAxisAngle(_camForward, dRoll);
+        targetGroup.quaternion.premultiply(_qPitch).premultiply(_qRoll).normalize();
+      }
+    }
     broadcastHologramSync("state");
   }
   function applyZoom(factor = 1.0) {
