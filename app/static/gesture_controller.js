@@ -216,9 +216,10 @@ export function createGestureController({
     hfWithdrawRatio: initAdaptive.withdrawRatio,
     hfMaxLateralRatio: 0.78,   // rechaza saludo lateral sin castigar ligera curva natural del brazo
     hfAutoContrast: true,      // asistencia ligera de contraste en poca luz
-    baseGainRad: 5.2,          // rad por unidad normalizada de recorrido
-    maxStepRad: 0.18,          // tope angular por paso (protección contra saltos)
-    maxAngularVel: 3.4,        // rad/s máximo
+    baseGainRad: 6.8,          // rad por unidad normalizada de recorrido (~390° en barrido completo, sin tope artificial)
+    maxStepRad: 0.28,          // tope angular por paso (protección contra saltos bruscos)
+    maxAngularVel: 5.5,        // rad/s máximo (permite giros ágiles de 360° continuos)
+    rollDeadzoneRad: 0.024,    // zona muerta suave para rotación axial (muñeca / eje Z)
   };
 
   let fsmState = GESTURE_FSM.DISABLED;
@@ -226,14 +227,17 @@ export function createGestureController({
   let hadHandRecently = false;
   let lostTimestamp = 0;
 
-  // Filtros One Euro para punto de control (x, y) y razón de pinza
+  // Filtros One Euro para punto de control (x, y), ángulo de muñeca (roll continuo sin salto ±π) y pinza
   const filterX = new OneEuroFilter({ minCutoff: 1.5, beta: 0.08 });
   const filterY = new OneEuroFilter({ minCutoff: 1.5, beta: 0.08 });
+  const filterRoll = new OneEuroFilter({ minCutoff: 1.4, beta: 0.06 });
   const filterPinch = new OneEuroFilter({ minCutoff: 2.2, beta: 0.04 });
 
   // Estado de manipulación relativa
-  let grabAnchor = null;     // { x, y } al iniciar GRABBING
-  let prevFiltered = null;   // { x, y, tsSec } paso anterior en ROTATING
+  let grabAnchor = null;     // { x, y, roll } al iniciar GRABBING
+  let prevFiltered = null;   // { x, y, roll, tsSec } paso anterior en ROTATING
+  let prevRawRoll = null;
+  let unwrappedRoll = 0;
   let lastPinchRatio = 1.0;
   let lastLandmarks = null;
   let lastHandedness = null;
@@ -310,6 +314,7 @@ export function createGestureController({
     const beta = 0.14 - s * 0.10;
     filterX.setParams({ minCutoff, beta });
     filterY.setParams({ minCutoff, beta });
+    filterRoll.setParams({ minCutoff: Math.max(0.4, minCutoff * 0.85), beta });
     // La pinza ya cuenta con histéresis (0.36 / 0.48): usar corte ágil evita retardo al agarrar o soltar
     filterPinch.setParams({ minCutoff: 9.0, beta: 0.6 });
   }
@@ -445,7 +450,10 @@ export function createGestureController({
     if (resetFilters) {
       filterX.reset();
       filterY.reset();
+      filterRoll.reset();
       filterPinch.reset();
+      prevRawRoll = null;
+      unwrappedRoll = 0;
     }
   }
 
@@ -1271,14 +1279,26 @@ export function createGestureController({
     const pinchRatio = filterPinch.filter(rawPinchRatio, tsSec);
     lastPinchRatio = pinchRatio;
 
-    // Punto de control estable: punto medio entre pulgar e índice filtrados con One Euro
+    // Punto de control estable: punto medio entre pulgar e índice + ángulo axial continuo (sin corte de 180°)
     const rawX = (thumbTip.x + indexTip.x) * 0.5;
     const rawY = (thumbTip.y + indexTip.y) * 0.5;
     const fx = filterX.filter(rawX, tsSec);
     const fy = filterY.filter(rawY, tsSec);
+    const rawRoll = Math.atan2(middleMcp.y - wrist.y, middleMcp.x - wrist.x);
+    if (prevRawRoll === null) {
+      unwrappedRoll = rawRoll;
+    } else {
+      let deltaA = rawRoll - prevRawRoll;
+      while (deltaA > Math.PI) deltaA -= 2 * Math.PI;
+      while (deltaA < -Math.PI) deltaA += 2 * Math.PI;
+      unwrappedRoll += deltaA;
+    }
+    prevRawRoll = rawRoll;
+    const fRoll = filterRoll.filter(unwrappedRoll, tsSec);
 
     let dYaw = 0;
     let dPitch = 0;
+    let dRoll = 0;
     let hadJumpGuard = false;
 
     // 2.5 SERAPH REFLEX & HIGH FIVE (disjuntos de pinza 3D)
@@ -1300,8 +1320,8 @@ export function createGestureController({
     if (fsmState === GESTURE_FSM.DISABLED || fsmState === GESTURE_FSM.TRACKING) {
       if (pinchRatio < config.pinchEnterRatio) {
         // Inicio limpio de agarre: registrar punto de referencia SIN emitir rotación (cero saltos)
-        grabAnchor = { x: fx, y: fy };
-        prevFiltered = { x: fx, y: fy, tsSec };
+        grabAnchor = { x: fx, y: fy, roll: fRoll };
+        prevFiltered = { x: fx, y: fy, roll: fRoll, tsSec };
         hadJumpGuard = true;
         setFsm(GESTURE_FSM.GRABBING, GESTURE_UI_STATUS.DETECTED);
       } else {
@@ -1316,9 +1336,10 @@ export function createGestureController({
         setFsm(GESTURE_FSM.TRACKING, GESTURE_UI_STATUS.DETECTED);
       } else if (grabAnchor) {
         const distFromAnchor = Math.hypot(fx - grabAnchor.x, fy - grabAnchor.y);
-        if (distFromAnchor > config.deadzone) {
+        const rollFromAnchor = Math.abs(fRoll - (grabAnchor.roll ?? fRoll));
+        if (distFromAnchor > config.deadzone || rollFromAnchor > config.rollDeadzoneRad * 2.2) {
           // Cruce limpio de zona muerta: iniciar ROTATING desde posición actual sin salto brusco
-          prevFiltered = { x: fx, y: fy, tsSec };
+          prevFiltered = { x: fx, y: fy, roll: fRoll, tsSec };
           setFsm(GESTURE_FSM.ROTATING, GESTURE_UI_STATUS.MANIPULATING);
         } else {
           setFsm(GESTURE_FSM.GRABBING, GESTURE_UI_STATUS.DETECTED);
@@ -1333,26 +1354,32 @@ export function createGestureController({
         const dt = Math.max(0.008, Math.min(0.2, tsSec - prevFiltered.tsSec));
         const dxNorm = (fx - prevFiltered.x) * (config.mirrorX ? -1 : 1);
         const dyNorm = (fy - prevFiltered.y);
-        prevFiltered = { x: fx, y: fy, tsSec };
+        const dRollRaw = (fRoll - (prevFiltered.roll ?? fRoll)) * (config.mirrorX ? 1 : -1);
+        prevFiltered = { x: fx, y: fy, roll: fRoll, tsSec };
 
         const stepMag = Math.hypot(dxNorm, dyNorm);
+        const sens = clamp(config.sensitivity, 0.2, 3.0);
+        const gain = config.baseGainRad * sens;
+        const maxVelStep = config.maxAngularVel * dt;
+        const cap = Math.min(config.maxStepRad, maxVelStep);
         // Micro zona muerta para eliminar temblor fino
         if (stepMag >= config.deadzone * 0.12) {
-          const gain = config.baseGainRad * clamp(config.sensitivity, 0.2, 3.0);
-          const maxVelStep = config.maxAngularVel * dt;
-          const cap = Math.min(config.maxStepRad, maxVelStep);
           dYaw = clamp(dxNorm * gain, -cap, cap);
           dPitch = clamp(dyNorm * gain, -cap, cap);
-          if (Math.abs(dYaw) > 1e-5 || Math.abs(dPitch) > 1e-5) {
-            try { onRotate?.({ dYaw, dPitch, pinchRatio, fx, fy, dt }); } catch {}
-          }
+        }
+        if (Math.abs(dRollRaw) >= config.rollDeadzoneRad) {
+          const sign = dRollRaw >= 0 ? 1 : -1;
+          dRoll = clamp(sign * (Math.abs(dRollRaw) - config.rollDeadzoneRad) * 1.35 * sens, -cap, cap);
+        }
+        if (Math.abs(dYaw) > 1e-5 || Math.abs(dPitch) > 1e-5 || Math.abs(dRoll) > 1e-5) {
+          try { onRotate?.({ dYaw, dPitch, dRoll, pinchRatio, fx, fy, dt }); } catch {}
         }
         setFsm(GESTURE_FSM.ROTATING, GESTURE_UI_STATUS.MANIPULATING);
       }
     }
 
     try { onLandmarks?.(landmarks, snapshotState()); } catch {}
-    return { fsmState, uiStatus, dYaw, dPitch, pinchRatio, hadJumpGuard, reflexEvent };
+    return { fsmState, uiStatus, dYaw, dPitch, dRoll, pinchRatio, hadJumpGuard, reflexEvent };
   }
 
   function recordInferTelemetry(inferMs) {

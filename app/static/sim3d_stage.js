@@ -167,7 +167,7 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   container.replaceChildren();
 
   let active = true;
-  let manipulationMode = "orbit"; // "orbit" (cámara orbital) | "object" (rotación objeto con cuaterniones)
+  let manipulationMode = "object"; // "object" (rotación 360° libre sin límite 180° / cuaterniones) | "orbit" (cámara orbital)
   let sceneKind = "surface";      // "dynamic" | "surface" | "piece"
   let surfacePreset = "ripple";
   let showPreviewOverlay = false;
@@ -194,7 +194,7 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   statusPill.dataset.level = "off";
   const fsmBadge = el("span", "FSM: DISABLED", "sim3d-fsm-badge");
   fsmBadge.id = "sim3d-fsm-badge";
-  const modeBadge = el("span", "Modo: Órbita cámara", "sim3d-mode-badge");
+  const modeBadge = el("span", "Modo: Rotación 360° libre", "sim3d-mode-badge");
   hudTop.append(statusPill, fsmBadge, modeBadge);
 
   // Vista previa opcional del esqueleto de mano (desactivada por defecto para ahorrar CPU)
@@ -312,17 +312,17 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   }
   sceneSec.append(sceneRow, presetSel);
 
-  // Selector de modo de manipulación (Órbita cámara / Rotación objeto)
+  // Selector de modo de manipulación (Rotación 360° libre por cuaterniones / Órbita cámara)
   const modeSec = el("div", undefined, "sim3d-section");
-  modeSec.append(el("span", "MODO DE ROTACIÓN", "sim3d-sec-lbl"));
+  modeSec.append(el("span", "MODO DE ROTACIÓN (360° SIN LÍMITES)", "sim3d-sec-lbl"));
   const modeRow = el("div", undefined, "sim3d-seg-row");
-  const btnOrbit = el("button", "Órbita cámara", "sim3d-seg active");
-  btnOrbit.type = "button";
-  btnOrbit.id = "sim3d-mode-orbit";
-  const btnObject = el("button", "Rotar objeto", "sim3d-seg");
+  const btnObject = el("button", "Rotar 360° libre", "sim3d-seg active");
   btnObject.type = "button";
   btnObject.id = "sim3d-mode-object";
-  modeRow.append(btnOrbit, btnObject);
+  const btnOrbit = el("button", "Órbita cámara", "sim3d-seg");
+  btnOrbit.type = "button";
+  btnOrbit.id = "sim3d-mode-orbit";
+  modeRow.append(btnObject, btnOrbit);
   modeSec.append(modeRow);
 
   // Sliders de estabilidad (Sensibilidad, Suavizado, Zona muerta)
@@ -688,35 +688,49 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   resizeRenderer();
 
   // =========================================================================
-  // APLICACIÓN DE ROTACIONES GESTUALES (ÓRBITA CÁMARA vs OBJETO CON CUATERNIONES)
+  // APLICACIÓN DE ROTACIONES GESTUALES (360° LIBRE CON CUATERNIONES — CERO LÍMITE 180°)
   // =========================================================================
   const _spherical = new THREE.Spherical();
   const _offset = new THREE.Vector3();
   const _camUp = new THREE.Vector3();
   const _camRight = new THREE.Vector3();
+  const _camForward = new THREE.Vector3();
   const _qYaw = new THREE.Quaternion();
   const _qPitch = new THREE.Quaternion();
+  const _qRoll = new THREE.Quaternion();
 
-  function applyGestureRotation({ dYaw, dPitch }) {
+  function applyGestureRotation({ dYaw = 0, dPitch = 0, dRoll = 0 } = {}) {
     if (!camera || !controls || !targetGroup) return;
 
-    if (manipulationMode === "orbit") {
-      // Modo 1: Rotación orbital de cámara sincronizada con OrbitControls
+    if (manipulationMode === "object") {
+      // Rotación libre 360° × 360° × 360° sobre X, Y y Z relativos a la vista (cero gimbal lock, cero tope 180°)
+      _camUp.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
+      _camRight.set(1, 0, 0).applyQuaternion(camera.quaternion).normalize();
+      _camForward.set(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
+      _qYaw.setFromAxisAngle(_camUp, dYaw);
+      _qPitch.setFromAxisAngle(_camRight, dPitch);
+      _qRoll.setFromAxisAngle(_camForward, dRoll);
+      targetGroup.quaternion.premultiply(_qYaw).premultiply(_qPitch).premultiply(_qRoll).normalize();
+    } else {
+      // Órbita cámara continua (azimut 360° + paso fluido sobre polos transfiriendo exceso a cuaternión)
       _offset.copy(camera.position).sub(controls.target);
       _spherical.setFromVector3(_offset);
       _spherical.theta -= dYaw;
-      _spherical.phi = Math.max(0.14, Math.min(Math.PI - 0.14, _spherical.phi - dPitch));
+      const desiredPhi = _spherical.phi - dPitch;
+      const clampedPhi = Math.max(0.06, Math.min(Math.PI - 0.06, desiredPhi));
+      const overflowPitch = clampedPhi - desiredPhi;
+      _spherical.phi = clampedPhi;
       _offset.setFromSpherical(_spherical);
       camera.position.copy(controls.target).add(_offset);
       camera.lookAt(controls.target);
       controls.update();
-    } else {
-      // Modo 2: Rotación de objeto por cuaterniones relativos a la vista de cámara (sin gimbal lock)
-      _camUp.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
-      _camRight.set(1, 0, 0).applyQuaternion(camera.quaternion).normalize();
-      _qYaw.setFromAxisAngle(_camUp, dYaw);
-      _qPitch.setFromAxisAngle(_camRight, dPitch);
-      targetGroup.quaternion.premultiply(_qYaw).premultiply(_qPitch).normalize();
+      if (Math.abs(overflowPitch) > 1e-5 || Math.abs(dRoll) > 1e-5) {
+        _camRight.set(1, 0, 0).applyQuaternion(camera.quaternion).normalize();
+        _camForward.set(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
+        _qPitch.setFromAxisAngle(_camRight, overflowPitch);
+        _qRoll.setFromAxisAngle(_camForward, dRoll);
+        targetGroup.quaternion.premultiply(_qPitch).premultiply(_qRoll).normalize();
+      }
     }
   }
 
@@ -957,17 +971,17 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     rebuildActiveObject();
   };
 
-  btnOrbit.onclick = () => {
-    manipulationMode = "orbit";
-    btnOrbit.classList.add("active");
-    btnObject.classList.remove("active");
-    modeBadge.textContent = "Modo: Órbita cámara";
-  };
   btnObject.onclick = () => {
     manipulationMode = "object";
     btnObject.classList.add("active");
     btnOrbit.classList.remove("active");
-    modeBadge.textContent = "Modo: Rotar objeto (cuaterniones)";
+    modeBadge.textContent = "Modo: Rotación 360° libre";
+  };
+  btnOrbit.onclick = () => {
+    manipulationMode = "orbit";
+    btnOrbit.classList.add("active");
+    btnObject.classList.remove("active");
+    modeBadge.textContent = "Modo: Órbita cámara (360°)";
   };
 
   resetBtn.onclick = () => resetOrientation();

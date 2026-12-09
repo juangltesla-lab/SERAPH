@@ -2712,7 +2712,7 @@ gestureManager.registerAdapter("sim3d", {
   handleEvent(ev) {
     const s3 = lab.getCalculusCtrl?.()?.getSim3DCtrl?.() || window.__SERAPH_SIM3D__;
     if (!s3) return { handled: false, reason: "sim3d_not_mounted" };
-    if (ev.type === GESTURE_EVENTS.ROTATE) { s3.applyManualRotation?.({ dYaw: ev.dYaw, dPitch: ev.dPitch }); return { handled: true, detail: "rotate_3d" }; }
+    if (ev.type === GESTURE_EVENTS.ROTATE) { s3.applyManualRotation?.({ dYaw: ev.dYaw, dPitch: ev.dPitch, dRoll: ev.dRoll || 0 }); return { handled: true, detail: "rotate_3d" }; }
     if (ev.type === GESTURE_EVENTS.ZOOM) { s3.applyZoom?.(ev.factor); return { handled: true, detail: "zoom_3d" }; }
     if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE) { s3.seekTimeline?.(ev.deltaSec ?? ev.deltaNorm); return { handled: true, detail: "seek_3d" }; }
     if (ev.type === GESTURE_EVENTS.PAUSE) { s3.setAnimationPaused?.(true); return { handled: true, detail: "pause_3d" }; }
@@ -2728,7 +2728,7 @@ gestureManager.registerAdapter("cad", {
   handleEvent(ev) {
     const cad = lab.getCadCtrl?.() || window.__SERAPH_CAD__;
     if (!cad) return { handled: false, reason: "cad_not_mounted" };
-    if (ev.type === GESTURE_EVENTS.ROTATE) { cad.applyRotation?.({ dYaw: ev.dYaw, dPitch: ev.dPitch }); return { handled: true, detail: "rotate_cad" }; }
+    if (ev.type === GESTURE_EVENTS.ROTATE) { cad.applyRotation?.({ dYaw: ev.dYaw, dPitch: ev.dPitch, dRoll: ev.dRoll || 0 }); return { handled: true, detail: "rotate_cad" }; }
     if (ev.type === GESTURE_EVENTS.ZOOM) { cad.applyZoom?.(ev.factor); return { handled: true, detail: "zoom_cad" }; }
     if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE) { cad.nudgeExplode?.(ev.deltaNorm); return { handled: true, detail: "explode_cad" }; }
     if (ev.type === GESTURE_EVENTS.SELECT) { cad.cycleSelection?.(); return { handled: true, detail: "select_part" }; }

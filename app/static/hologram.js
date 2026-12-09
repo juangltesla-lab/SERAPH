@@ -141,15 +141,18 @@ function applyTransformState(msg) {
 
 const _qY = new THREE.Quaternion();
 const _qX = new THREE.Quaternion();
+const _qZ = new THREE.Quaternion();
 const _vUp = new THREE.Vector3(0, 1, 0);
 const _vRight = new THREE.Vector3(1, 0, 0);
+const _vFwd = new THREE.Vector3(0, 0, -1);
 
 function applyGestureEvent(ev) {
   if (!ev) return;
   if (ev.type === "ROTATE") {
     _qY.setFromAxisAngle(_vUp, Number(ev.dYaw) || 0);
     _qX.setFromAxisAngle(_vRight, Number(ev.dPitch) || 0);
-    targetGroup.quaternion.premultiply(_qY).premultiply(_qX).normalize();
+    _qZ.setFromAxisAngle(_vFwd, Number(ev.dRoll) || 0);
+    targetGroup.quaternion.premultiply(_qY).premultiply(_qX).premultiply(_qZ).normalize();
   } else if (ev.type === "ZOOM") {
     const f = Math.max(0.75, Math.min(1.35, Number(ev.factor) || 1.0));
     camera.position.sub(camTarget).multiplyScalar(f).add(camTarget);

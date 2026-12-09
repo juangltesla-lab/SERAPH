@@ -192,7 +192,7 @@ export function createGestureInteractionManager({
   }
 
   // --- Conexión de callbacks del GestureController único ---
-  function handleDragDelta({ dYaw = 0, dPitch = 0, fx = 0.5, fy = 0.5, pinchRatio = 0.3, dt = 0.05 } = {}) {
+  function handleDragDelta({ dYaw = 0, dPitch = 0, dRoll = 0, fx = 0.5, fy = 0.5, pinchRatio = 0.3, dt = 0.05 } = {}) {
     grabbedMoved = true;
     const adapter = getActiveAdapter();
     if (!adapter || !adapter.implemented) return null;
@@ -203,6 +203,7 @@ export function createGestureInteractionManager({
         deltaSec: Number((dYaw * 2.2).toFixed(4)),
         dYaw,
         dPitch,
+        dRoll,
         fx,
         fy,
         dt,
@@ -214,6 +215,7 @@ export function createGestureInteractionManager({
         dy: dPitch,
         dYaw,
         dPitch,
+        dRoll,
         fx,
         fy,
         dt,
@@ -222,6 +224,7 @@ export function createGestureInteractionManager({
     return dispatchEvent(GESTURE_EVENTS.ROTATE, {
       dYaw,
       dPitch,
+      dRoll,
       fx,
       fy,
       pinchRatio,
