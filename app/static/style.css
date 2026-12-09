@@ -463,11 +463,16 @@ body.controls-dimmed .dock{opacity:0;pointer-events:none;transform:translateY(14
 .follow-mode-pill.is-manual{border-color:#7d683f;color:var(--gold);background:rgba(160,126,64,.16)}
 .board-progress-bar{height:3px;width:100%;background:rgba(125,197,189,.14);border-radius:999px;overflow:hidden;flex-shrink:0}
 .board-progress-fill{height:100%;background:linear-gradient(90deg,var(--aqua),var(--gold));transition:width .28s ease}
-.step-head-row{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap;flex-shrink:0}
-.step-head-row .step-card-title{margin:0;flex:1 1 220px;font-size:1.02rem;line-height:1.25}
+.step-head-row{display:flex;align-items:flex-start;justify-content:space-between;gap:.55rem;flex-wrap:wrap;flex-shrink:0}
+.step-title-wrap{flex:1 1 240px;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:.2rem}
+.step-head-row .step-card-title{margin:0;width:100%;font-size:.98rem;line-height:1.28}
+.step-head-row .step-card-title.is-clamped{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;text-overflow:ellipsis}
+.step-head-row .step-card-title.is-expanded{max-height:min(26vh,170px);overflow-y:auto;padding-right:.35rem;border-left:2px solid rgba(125,197,189,.35);padding-left:.5rem}
+.step-prompt-toggle{background:transparent;border:0;padding:0;color:var(--aqua);font:.72rem var(--mono);cursor:pointer;letter-spacing:.02em;opacity:.9}
+.step-prompt-toggle:hover{color:var(--gold);text-decoration:underline}
 .step-head-row .step-index-select{max-width:240px;flex:0 1 auto}
 .btn-refollow{align-self:flex-start;flex-shrink:0;padding:.24rem .65rem;border-radius:999px;border:1px solid var(--gold);background:rgba(231,191,124,.14);color:var(--gold);font-size:.74rem;cursor:pointer}
-.step-card-body{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;padding-right:.25rem}
+.step-card-body{flex:1 1 auto;min-height:140px;overflow-y:auto;overflow-x:hidden;padding-right:.25rem}
 .prev-step-context{margin:0 0 .5rem;padding:.35rem .55rem;border:1px solid #263f49;border-radius:8px;background:rgba(12,26,34,.75);font-size:.78rem;color:var(--muted)}
 .prev-step-context summary{cursor:pointer;color:var(--aqua);font-weight:600}
 .prev-step-inner{margin-top:.35rem}

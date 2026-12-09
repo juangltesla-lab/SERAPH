@@ -54,6 +54,7 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
   let activeCodeLines = [];
   let showDefs = false;
   let expandedAll = false;
+  let promptExpanded = false;
   let savedCache = [];
 
   function getVisibleEquationContext() {
@@ -157,10 +158,33 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
       cardEl.append(prog);
     }
 
-    // Pregunta / título compacto + índice desplegable en una sola fila
+    // Pregunta / título compacto (acotado a 2 líneas por defecto para proteger el área de la pizarra) + índice desplegable
     const headRow = node("div", undefined, "step-head-row");
-    const titleEl = node("h2", activeCard.question, "step-card-title");
-    headRow.append(titleEl);
+    const qText = String(activeCard.question || "").trim();
+    const isLongPrompt = qText.length > 110 || qText.includes("\n");
+    const titleWrap = node("div", undefined, "step-title-wrap");
+    const titleEl = node(
+      "h2",
+      qText,
+      "step-card-title" + (isLongPrompt ? (promptExpanded ? " is-expanded" : " is-clamped") : "")
+    );
+    titleEl.title = isLongPrompt && !promptExpanded ? qText : "";
+    titleWrap.append(titleEl);
+    if (isLongPrompt) {
+      const promptBtn = node(
+        "button",
+        promptExpanded ? "Ocultar consulta ▴" : "Ver consulta completa ▾",
+        "step-prompt-toggle"
+      );
+      promptBtn.type = "button";
+      promptBtn.setAttribute("aria-expanded", String(promptExpanded));
+      promptBtn.onclick = () => {
+        promptExpanded = !promptExpanded;
+        renderPedagogy();
+      };
+      titleWrap.append(promptBtn);
+    }
+    headRow.append(titleWrap);
 
     if (steps.length > 1) {
       const select = document.createElement("select");
@@ -388,6 +412,7 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
           stepIndex = 0;
           followSpeech = false;
           expandedAll = false;
+          promptExpanded = false;
           notifyStep();
           renderPedagogy();
           if (onModeChange) onModeChange("pedagogy");
@@ -531,6 +556,7 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
       followSpeech = true;
       showDefs = false;
       expandedAll = false;
+      promptExpanded = false;
     }
     activeCard.math |= Boolean(m.math);
     if (m.card_type) activeCard.card_type = m.card_type;
@@ -722,6 +748,7 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
       stepIndex = 0;
       followSpeech = false;
       expandedAll = false;
+      promptExpanded = false;
       notifyStep();
       renderPedagogy();
     },
@@ -729,6 +756,7 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
       activeCard = null;
       stepIndex = 0;
       expandedAll = false;
+      promptExpanded = false;
       renderPedagogy();
     },
     setExpanded(flag) {
