@@ -167,7 +167,7 @@ function disposeObject3D(root) {
   });
 }
 
-export function mountSim3DStage(container, { cameraControl, onSetRendererSuspended, onReflex, onSensorSync, onNotice } = {}) {
+export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, gestureManager, onSetRendererSuspended, onReflex, onSensorSync, onNotice } = {}) {
   container.replaceChildren();
 
   let active = true;
@@ -491,6 +491,19 @@ export function mountSim3DStage(container, { cameraControl, onSetRendererSuspend
     }
   }
 
+  function applyGestureZoom(factor = 1.0) {
+    if (!camera || !controls) return false;
+    const f = Math.max(0.75, Math.min(1.35, Number(factor) || 1.0));
+    _offset.copy(camera.position).sub(controls.target);
+    const curDist = _offset.length();
+    const nextDist = Math.max(controls.minDistance || 2.0, Math.min(controls.maxDistance || 24.0, curDist * f));
+    _offset.setLength(nextDist);
+    camera.position.copy(controls.target).add(_offset);
+    camera.lookAt(controls.target);
+    controls.update();
+    return true;
+  }
+
   function resetOrientation() {
     if (camera && controls) {
       camera.position.copy(DEFAULT_CAM_POS);
@@ -583,9 +596,11 @@ export function mountSim3DStage(container, { cameraControl, onSetRendererSuspend
     perfSpan.textContent = `Render: ${fpsStr} · Inf: ${snap.inferMs} ms (${snap.effectiveHz} Hz · ${modeTag}/${snap.delegate})${memStr}`;
   }
 
-  const gestureCtrl = createGestureController({
+  const ownsGestureCtrl = !sharedGestureCtrl;
+  const gestureCtrl = sharedGestureCtrl || createGestureController({
     cameraControl,
     onRotate: (delta) => applyGestureRotation(delta),
+    onTwoHandZoom: (ev) => applyGestureZoom(1.0 - (ev?.dZoom || 0) * 1.4),
     onReflex: (ev) => {
       try { onReflex?.(ev); } catch {}
     },
@@ -608,6 +623,15 @@ export function mountSim3DStage(container, { cameraControl, onSetRendererSuspend
       errBox.textContent = msg;
     },
   });
+  let sharedStatusTimer = 0;
+  if (!ownsGestureCtrl) {
+    sharedStatusTimer = setInterval(() => {
+      if (!active) return;
+      const snap = gestureCtrl.getState();
+      updateStatusUI(snap);
+      if (showPreviewOverlay) drawTrackingPreview(gestureCtrl.getLastLandmarks(), snap);
+    }, 220);
+  }
 
   // Sincronizar selector de cámara con camera.js sin abrir streams duplicados
   const unsubCamUi = cameraControl?.onStateChange?.((camState) => {
@@ -623,6 +647,11 @@ export function mountSim3DStage(container, { cameraControl, onSetRendererSuspend
 
   // Eventos de UI
   toggleBtn.onclick = () => {
+    if (gestureManager) {
+      const next = !gestureManager.getStatus().universalEnabled;
+      void gestureManager.setUniversalEnabled(next, { openCameraIfNeeded: true });
+      return;
+    }
     const next = !gestureCtrl.getState().enabled;
     void gestureCtrl.setEnabled(next);
   };
@@ -835,9 +864,14 @@ export function mountSim3DStage(container, { cameraControl, onSetRendererSuspend
 
   const api = {
     setActive,
-    setGestureEnabled: (enabled) => gestureCtrl.setEnabled(Boolean(enabled)),
+    setGestureEnabled: (enabled) => (
+      gestureManager
+        ? gestureManager.setUniversalEnabled(Boolean(enabled))
+        : gestureCtrl.setEnabled(Boolean(enabled))
+    ),
     resetOrientation,
     applyManualRotation: (delta) => applyGestureRotation(delta),
+    applyZoom: (factor) => applyGestureZoom(factor),
     setManipulationMode(m) {
       if (m === "object") btnObject.click();
       else btnOrbit.click();
@@ -866,8 +900,9 @@ export function mountSim3DStage(container, { cameraControl, onSetRendererSuspend
     destroy() {
       setActive(false);
       ro.disconnect();
+      if (sharedStatusTimer) { clearInterval(sharedStatusTimer); sharedStatusTimer = 0; }
       try { unsubCamUi?.(); } catch {}
-      gestureCtrl.destroy();
+      if (ownsGestureCtrl) gestureCtrl.destroy();
       if (activeMeshGroup) disposeObject3D(activeMeshGroup);
       if (controls) controls.dispose();
       if (renderer) {

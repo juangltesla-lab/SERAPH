@@ -1109,7 +1109,7 @@ const CALC_DOMAINS = [
   { id: "sim3d", label: "Simulación 3D", ready: true },
 ];
 
-export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync, onNotice, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended, onBack, onMountSim3D, onAudioInterrupt } = {}) {
+export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync, onNotice, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended, onBack, onMountSim3D, onAudioInterrupt, onDomainChange } = {}) {
   const wb = el("div", undefined, "calc-workbench");
   let payload = initialPayload || null;
   let state = {
@@ -2626,7 +2626,49 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
 
   return {
     syncTeachingUi,
-    selectDomain,
+    selectDomain: (domId) => {
+      selectDomain(domId);
+      try { onDomainChange?.(domId); } catch {}
+    },
+    getActiveDomain: () => activeDomain,
+    nudgeX0(deltaNorm = 0) {
+      const span = Math.max(0.5, (state.xmax ?? 5) - (state.xmin ?? -5));
+      const next = Math.max(state.xmin ?? -5, Math.min(state.xmax ?? 5, Number(state.x0 || 0) + Number(deltaNorm || 0) * span * 0.25));
+      state.x0 = Number(next.toFixed(4));
+      syncSliderValuesFromState();
+      scheduleDraw();
+      return state.x0;
+    },
+    panDomain(dxNorm = 0, dyNorm = 0) {
+      const spanX = Math.max(0.5, (state.xmax ?? 5) - (state.xmin ?? -5));
+      const shiftX = -Number(dxNorm || 0) * spanX * 0.22;
+      state.xmin = Number(((state.xmin ?? -5) + shiftX).toFixed(4));
+      state.xmax = Number(((state.xmax ?? 5) + shiftX).toFixed(4));
+      if (state.ymin != null && state.ymax != null && Math.abs(dyNorm) > 1e-4) {
+        const spanY = Math.max(0.5, state.ymax - state.ymin);
+        const shiftY = Number(dyNorm || 0) * spanY * 0.22;
+        state.ymin = Number((state.ymin + shiftY).toFixed(4));
+        state.ymax = Number((state.ymax + shiftY).toFixed(4));
+      }
+      syncSliderValuesFromState();
+      scheduleDraw();
+      return true;
+    },
+    togglePlayPause() {
+      if (activeDomain === "math_studio" && mathStudioCtrl) {
+        const st = mathStudioCtrl.getState?.();
+        mathStudioCtrl.playback?.(st?.playing ? "pause" : "play");
+        return !st?.playing;
+      }
+      if (animator?.isPlaying?.()) {
+        animator.pause();
+        updateAnimBarState();
+        return false;
+      }
+      animator?.play?.();
+      updateAnimBarState();
+      return true;
+    },
     getSim3DSlot: () => sim3DSlot,
     getSim3DCtrl: () => sim3DCtrl,
     openSim3D() {

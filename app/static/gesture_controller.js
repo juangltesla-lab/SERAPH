@@ -237,6 +237,7 @@ export function createGestureController({
   let lastPinchRatio = 1.0;
   let lastLandmarks = null;
   let lastHandedness = null;
+  let lastProcessedTsMs = 0;
 
   // Estado SERAPH Reflex + FSM explícita High Five (IDLE -> ARMED -> APPROACHING -> TRIGGERED -> COOLDOWN -> IDLE)
   let palmStartMs = 0;
@@ -339,6 +340,7 @@ export function createGestureController({
       initMs: lastInitMs,
       droppedFrames,
       memoryMB: getMemoryMB(),
+      lastTimestampMs: lastProcessedTsMs,
       error: lastErrorText,
     };
   }
@@ -1132,6 +1134,7 @@ export function createGestureController({
     }
 
     const nowMs = Number.isFinite(timestampMs) ? timestampMs : performance.now();
+    lastProcessedTsMs = nowMs;
     const tsSec = nowMs / 1000.0;
     lastHandedness = handedness || lastHandedness;
 

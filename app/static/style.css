@@ -1616,3 +1616,5 @@ body[data-conference="true"] .system-toasts{opacity:.55}
 .hf-cal-actions{display:flex;flex-wrap:wrap;gap:.38rem}
 .hf-cal-actions button{font-size:.74rem;padding:.35rem .58rem}
 .hf-diag-readout{margin:.45rem 0 0;padding:.45rem .55rem;border-radius:8px;background:#061018;border:1px solid #152b38;color:#93c5fd;font-family:ui-monospace,Consolas,monospace;font-size:.68rem;white-space:pre-wrap;line-height:1.35}
+.lab-gesture-pill-group{display:inline-flex;gap:.3rem;align-items:center}
+.lab-gesture-btn.active{border-color:#38bdf8;background:rgba(14,116,144,.32);color:#e0f2fe}

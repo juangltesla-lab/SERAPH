@@ -765,8 +765,9 @@ const TAB_SESSION_ID = (() => {
   }
 })();
 
-export function createLabController(container, { onBack, onReplay, onNotice, onCatalogChange, onAstroLayerConfirmed, onAstroStateSync, onFluidStateSync, onCalculusStateSync, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended, onMountSim3D, onAudioInterrupt } = {}) {
+export function createLabController(container, { onBack, onReplay, onNotice, onCatalogChange, onAstroLayerConfirmed, onAstroStateSync, onFluidStateSync, onCalculusStateSync, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended, onMountSim3D, onAudioInterrupt, gestureManager, onLabContextChange } = {}) {
   let activeSimulation = null;
+  let gestureMgr = gestureManager || null;
   let currentCard = null;
   let currentFocusedEq = null;
   let activeScientificTopic = "";
@@ -2501,6 +2502,38 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     }
     actions.append(tabs);
 
+    // Control gestual universal transversal en el Laboratorio (Fase 2 · Sección 7)
+    if (gestureMgr) {
+      const gSnap = gestureMgr.getStatus();
+      const gWrap = el("div", undefined, "lab-gesture-pill-group");
+      const gBtn = el("button", gSnap.universalEnabled ? "✋ Gestos ON" : "✋ Gestos", "lab-tab-btn lab-gesture-btn" + (gSnap.universalEnabled ? " active" : ""));
+      gBtn.id = "lab-gesture-toggle";
+      gBtn.type = "button";
+      gBtn.setAttribute("aria-pressed", String(Boolean(gSnap.universalEnabled)));
+      gBtn.title = `Control gestual universal sobre el módulo activo (${gSnap.activeAdapterLabel}) · Ratón y teclado siempre activos`;
+      gBtn.onclick = async () => {
+        const next = !gestureMgr.getStatus().universalEnabled;
+        await gestureMgr.setUniversalEnabled(next, { openCameraIfNeeded: true });
+        gBtn.classList.toggle("active", next);
+        gBtn.setAttribute("aria-pressed", String(next));
+        gBtn.textContent = next ? "✋ Gestos ON" : "✋ Gestos";
+      };
+      const tBtn = el("button", gSnap.timelineScrubMode ? "⏱ Línea ON" : "⏱ Línea", "lab-tab-btn lab-gesture-btn" + (gSnap.timelineScrubMode ? " active" : ""));
+      tBtn.id = "lab-gesture-timeline-btn";
+      tBtn.type = "button";
+      tBtn.setAttribute("aria-pressed", String(Boolean(gSnap.timelineScrubMode)));
+      tBtn.title = "Alternar arrastre de pinza hacia línea temporal continua";
+      tBtn.onclick = () => {
+        const next = !gestureMgr.getStatus().timelineScrubMode;
+        gestureMgr.setTimelineScrubMode(next);
+        tBtn.classList.toggle("active", next);
+        tBtn.setAttribute("aria-pressed", String(next));
+        tBtn.textContent = next ? "⏱ Línea ON" : "⏱ Línea";
+      };
+      gWrap.append(gBtn, tBtn);
+      actions.append(gWrap);
+    }
+
     const backBtn = el("button", "◀ Regresar", "secondary");
     backBtn.type = "button";
     backBtn.onclick = () => {
@@ -2516,6 +2549,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     }
     header.append(titleWrap, actions);
     container.append(header);
+    try { onLabContextChange?.({ tab: activeTab, calcDomain: calculusCtrl?.getActiveDomain?.() || studioStore.activeCalcDomain }); } catch {}
 
     // ===== SERAPH CALCULUS LABORATORY (Diferencial, Multivariable, 3D + Módulos futuros) =====
     if (activeTab === "calculus") {
@@ -2528,6 +2562,9 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         onToggleTeachingMode: (val) => onToggleTeachingMode?.(val),
         onSetRendererSuspended: (flag) => onSetRendererSuspended?.(flag),
         onMountSim3D,
+        onDomainChange: (domId) => {
+          try { onLabContextChange?.({ tab: "calculus", calcDomain: domId }); } catch {}
+        },
         onBack: () => {
           releaseHeavyResources();
           if (onBack) onBack();
@@ -4427,6 +4464,41 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     },
     getMathStudioCtrl() {
       return calculusCtrl?.getMathStudioCtrl?.() || null;
+    },
+    attachGestureManager(mgr) {
+      gestureMgr = mgr;
+    },
+    getActiveTab() {
+      return activeTab;
+    },
+    getAladinInstance() {
+      return aladinInstance;
+    },
+    nudgeActiveSlider(deltaNorm = 0) {
+      const slider = container.querySelector('input[type="range"]:not(:disabled)');
+      if (!slider) return false;
+      const min = Number(slider.min ?? 0);
+      const max = Number(slider.max ?? 100);
+      const cur = Number(slider.value ?? min);
+      const step = Number(slider.step || ((max - min) / 100));
+      const next = Math.max(min, Math.min(max, cur + Number(deltaNorm || 0) * (max - min) * 0.2));
+      const snapped = step > 0 ? Math.round(next / step) * step : next;
+      slider.value = String(Number(snapped.toFixed(4)));
+      slider.dispatchEvent(new Event("input", { bubbles: true }));
+      slider.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    },
+    cycleFluidHighlight() {
+      const stations = fluidState?.fluid1d?.stations;
+      if (!Array.isArray(stations) || !stations.length) return false;
+      const names = stations.map((s) => s.id || s.name).filter(Boolean);
+      if (!names.length) return false;
+      const idx = Math.max(0, names.indexOf(fluidState.selectedComponent));
+      const nextName = names[(idx + 1) % names.length];
+      fluidState.selectedComponent = nextName;
+      fluidState.fluid1d.highlighted_components = [nextName];
+      persistAndSyncFluid({ sync: false });
+      return nextName;
     },
     pauseAllAnimations() {
       stopPlayback();

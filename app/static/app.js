@@ -4,6 +4,7 @@ import { cancelBrowserFallback, detectBrowserVoices, player, speakBrowserFallbac
 import { applyAppearance, configureGraphics, getMode, setBootProgress, setExpression, setMeter, setMode, setRendererSuspended, setVisualState, toggleSheet } from "./droid.js";
 import { configureCamera } from "./camera.js";
 import { createGestureController } from "./gesture_controller.js";
+import { createGestureInteractionManager, GESTURE_EVENTS } from "./gesture_manager.js";
 import { createHighFiveOverlay } from "./high_five_fx.js";
 import { createChronosController } from "./chronos_ui.js";
 import { mountSim3DStage } from "./sim3d_stage.js";
@@ -539,23 +540,16 @@ const lab = createLabController(el("lab-host"), {
   onSetRendererSuspended: (flag) => setRendererSuspended(Boolean(flag) || teachingModeActive),
   onMountSim3D: (slot, opts = {}) => mountSim3DStage(slot, {
     cameraControl,
+    sharedGestureCtrl: globalReflexCtrl,
+    gestureManager,
     onSetRendererSuspended: (flag) => setRendererSuspended(Boolean(flag) || teachingModeActive),
-    onHighFiveDiagnostics: (diag) => {
-    const out = el("hf-diag-readout");
-    if (!out || !diag) return;
-    out.textContent =
-      `FSM: ${diag.fsmState} · Conf: ${Math.round((diag.handConfidence || 0) * 100)}% · ` +
-      `Palma: ${Math.round((diag.openPalmConfidence || 0) * 100)}% · ` +
-      `Escala: ${(diag.smoothedSize || 0).toFixed(3)} (×${(diag.scaleGrowth || 1).toFixed(2)}) · ` +
-      `Vel: ${Math.round((diag.relativeApproachVel || 0) * 100)}%/s · ` +
-      `Luz: ${diag.lightingProfile || "normal"} (${Math.round(diag.ambientLuma || 0)})\n` +
-      `Condición: ${diag.rejectionReason || "ok"} · Cont: ${diag.trackingContinuity || 0}f · Gap: ${diag.missGapMs || 0} ms`;
-  },
-  onReflex: (ev) => handleLocalReflexGesture(ev),
+    onReflex: (ev) => handleLocalReflexGesture(ev),
     onSensorSync: (partial) => pushSensorStatus(partial),
     onNotice: (msg, level) => showSystemToast(msg, level),
     ...opts,
   }),
+  gestureManager: null,
+  onLabContextChange: (ctx) => syncUniversalGestureContext(ctx),
   onReplay: async (response_id, step_id) => {
     if (!ready) return;
     await unlockAudio();
@@ -2141,6 +2135,7 @@ for (const btn of document.querySelectorAll(".dock [data-mode-btn]")) {
     if (prevMode === "lab" && mode !== "lab") lab.leaveLabView();
     setMode(mode);
     if (mode === "lab") lab.enterLabView({ card: book.getActiveCard() });
+    syncUniversalGestureContext({ mode });
     if (mode === "memory") void refreshMemoryAll();
   };
 }
@@ -2583,15 +2578,37 @@ const cameraControl = configureCamera({
 
 let userDisabledReflexManually = false;
 
-// Controlador global liviano de SERAPH Vision + Reflex + High Five (reutiliza el mismo <video> de cameraControl)
+let gestureManager = null;
+
+function resolveUniversalModuleId(ctx = {}) {
+  const mode = ctx.mode || viewport?.dataset?.mode || "entity";
+  if (mode !== "lab") return "entity";
+  const tab = ctx.tab || lab?.getActiveTab?.() || "calculus";
+  if (tab === "calculus") {
+    const dom = ctx.calcDomain || lab?.getCalculusCtrl?.()?.getActiveDomain?.() || studioStore.activeCalcDomain || "differential";
+    return dom;
+  }
+  return tab; // sim | cad | fluids | hil | astro | web
+}
+
+function syncUniversalGestureContext(ctx = {}) {
+  if (!gestureManager) return;
+  const moduleId = resolveUniversalModuleId(ctx);
+  gestureManager.setActiveTarget({ moduleId, objectId: ctx.objectId || null });
+}
+
+// Controlador global ÚNICO de SERAPH Vision + Reflex + Gestos Universales (reutiliza el mismo <video> de cameraControl)
 const globalReflexCtrl = createGestureController({
   cameraControl,
   isBusyForStop: () => Boolean(output.pending() > 0 || busy),
   isVoiceActive: () => Boolean(micSpeechActive || busy || output.pending() > 0),
+  onRotate: (delta) => gestureManager?.handleDragDelta?.(delta),
+  onTwoHandZoom: (ev) => gestureManager?.handleTwoHandZoom?.(ev),
   onHandPose: (pose) => {
     if (pose?.detected && highFiveFx.isActive()) {
       highFiveFx.updateHandTarget(pose.x, pose.y);
     }
+    gestureManager?.handleHandPose?.(pose);
     const pillTxt = el("pill-camera-text");
     if (pillTxt && cameraControl.isActive()) {
       pillTxt.textContent = pose?.detected
@@ -2610,15 +2627,17 @@ const globalReflexCtrl = createGestureController({
       `Luz: ${diag.lightingProfile || "normal"} (${Math.round(diag.ambientLuma || 0)})\n` +
       `Condición: ${diag.rejectionReason || "ok"} · Cont: ${diag.trackingContinuity || 0}f · Gap: ${diag.missGapMs || 0} ms`;
   },
-  onReflex: (ev) => handleLocalReflexGesture(ev),
+  onReflex: (ev) => (gestureManager ? gestureManager.handleReflex(ev) : handleLocalReflexGesture(ev)),
   onStateChange: (snap) => {
+    gestureManager?.handleControllerState?.(snap);
     const st = el("reflex-status");
     if (st) {
       st.textContent = snap.enabled
-        ? `SERAPH Vision & High Five activos · ${snap.uiStatus} (${snap.executionMode}/${snap.delegate})`
+        ? `SERAPH Vision & Gestos activos · ${snap.uiStatus} (${snap.executionMode}/${snap.delegate})`
         : "SERAPH Reflex inactivo · La cámara solo se enciende bajo tu autorización y no guarda imágenes.";
     }
     pushSensorStatus({
+      gestures_enabled: Boolean(gestureManager?.getStatus?.()?.universalEnabled),
       reflex_enabled: Boolean(snap.enabled),
       gesture_fsm_state: snap.fsmState,
       gesture_ui_status: snap.uiStatus,
@@ -2627,6 +2646,178 @@ const globalReflexCtrl = createGestureController({
   },
 });
 globalReflexCtrl.configure({ manipulationEnabled: false, reflexEnabled: true });
+
+gestureManager = createGestureInteractionManager({
+  gestureController: globalReflexCtrl,
+  onGlobalReflex: (ev) => handleLocalReflexGesture(ev.rawEvent || ev),
+  onStatusChange: (snap) => {
+    const btn = el("lab-gesture-toggle");
+    if (btn) {
+      btn.classList.toggle("active", Boolean(snap.universalEnabled));
+      btn.setAttribute("aria-pressed", String(Boolean(snap.universalEnabled)));
+      btn.textContent = snap.universalEnabled ? "✋ Gestos ON" : "✋ Gestos";
+    }
+  },
+});
+
+// Registrar adaptadores funcionales por módulo (pendientes integral/vectorial/tensorial quedan deshabilitados)
+gestureManager.registerAdapter("differential", {
+  label: "Cálculo diferencial",
+  primaryDrag: "pan",
+  supportsTimeline: true,
+  handleEvent(ev) {
+    const ctrl = lab.getCalculusCtrl?.();
+    if (!ctrl) return { handled: false, reason: "calc_not_mounted" };
+    if (ev.type === GESTURE_EVENTS.PAN) { ctrl.panDomain?.(ev.dx, ev.dy); return { handled: true, detail: "pan_domain" }; }
+    if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE) { ctrl.nudgeX0?.(ev.deltaNorm); return { handled: true, detail: "nudge_x0" }; }
+    if (ev.type === GESTURE_EVENTS.ZOOM) { ctrl.zoomRelative?.(ev.factor); return { handled: true, detail: "zoom_domain" }; }
+    if (ev.type === GESTURE_EVENTS.PAUSE || ev.type === GESTURE_EVENTS.RESUME) { ctrl.togglePlayPause?.(); return { handled: true, detail: "toggle_anim" }; }
+    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.SELECT || ev.type === GESTURE_EVENTS.HIGHLIGHT };
+  },
+});
+gestureManager.registerAdapter("math_studio", {
+  label: "Math Studio",
+  primaryDrag: "timeline",
+  supportsTimeline: true,
+  handleEvent(ev) {
+    const ms = lab.getMathStudioCtrl?.();
+    if (!ms) return { handled: false, reason: "math_studio_not_mounted" };
+    if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE || ev.type === GESTURE_EVENTS.PAN) {
+      const st = ms.getState?.();
+      const eng = ms.getDslEngine?.();
+      if (eng && st) {
+        const nextT = Math.max(0, Math.min(st.duration || 6, (st.current_time || 0) + (ev.deltaSec ?? (ev.dx || 0) * 2.0)));
+        eng.pause?.();
+        eng.seek?.(nextT);
+        return { handled: true, detail: `seek_${nextT.toFixed(2)}s` };
+      }
+    }
+    if (ev.type === GESTURE_EVENTS.ZOOM) {
+      ms.controlTimeline?.({ command: ev.delta > 0 ? "zoom_in" : "zoom_out" });
+      return { handled: true, detail: "math_zoom" };
+    }
+    if (ev.type === GESTURE_EVENTS.PAUSE) { ms.playback?.("pause"); return { handled: true, detail: "pause" }; }
+    if (ev.type === GESTURE_EVENTS.RESUME) { ms.playback?.("play"); return { handled: true, detail: "resume" }; }
+    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.SELECT || ev.type === GESTURE_EVENTS.HIGHLIGHT };
+  },
+});
+gestureManager.registerAdapter("multivariable", {
+  label: "Cálculo multivariable",
+  primaryDrag: "rotate",
+  supportsTimeline: true,
+  handleEvent(ev) {
+    const ctrl = lab.getCalculusCtrl?.();
+    if (!ctrl) return { handled: false, reason: "calc_not_mounted" };
+    if (ev.type === GESTURE_EVENTS.ROTATE || ev.type === GESTURE_EVENTS.PAN) { ctrl.panDomain?.(ev.dYaw ?? ev.dx, ev.dPitch ?? ev.dy); return { handled: true, detail: "pan_mv" }; }
+    if (ev.type === GESTURE_EVENTS.ZOOM) { ctrl.zoomRelative?.(ev.factor); return { handled: true, detail: "zoom_mv" }; }
+    if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE) { ctrl.nudgeX0?.(ev.deltaNorm); return { handled: true, detail: "scrub_mv" }; }
+    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.SELECT };
+  },
+});
+gestureManager.registerAdapter("sim3d", {
+  label: "Simulación 3D",
+  primaryDrag: "rotate",
+  supportsTimeline: true,
+  handleEvent(ev) {
+    const s3 = lab.getCalculusCtrl?.()?.getSim3DCtrl?.() || window.__SERAPH_SIM3D__;
+    if (!s3) return { handled: false, reason: "sim3d_not_mounted" };
+    if (ev.type === GESTURE_EVENTS.ROTATE) { s3.applyManualRotation?.({ dYaw: ev.dYaw, dPitch: ev.dPitch }); return { handled: true, detail: "rotate_3d" }; }
+    if (ev.type === GESTURE_EVENTS.ZOOM) { s3.applyZoom?.(ev.factor); return { handled: true, detail: "zoom_3d" }; }
+    if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE) { s3.seekTimeline?.(ev.deltaSec ?? ev.deltaNorm); return { handled: true, detail: "seek_3d" }; }
+    if (ev.type === GESTURE_EVENTS.PAUSE) { s3.setAnimationPaused?.(true); return { handled: true, detail: "pause_3d" }; }
+    if (ev.type === GESTURE_EVENTS.RESUME) { s3.setAnimationPaused?.(false); return { handled: true, detail: "resume_3d" }; }
+    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.SELECT || ev.type === GESTURE_EVENTS.HIGHLIGHT };
+  },
+});
+gestureManager.registerAdapter("cad", {
+  label: "SERAPH CAD Studio",
+  primaryDrag: "rotate",
+  supportsTimeline: true,
+  handleEvent(ev) {
+    const cad = window.__SERAPH_CAD__;
+    if (!cad) return { handled: false, reason: "cad_not_mounted" };
+    if (ev.type === GESTURE_EVENTS.ROTATE) { cad.applyRotation?.({ dYaw: ev.dYaw, dPitch: ev.dPitch }); return { handled: true, detail: "rotate_cad" }; }
+    if (ev.type === GESTURE_EVENTS.ZOOM) { cad.applyZoom?.(ev.factor); return { handled: true, detail: "zoom_cad" }; }
+    if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE) { cad.nudgeExplode?.(ev.deltaNorm); return { handled: true, detail: "explode_cad" }; }
+    if (ev.type === GESTURE_EVENTS.SELECT) { cad.cycleSelection?.(); return { handled: true, detail: "select_part" }; }
+    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.HIGHLIGHT };
+  },
+});
+gestureManager.registerAdapter("fluids", {
+  label: "Mecánica de fluidos",
+  primaryDrag: "pan",
+  supportsTimeline: true,
+  handleEvent(ev) {
+    if (ev.type === GESTURE_EVENTS.PAN || ev.type === GESTURE_EVENTS.SEEK_TIMELINE) {
+      return { handled: Boolean(lab.nudgeActiveSlider?.(ev.deltaNorm ?? ev.dx)), detail: "fluid_slider" };
+    }
+    if (ev.type === GESTURE_EVENTS.SELECT || ev.type === GESTURE_EVENTS.HIGHLIGHT) {
+      const comp = lab.cycleFluidHighlight?.();
+      return { handled: Boolean(comp), detail: comp ? `fluid_${comp}` : "no_fluid_station" };
+    }
+    if (ev.type === GESTURE_EVENTS.PAUSE) { lab.pauseAllAnimations?.(); return { handled: true, detail: "pause_fluid" }; }
+    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE };
+  },
+});
+gestureManager.registerAdapter("hil", {
+  label: "Robótica HIL",
+  primaryDrag: "rotate",
+  supportsTimeline: true,
+  handleEvent(ev) {
+    if (ev.type === GESTURE_EVENTS.PAUSE) { lab.pauseAllAnimations?.(); return { handled: true, detail: "pause_hil" }; }
+    if (ev.type === GESTURE_EVENTS.ROTATE || ev.type === GESTURE_EVENTS.PAN) {
+      return { handled: Boolean(lab.nudgeActiveSlider?.(ev.dYaw ?? ev.dx)), detail: "hil_view" };
+    }
+    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.SELECT };
+  },
+});
+gestureManager.registerAdapter("astro", {
+  label: "Astronomía",
+  primaryDrag: "pan",
+  supportsTimeline: false,
+  handleEvent(ev) {
+    const al = lab.getAladinInstance?.();
+    if (!al) return { handled: false, reason: "aladin_not_mounted" };
+    if (ev.type === GESTURE_EVENTS.PAN && typeof al.getRaDec === "function" && typeof al.gotoRaDec === "function") {
+      const [ra, dec] = al.getRaDec();
+      const fov = typeof al.getFov === "function" ? (al.getFov()?.[0] || 10) : 10;
+      al.gotoRaDec(ra - (ev.dx || 0) * fov * 0.15, Math.max(-89, Math.min(89, dec + (ev.dy || 0) * fov * 0.15)));
+      return { handled: true, detail: "astro_pan" };
+    }
+    if (ev.type === GESTURE_EVENTS.ZOOM && typeof al.getFov === "function" && typeof al.setFov === "function") {
+      const curFov = al.getFov()?.[0] || 10;
+      al.setFov(Math.max(0.01, Math.min(180, curFov * (ev.factor || 1))));
+      return { handled: true, detail: "astro_zoom" };
+    }
+    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.SELECT };
+  },
+});
+gestureManager.registerAdapter("sim", {
+  label: "Simulaciones físicas",
+  primaryDrag: "timeline",
+  supportsTimeline: true,
+  handleEvent(ev) {
+    if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE || ev.type === GESTURE_EVENTS.PAN) {
+      return { handled: Boolean(lab.nudgeActiveSlider?.(ev.deltaNorm ?? ev.dx)), detail: "sim_slider" };
+    }
+    if (ev.type === GESTURE_EVENTS.PAUSE) { lab.pauseAllAnimations?.(); return { handled: true, detail: "sim_pause" }; }
+    return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.SELECT };
+  },
+});
+gestureManager.registerAdapter("holography", {
+  label: "Salida holográfica",
+  primaryDrag: "rotate",
+  supportsTimeline: true,
+  handleEvent(ev) {
+    if (window.__SERAPH_HOLOGRAM_SYNC__) {
+      window.__SERAPH_HOLOGRAM_SYNC__.forwardGesture?.(ev);
+      return { handled: true, detail: "hologram_sync" };
+    }
+    return { handled: false, reason: "hologram_sync_inactive" };
+  },
+});
+window.__SERAPH_GESTURE_MANAGER__ = gestureManager;
+if (typeof lab.attachGestureManager === "function") lab.attachGestureManager(gestureManager);
 
 cameraControl.onStateChange((cam) => {
   pushSensorStatus({
