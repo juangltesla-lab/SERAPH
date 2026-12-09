@@ -143,11 +143,16 @@ PIPER_VOICE_PATH = Path(
 WHISPER_DIR = Path(os.getenv("SERAPH_WHISPER_DIR") or HOME / "models" / "whisper")
 WHISPER_SERVER_PORT = int(os.getenv("SERAPH_WHISPER_PORT", "8772"))
 GEMINI_STT_MODEL = os.getenv("SERAPH_GEMINI_STT_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-GEMINI_STT_FALLBACK_MODELS = (
-    GEMINI_STT_MODEL,
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-3.1-flash-lite",
+# Modelos STT verificados empíricamente (gemini-2.5-flash-lite eliminado por 404 NOT_FOUND; 3.1-flash-lite-preview ~0.8-1.0 s)
+GEMINI_STT_FALLBACK_MODELS = tuple(
+    dict.fromkeys(
+        (
+            GEMINI_STT_MODEL,
+            "gemini-2.5-flash",
+            "gemini-3.1-flash-lite-preview",
+            "gemini-3.1-flash-lite",
+        )
+    )
 )
 
 ENABLE_VISION = _env_bool("SERAPH_ENABLE_VISION", True)

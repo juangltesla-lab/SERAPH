@@ -129,14 +129,18 @@ def classify_pedagogy(question: str, learning_memory: dict | None = None) -> Ped
         q,
     ))
     is_personal = bool(re.search(
-        r"\b(me\s+siento|estoy\s+cansad|tengo\s+miedo|mi\s+carrera|qu[eé]\s+me\s+aconsejas|c[oó]mo\s+ves\s+mi|mi\s+vida|motivaci[oó]n)\b",
+        r"\b(me\s+siento|estoy\s+(?:muy\s+)?(?:cansad|nervios|motivad|preocupad|content)|tengo\s+miedo|mi\s+carrera|"
+        r"qu[eé]\s+me\s+aconsejas|c[oó]mo\s+ves\s+(?:mi|eso)|c[oó]mo\s+(?:has\s+estado|te\s+sientes)|"
+        r"mi\s+vida|motivaci[oó]n|qu[eé]\s+tal\s+me\s+ve|nos\s+da\s+para\s+prepararlo|"
+        r"no\s+puedes?\s+meter\s+la\s+cucharada|me\s+lo\s+voy\s+a\s+llevar)\b",
         q,
     ))
     is_casual = bool(re.fullmatch(
-        r"[\s¿¡]*(?:hola|hey|buenas|buenos\s+d[ií]as|buenas\s+tardes|buenas\s+noches|hello|hi|bonjour|salut|"
+        r"[\s¿¡]*(?:(?:hola|hey|buenas|oye)\s*,?\s*)?(?:seraph\s*,?\s*)?(?:amigo\s*,?\s*)?(?:hola|hey|buenas|buenos\s+d[ií]as|buenas\s+tardes|buenas\s+noches|hello|hi|bonjour|salut|"
         r"hallo|guten\s+(?:tag|morgen|abend)|ciao|buongiorno|ol[aá]|oi|tudo\s+bem|como\s+vai|wie\s+geht(?:'s|\s+es\s+dir)?|"
-        r"how\s+are\s+you|what's\s+up|c[oó]mo\s+est[aá]s|todo\s+bien|qu[eé]\s+tal|gracias|thank\s+you|thanks|"
-        r"merci|danke|grazie|obrigad[oa]|listo|perfecto|ok|vale|entendido|こんにちは|ありがとう)[\s!?.。！？]*",
+        r"how\s+are\s+you|how\s+have\s+you\s+been|what's\s+up|c[oó]mo\s+(?:est[aá]s|has\s+estado(?:\s+t[uú])?)|todo\s+bien|qu[eé]\s+(?:tal|m[aá]s)|"
+        r"gracias|thank\s+you|thanks|merci|danke|grazie|obrigad[oa]|listo|perfecto|ok|vale|entendido|こんにちは|ありがとう|"
+        r"(?:antes\s+de\s+eso[,\s]+)?(?:primero\s+que\s+todo[,\s]+)?quiero\s+saber\s+c[oó]mo\s+has\s+estado(?:\s+t[uú])?)[\s!?.。！？]*",
         q,
     ))
     is_code = bool(re.search(

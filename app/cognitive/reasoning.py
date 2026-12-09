@@ -25,27 +25,33 @@ class ReasoningEngine:
         include_tools_note: bool = False,
         temporal_context: str = "",
         capability_context: str = "",
+        fast_mode: bool = False,
+        conference_directive: str = "",
     ) -> str:
-        debate = detect_debate_or_claim(question)
+        debate = False if fast_mode else detect_debate_or_claim(question)
         p_cfg = self.profile.read_personality_config() if (self.profile and hasattr(self.profile, "read_personality_config")) else None
         prompt = build_persona_prompt(
             level=plan.level,
             debate_mode=debate,
             depth_note=plan.epistemic_note,
             plan=plan,
-            include_tools_note=include_tools_note,
+            include_tools_note=(include_tools_note and not fast_mode),
             personality_config=p_cfg,
             temporal_context=temporal_context,
-            capability_context=capability_context,
+            capability_context="" if fast_mode else capability_context,
+            fast_mode=fast_mode,
         )
-        obs = education_manager.observe_interaction(question, topic=plan.discipline)
-        edu_directives = education_manager.build_prompt_directives(
-            question, observation_signal=obs.get("signal", "neutral")
-        )
-        if edu_directives:
-            prompt += "\n" + edu_directives
-        if plan.discipline and plan.discipline not in {"general", "Ciencia e ingeniería"} and plan.needs_cards:
-            prompt += f"\nDisciplina principal: {plan.discipline}."
+        if conference_directive:
+            prompt += "\n" + conference_directive
+        if not fast_mode:
+            obs = education_manager.observe_interaction(question, topic=plan.discipline)
+            edu_directives = education_manager.build_prompt_directives(
+                question, observation_signal=obs.get("signal", "neutral")
+            )
+            if edu_directives:
+                prompt += "\n" + edu_directives
+            if plan.discipline and plan.discipline not in {"general", "Ciencia e ingeniería"} and plan.needs_cards:
+                prompt += f"\nDisciplina principal: {plan.discipline}."
         return prompt
 
     async def stream_events(
@@ -62,6 +68,7 @@ class ReasoningEngine:
         temporal_context: str = "",
         capability_context: str = "",
         fast_mode: bool = False,
+        conference_directive: str = "",
     ) -> AsyncIterator[StreamChunk]:
         system_prompt = self.build_system_prompt(
             question,
@@ -69,6 +76,8 @@ class ReasoningEngine:
             include_tools_note=bool(tool_declarations),
             temporal_context=temporal_context,
             capability_context=capability_context,
+            fast_mode=fast_mode,
+            conference_directive=conference_directive,
         )
         # Si es un proveedor mock de prueba unitaria (sin atributo .http real), usar su text_stream directamente
         if not hasattr(self.providers, "http"):

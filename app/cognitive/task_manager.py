@@ -44,18 +44,19 @@ PHI_GRAVITY_RIGOR_DIRECTIVE = (
 )
 
 _PHI_GRAVITY_RE = re.compile(
-    r"\b(campo\s+(?:phi|fi|\u03c6|\u03d5)|gravit[oó]n|gravedad\s+cu[aá]ntica|espacio\s+de\s+hilbert.*gravit|"
-    r"gravit.*espacio\s+de\s+hilbert|curvatura.*campo\s+escalar|l[ií]mite\s+newtoniano|mec[aá]nica\s+newtoniana)\b",
+    r"\b(campo\s+(?:phi|fi|fila|f[ií]|\u03c6|\u03d5)|gravit[oó]n|gravedad\s+cu[aá]ntica|espacio\s+de\s+hilbert.*gravit|"
+    r"gravit.*espacio\s+de\s+hilbert|curvatura.*campo\s+escalar|l[ií]mite\s+newtoniano|mec[aá]nica\s+newtoniana|"
+    r"modelo\s+newtoniano\s+de\s+n[\s-]+cuerpos)\b",
     re.I,
 )
 
 _COMPOUND_SCIENTIFIC_SIGNALS = (
-    ("formulation", re.compile(r"\b(hamiltoniano|lagrangiano|acci[oó]n|formula(?:r|ci[oó]n)?|ecuaci[oó]n\s+de\s+movimiento|deriv\w*|deduc\w*|linealiz\w*)\b", re.I)),
+    ("formulation", re.compile(r"\b(hamiltoniano|formulaci[oó]n\s+hamiltoniana|lagrangiano|acci[oó]n|formula(?:r|ci[oó]n)?|ecuaci[oó]n\s+de\s+movimiento|deriv\w*|deduc\w*|linealiz\w*)\b", re.I)),
     ("hilbert", re.compile(r"\b(espacio\s+de\s+hilbert|fock|cuantiz\w*|operadores|conmutador|estados\s+cu[aá]nticos)\b", re.I)),
-    ("simulation", re.compile(r"\b(simulaci[oó]n|simula\w*|modelo\s+num[eé]rico|runge[\s-]*kutta|rk4|integra\w*\s+num[eé]ric\w*)\b", re.I)),
-    ("plot", re.compile(r"\b(gr[aá]fic\w*|representa(?:ci[oó]n)?\s+(?:gr[aá]fica|visual)|visualiz\w*|dibuja|traza|perturbaciones)\b", re.I)),
-    ("newtonian", re.compile(r"\b(l[ií]mite\s+newtoniano|mec[aá]nica\s+newtoniana|compatib\w*\s+con\s+(?:la\s+)?(?:mec[aá]nica\s+)?newton|ley\s+de\s+newton|gravitacional)\b", re.I)),
-    ("multi_explicit", re.compile(r"\b(varias\s+cosas\s+en\s+una|primero.*(?:segundo|luego|despu[eé]s)|la\s+primera.*la\s+segunda|y\s+adem[aá]s.*(?:simula|grafica|calcula))\b", re.I)),
+    ("simulation", re.compile(r"\b(simulaci[oó]n(?:\s+3d|\s+tridimensional)?|simula\w*|modelo\s+num[eé]rico|runge[\s-]*kutta|rk4|integra\w*\s+num[eé]ric\w*|n[\s-]+cuerpos|tres\s+cuerpos|contrasta\w*.*(?:newton|cuerpos|modelo))\b", re.I)),
+    ("plot", re.compile(r"\b(gr[aá]fic\w*|representa(?:ci[oó]n)?\s+(?:gr[aá]fica|visual)|visualiz\w*|dibuja|traza|perturbaciones|3d|tridimensional)\b", re.I)),
+    ("newtonian", re.compile(r"\b(l[ií]mite\s+newtoniano|mec[aá]nica\s+newtoniana|modelo\s+newtoniano|compatib\w*\s+con\s+(?:la\s+)?(?:mec[aá]nica\s+)?newton|ley\s+de\s+newton|contrasta\w*)\b", re.I)),
+    ("multi_explicit", re.compile(r"\b(varias\s+cosas\s+en\s+una|primero.*(?:segundo|luego|despu[eé]s)|la\s+primera.*la\s+segunda|y\s+(?:adem[aá]s\s+)?(?:formula|simul|grafic|calcul|hamiltonian|lagrangian))\b", re.I)),
 )
 
 
@@ -64,14 +65,29 @@ def is_phi_gravity_request(text: str) -> bool:
 
 
 def is_complex_multitask_request(text: str) -> bool:
-    """Detecta si una solicitud requiere descomposición persistente en múltiples subtareas reales."""
+    """Detecta si una solicitud requiere descomposición persistente con Registro de Requisitos verificables."""
     q = str(text or "").strip()
-    if len(q) < 28:
+    if len(q) < 24:
+        return False
+    # Ignorar encuadres puramente conversacionales / emocionales ("estoy nervioso por exponer...")
+    if re.search(
+        r"\b(me\s+siento\s+(?:muy\s+)?(?:nervios|motivad)|estoy\s+(?:muy\s+)?nervios|c[oó]mo\s+ves\s+eso|"
+        r"c[oó]mo\s+te\s+sientes|no\s+puedes?\s+meter\s+la\s+cucharada|no\s+la\s+pueden\s+derrumbar)\b",
+        q,
+        re.I,
+    ) and not re.search(r"\b(simul\w*|formul\w*\s+el\s+hamiltoniano|deriv\w*|contrasta\w*.*newton|ejecuta\w*)\b", q, re.I):
         return False
     hits = [name for name, rx in _COMPOUND_SCIENTIFIC_SIGNALS if rx.search(q)]
     if "multi_explicit" in hits and len(hits) >= 2:
         return True
-    # Combinación de formulación/teoría + simulación o gráfica o límite newtoniano
+    # Contraste directo del campo Phi con modelo newtoniano de N cuerpos (Prueba 7)
+    if is_phi_gravity_request(q) and any(k in hits for k in ("simulation", "newtonian")) and re.search(
+        r"\b(contrasta\w*|compara\w*|simul\w*|modelo\s+newtoniano|n[\s-]+cuerpos|tres\s+cuerpos|hamiltoniano)\b",
+        q,
+        re.I,
+    ):
+        return True
+    # Combinación de formulación/teoría + simulación o gráfica (p. ej. Prueba 9: simulación 3D + Hamiltoniano)
     has_theory = any(k in hits for k in ("formulation", "hilbert", "newtonian"))
     has_exec = any(k in hits for k in ("simulation", "plot"))
     if has_theory and has_exec:
@@ -102,6 +118,107 @@ def build_early_acknowledgment(text: str, *, lang: str = "es", has_simulation: b
     if has_simulation:
         return "Entendido, Juan. Establezco primero el modelo matemático y ejecuto la simulación en el laboratorio para mostrarte resultados verificados."
     return "De acuerdo, Juan. Voy a analizar las consecuencias matemáticas paso a paso con verificación simbólica."
+
+
+@dataclass
+class RequirementRecord:
+    """Registro explícito de requisito por solicitud (Sección 6).
+
+    Impide declarar COMPLETED una tarea si existe cualquier requisito pedido por el usuario
+    (ej. simulación 3D Y formulación hamiltoniana) sin resultado y evidencia verificable.
+    """
+
+    req_id: str
+    kind: str  # hamiltonian | hilbert | simulation | lab_visible | newtonian_limit | synthesis
+    description: str
+    dependencies: list[str] = field(default_factory=list)
+    status: str = "PENDING"  # PENDING | RUNNING | VERIFIED | FAILED | UNAVAILABLE
+    result: str = ""
+    execution_evidence: dict[str, Any] = field(default_factory=dict)
+    error: str = ""
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def extract_request_requirements(request_text: str) -> list[RequirementRecord]:
+    """Extrae explícitamente cada requisito independiente de una solicitud científica compuesta."""
+    ql = str(request_text or "").lower()
+    reqs: list[RequirementRecord] = []
+    idx = 0
+
+    def _next_id(tag: str) -> str:
+        nonlocal idx
+        idx += 1
+        return f"REQ-{idx}-{tag}"
+
+    wants_ham = bool(re.search(r"\b(hamiltoniano|formulaci[oó]n\s+hamiltoniana|lagrangiano|acci[oó]n|deriva\w*\s+el\s+hamiltoniano)\b", ql))
+    wants_hilbert = bool(re.search(r"\b(espacio\s+de\s+hilbert|fock|cuantiz\w*|operadores\s+cu[aá]nticos)\b", ql))
+    wants_3d = bool(re.search(r"\b(3d|tridimensional|en\s+tres\s+dimensiones)\b", ql))
+    wants_sim = bool(re.search(r"\b(simul\w*|num[eé]ric\w*|runge|rk4|tres\s+cuerpos|n[\s-]+cuerpos|perturbaci[oó]n|contrasta\w*.*(?:newton|cuerpos|modelo))\b", ql))
+    wants_newton = bool(re.search(r"\b(newton\w*|l[ií]mite\s+cl[aá]sico|compatib\w*|contrasta\w*)\b", ql)) or is_phi_gravity_request(ql)
+
+    ham_id = ""
+    if wants_ham:
+        ham_id = _next_id("HAM")
+        reqs.append(
+            RequirementRecord(
+                req_id=ham_id,
+                kind="hamiltonian",
+                description="Formulación matemática explícita del Lagrangiano y Hamiltoniano con grados de libertad y variables canónicas",
+            )
+        )
+    if wants_hilbert:
+        reqs.append(
+            RequirementRecord(
+                req_id=_next_id("HILBERT"),
+                kind="hilbert",
+                description="Análisis riguroso del espacio de estados / espacio de Hilbert y límites de espacio de Fock",
+                dependencies=[ham_id] if ham_id else [],
+            )
+        )
+    sim_id = ""
+    if wants_sim:
+        sim_id = _next_id("SIM3D" if wants_3d else "SIM")
+        reqs.append(
+            RequirementRecord(
+                req_id=sim_id,
+                kind="simulation",
+                description=(
+                    "Ejecución numérica verificada + representación 3D/interactiva en el laboratorio"
+                    if wants_3d
+                    else "Ejecución numérica verificada de la simulación física solicitada"
+                ),
+                dependencies=[ham_id] if ham_id else [],
+                execution_evidence={"requested_3d": wants_3d},
+            )
+        )
+        reqs.append(
+            RequirementRecord(
+                req_id=_next_id("LAB"),
+                kind="lab_visible",
+                description="Apertura automática del laboratorio y confirmación real de visibilidad en pantalla",
+                dependencies=[sim_id],
+            )
+        )
+    if wants_newton:
+        reqs.append(
+            RequirementRecord(
+                req_id=_next_id("NEWTON"),
+                kind="newtonian_limit",
+                description="Análisis y contraste explícito del límite newtoniano con supuestos y limitaciones",
+                dependencies=[d for d in (ham_id, sim_id) if d],
+            )
+        )
+    if not reqs:
+        reqs.append(
+            RequirementRecord(
+                req_id=_next_id("SYNTH"),
+                kind="synthesis",
+                description="Desarrollo científico riguroso con resultados verificados y limitaciones",
+            )
+        )
+    return reqs
 
 
 @dataclass
@@ -140,6 +257,7 @@ class CognitiveTask:
     objective: str
     language: str = "es"
     subtasks: list[SubtaskNode] = field(default_factory=list)
+    requirements: list[RequirementRecord] = field(default_factory=list)
     tools_required: list[str] = field(default_factory=list)
     tools_executed: list[str] = field(default_factory=list)
     state: str = "PENDING"  # PENDING | RUNNING | PAUSED | VERIFYING | COMPLETED | FAILED | CANCELLED
@@ -148,11 +266,50 @@ class CognitiveTask:
     errors: list[str] = field(default_factory=list)
     added_conditions: list[str] = field(default_factory=list)
     cancellation_policy: str = "explicit_only"
+    strict_requirements: bool = False
     resume_checkpoint: str = ""
     created_mono: float = field(default_factory=time.monotonic)
     updated_mono: float = field(default_factory=time.monotonic)
     created_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
+
+    def get_requirement(self, kind: str) -> RequirementRecord | None:
+        return next((r for r in self.requirements if r.kind == kind), None)
+
+    def mark_requirement(
+        self,
+        kind: str,
+        *,
+        status: str,
+        result: str = "",
+        evidence: dict[str, Any] | None = None,
+        error: str = "",
+    ) -> RequirementRecord | None:
+        req = self.get_requirement(kind)
+        if req is None:
+            return None
+        req.status = status
+        if result:
+            req.result = result[:400]
+        if evidence:
+            req.execution_evidence.update(evidence)
+        if error:
+            req.error = error[:240]
+        return req
+
+    def pending_requirements(self) -> list[RequirementRecord]:
+        return [r for r in self.requirements if r.status in {"PENDING", "RUNNING"}]
+
+    def all_requirements_resolved(self) -> bool:
+        """True solo si NINGÚN requisito quedó pendiente o sin evidencia de resolución."""
+        if not self.requirements:
+            return True
+        for r in self.requirements:
+            if r.status in {"PENDING", "RUNNING"}:
+                return False
+            if r.status == "VERIFIED" and not r.execution_evidence:
+                return False
+        return True
 
     def elapsed_s(self) -> float:
         end_m = self.updated_mono if self.state in {"COMPLETED", "FAILED", "CANCELLED"} else time.monotonic()
@@ -162,6 +319,8 @@ class CognitiveTask:
         completed = sum(1 for st in self.subtasks if st.status == "COMPLETED")
         pending = sum(1 for st in self.subtasks if st.status in {"PENDING", "RUNNING", "VERIFYING", "PAUSED"})
         failed = sum(1 for st in self.subtasks if st.status == "FAILED")
+        req_verified = sum(1 for r in self.requirements if r.status == "VERIFIED")
+        req_pending = sum(1 for r in self.requirements if r.status in {"PENDING", "RUNNING"})
         return {
             "task_id": self.task_id,
             "original_request": self.original_request,
@@ -170,6 +329,10 @@ class CognitiveTask:
             "language": self.language,
             "state": self.state,
             "subtasks": [st.to_public_dict() for st in self.subtasks],
+            "requirements": [r.to_public_dict() for r in self.requirements],
+            "requirements_verified_count": req_verified,
+            "requirements_pending_count": req_pending,
+            "requirements_total": len(self.requirements),
             "completed_count": completed,
             "pending_count": pending,
             "failed_count": failed,
@@ -201,11 +364,12 @@ def decompose_complex_request(
     tools_req: list[str] = []
 
     is_phi = is_phi_gravity_request(q)
-    wants_ham = bool(re.search(r"\b(hamiltoniano|lagrangiano|acci[oó]n|formula)\b", ql))
+    wants_ham = bool(re.search(r"\b(hamiltoniano|formulaci[oó]n\s+hamiltoniana|lagrangiano|acci[oó]n|formula)\b", ql))
     wants_hilbert = bool(re.search(r"\b(hilbert|fock|cuantiz|conmutador|espacio\s+de\s+estados)\b", ql))
-    wants_sim = bool(re.search(r"\b(simul\w*|num[eé]ric\w*|runge|rk4|tres\s+cuerpos|perturbaci[oó]n)\b", ql))
-    wants_plot = bool(re.search(r"\b(gr[aá]fic\w*|representa\w*|visualiz\w*|dibuja|traza|laboratorio)\b", ql)) or wants_sim
-    wants_newton = bool(re.search(r"\b(newton\w*|l[ií]mite\s+cl[aá]sico|compatib\w*)\b", ql)) or is_phi
+    wants_sim = bool(re.search(r"\b(simul\w*|num[eé]ric\w*|runge|rk4|tres\s+cuerpos|n[\s-]+cuerpos|perturbaci[oó]n|contrasta\w*.*(?:newton|cuerpos|modelo))\b", ql))
+    wants_plot = bool(re.search(r"\b(gr[aá]fic\w*|representa\w*|visualiz\w*|dibuja|traza|laboratorio|3d|tridimensional)\b", ql)) or wants_sim
+    wants_newton = bool(re.search(r"\b(newton\w*|l[ií]mite\s+cl[aá]sico|compatib\w*|contrasta\w*)\b", ql)) or is_phi
+    requirements = extract_request_requirements(q)
 
     def _add(sid: str, title: str, kind: str, deps: list[str], tool: str = ""):
         subtasks.append(
@@ -264,6 +428,7 @@ def decompose_complex_request(
         objective=q[:160],
         language=language,
         subtasks=subtasks,
+        requirements=requirements,
         tools_required=tools_req,
         state="PENDING",
     )
@@ -532,6 +697,26 @@ class CognitiveTaskManager:
                                 if node.partial_result:
                                     task.partial_results.append(node.partial_result)
                                 task.verified_results[node.subtask_id] = res
+                            # En ejecutores sin strict_requirements (p. ej. mocks simples), sincronizar requisitos por subtarea
+                            if not task.strict_requirements:
+                                _sub_to_req = {
+                                    "st_sim_exec": "simulation",
+                                    "st_viz_verify": "lab_visible",
+                                    "st_hamiltonian": "hamiltonian",
+                                    "st_hilbert": "hilbert",
+                                    "st_newton": "newtonian_limit",
+                                    "st_report": "synthesis",
+                                }
+                                rk = _sub_to_req.get(node.subtask_id)
+                                if rk:
+                                    req_item = task.get_requirement(rk)
+                                    if req_item is not None and req_item.status in {"PENDING", "RUNNING"}:
+                                        task.mark_requirement(
+                                            rk,
+                                            status="VERIFIED",
+                                            result=node.partial_result or f"Completado ({node.subtask_id})",
+                                            evidence={"subtask_id": node.subtask_id, "tool": node.tool_name or "subtask"},
+                                        )
                     except asyncio.CancelledError:
                         node.status = "CANCELLED"
                         task.state = "CANCELLED"
@@ -546,11 +731,21 @@ class CognitiveTaskManager:
                         task.resume_checkpoint = node.subtask_id
                     await self._emit(task)
 
-                # Estado final basado en subtareas REALES verificadas (nunca solo por texto del LLM)
+                # Estado final basado en subtareas REALES y Registro de Requisitos (Sección 6):
+                # JAMÁS declarar COMPLETED si quedan requisitos pendientes sin evidencia verificable.
                 if task.state != "CANCELLED":
-                    any_failed = any(s.status == "FAILED" for s in task.subtasks)
-                    all_done = all(s.status == "COMPLETED" for s in task.subtasks)
-                    if all_done:
+                    any_failed = any(s.status == "FAILED" for s in task.subtasks) or any(
+                        r.status == "FAILED" for r in task.requirements
+                    )
+                    unmet_reqs = task.pending_requirements()
+                    if unmet_reqs:
+                        for ur in unmet_reqs:
+                            ur.status = "FAILED"
+                            ur.error = ur.error or "Requisito pendiente sin evidencia de ejecución al cerrar la tarea"
+                            task.errors.append(f"Requisito incumplido ({ur.req_id}): {ur.description}")
+                        any_failed = True
+                    all_done = all(s.status == "COMPLETED" for s in task.subtasks) and task.all_requirements_resolved()
+                    if all_done and not any_failed:
                         task.state = "COMPLETED"
                         task.finished_at = time.time()
                     elif any_failed:
@@ -589,6 +784,10 @@ class CognitiveTaskManager:
                 st.status = "PENDING"
                 st.error = ""
                 reset_ids.append(st.subtask_id)
+        for req in task.requirements:
+            if req.status == "FAILED":
+                req.status = "PENDING"
+                req.error = ""
         if not reset_ids:
             return {"ok": False, "error": "No hay subtareas fallidas para reintentar."}
         task.state = "PENDING"

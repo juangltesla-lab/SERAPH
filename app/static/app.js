@@ -925,7 +925,22 @@ function renderTasksPanel(tasksSnap) {
 
     const ul = document.createElement("ul");
     ul.className = "task-sublist";
-    const iconMap = { COMPLETED: "✓", RUNNING: "▸", VERIFYING: "◎", PAUSED: "⏸", FAILED: "✕", CANCELLED: "−", PENDING: "○" };
+    const iconMap = { COMPLETED: "✓", VERIFIED: "✓", RUNNING: "▸", VERIFYING: "◎", PAUSED: "⏸", FAILED: "✕", UNAVAILABLE: "!", CANCELLED: "−", PENDING: "○" };
+    if (Array.isArray(t.requirements) && t.requirements.length) {
+      const reqWrap = document.createElement("div");
+      reqWrap.className = "task-req-list";
+      for (const r of t.requirements) {
+        const chip = document.createElement("span");
+        chip.className = "task-req-chip";
+        chip.dataset.status = r.status || "PENDING";
+        chip.title = r.error || r.result || r.description || "";
+        chip.textContent = `${iconMap[r.status] || "○"} ${r.req_id}`;
+        reqWrap.append(chip);
+      }
+      card.append(top, meta, reqWrap, ul);
+    } else {
+      card.append(top, meta, ul);
+    }
     for (const st of (t.subtasks || [])) {
       const li = document.createElement("li");
       li.className = "task-subitem";
@@ -933,8 +948,6 @@ function renderTasksPanel(tasksSnap) {
       li.textContent = `${iconMap[st.status] || "○"} ${st.title}${st.error ? ` — ${st.error}` : ""}`;
       ul.append(li);
     }
-
-    card.append(top, meta, ul);
 
     if (t.errors?.length) {
       const errBox = document.createElement("div");
@@ -986,6 +999,79 @@ el("tasks-panel-close")?.addEventListener("click", () => {
   el("pill-tasks")?.setAttribute("aria-expanded", "false");
 });
 
+let conferenceState = { enabled: false, silent_work: false, ptt_active: false, unseen_results_count: 0 };
+function renderConferenceState(conf) {
+  if (conf && typeof conf === "object") {
+    conferenceState = { ...conferenceState, ...conf };
+  }
+  const on = Boolean(conferenceState.enabled);
+  const silent = Boolean(conferenceState.silent_work);
+  const ptt = Boolean(conferenceState.ptt_active);
+  document.body.dataset.conference = on ? "true" : "false";
+  const pill = el("pill-conference");
+  const pillTxt = el("pill-conference-text");
+  if (pill && pillTxt) {
+    pill.dataset.status = on ? (silent ? "piper" : "gemini") : "off";
+    pill.setAttribute("aria-pressed", String(on));
+    pillTxt.textContent = on ? (silent ? "Conferencia · Silencio" : "Conferencia · ACTIVA") : "Conferencia";
+  }
+  const bar = el("conference-bar");
+  if (bar) bar.hidden = !on;
+  const stEl = el("conf-status-text");
+  if (stEl) {
+    const notesN = Number(conferenceState.passive_notes_count || 0);
+    stEl.textContent = ptt
+      ? "CONFERENCE · Push-to-Talk activo (escuchando orden directa)"
+      : silent
+        ? `CONFERENCE · Trabajo silencioso (${notesN} notas de sala · di «SERAPH, intervén»)`
+        : `CONFERENCE · Escucha pasiva (${notesN} notas de sala · di «SERAPH, intervén»)`;
+  }
+  el("btn-conf-ptt")?.setAttribute("aria-pressed", String(ptt));
+  el("btn-conf-silent")?.setAttribute("aria-pressed", String(silent));
+  const badge = el("conf-ready-badge");
+  if (badge) {
+    const unseen = Number(conferenceState.unseen_results_count || 0);
+    badge.hidden = unseen <= 0;
+    badge.textContent = unseen === 1 ? "1 resultado listo" : `${unseen} resultados listos`;
+  }
+}
+
+el("pill-conference")?.addEventListener("click", () => {
+  const next = !conferenceState.enabled;
+  renderConferenceState({ enabled: next, silent_work: next ? conferenceState.silent_work : false, ptt_active: false });
+  sendSubsystemMsg({ type: "set_conference_mode", enabled: next, silent_work: conferenceState.silent_work });
+});
+el("btn-conf-silent")?.addEventListener("click", () => {
+  const next = !conferenceState.silent_work;
+  renderConferenceState({ silent_work: next });
+  sendSubsystemMsg({ type: "set_conference_mode", enabled: conferenceState.enabled, silent_work: next });
+});
+el("btn-conf-ptt")?.addEventListener("click", () => {
+  const next = !conferenceState.ptt_active;
+  renderConferenceState({ ptt_active: next });
+  sendSubsystemMsg({ type: "conference_ptt", active: next });
+});
+el("btn-conf-stop")?.addEventListener("click", () => {
+  silence();
+  sendSubsystemMsg({ type: "stop_speech_only" });
+});
+el("conf-ready-badge")?.addEventListener("click", () => {
+  const panel = el("seraph-tasks-panel");
+  if (panel) {
+    panel.hidden = false;
+    el("pill-tasks")?.setAttribute("aria-expanded", "true");
+    renderTasksPanel();
+  }
+  renderConferenceState({ unseen_results_count: 0 });
+  sendSubsystemMsg({ type: "conference_ack_results" });
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && conferenceState.enabled) {
+    silence();
+    sendSubsystemMsg({ type: "stop_speech_only" });
+  }
+});
+
 let dictationModeOn = false;
 el("btn-dictation-toggle")?.addEventListener("click", () => {
   dictationModeOn = !dictationModeOn;
@@ -1027,6 +1113,10 @@ async function handleUiCommand(cmd) {
   let ackOk = true;
   let ackDetail = action || "";
   try {
+  if (action === "conference_mode" && cmd.conference) {
+    renderConferenceState(cmd.conference);
+    return;
+  }
   if (action === "stop_speech_only") {
     silence();
     renderSubsystemBadges({ ..._latestSubsystems, audio_output: "IDLE" });
@@ -1576,6 +1666,11 @@ function connect() {
     if (m.type === "subsystem_state") {
       if (m.subsystems) renderSubsystemBadges(m.subsystems);
       if (m.tasks) renderTasksPanel(m.tasks);
+      if (m.conference) renderConferenceState(m.conference);
+      return;
+    }
+    if (m.type === "conference_status" || m.type === "conference_result_ready") {
+      if (m.conference) renderConferenceState(m.conference);
       return;
     }
     if (m.type === "task_update" || m.type === "task_action_result") {

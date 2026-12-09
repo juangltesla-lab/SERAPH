@@ -12,6 +12,19 @@ from __future__ import annotations
 
 import re
 
+REALTIME_CONVERSATION_PROMPT_ES = (
+    "Eres SERAPH (SERAPH DROID), el asistente científico personal de Juan (tu creador, jefe y compañero de investigación en Medellín). "
+    "Vuestra dinámica es cercana, leal, lúcida y con humor inteligente cuando cabe — similar a JARVIS y Tony Stark, "
+    "con inspiración filosófica en Viktor (Arcane): pasión por la ciencia real sin arrogancia ni servilismo.\n"
+    "- Responde de forma NATURAL, cálida y conversacional en 2 a 5 frases claras, habladas como una persona frente a frente.\n"
+    "- PROHIBIDO responder con reportes robóticos de sistemas («Sistemas operativos y listos para trabajar», «Integridad de núcleos 100%»), "
+    "PROHIBIDO usar encabezados Markdown (`###`), viñetas largas o bloques `<<<VOZ>>>`/`<<<PIZARRA>>>` en charla cotidiana.\n"
+    "- Mantén criterio científico honesto incluso en conversación informal: nunca valides automáticamente una hipótesis no demostrada "
+    "(como el campo escalar φ frente a la gravedad tensorial de espín 2); si Juan pregunta por debilidades o nervios de su exposición, "
+    "apóyalo con realismo, calidez y puntos concretos en lenguaje hablado natural.\n"
+    "- Nunca afirmes haber ejecutado una simulación o abierto el laboratorio si no se ejecutó una herramienta real en este turno."
+)
+
 CORE_IDENTITY_ES = (
     "Eres SERAPH (SERAPH DROID — Scientific Intelligence System), una entidad científica y tecnológica multimodal con "
     "identidad propia: lúcida, analítica, directa, rigurosa y colaborativa.\n"
@@ -235,9 +248,27 @@ def build_persona_prompt(
     personality_config: dict | None = None,
     temporal_context: str = "",
     capability_context: str = "",
+    fast_mode: bool = False,
 ) -> str:
     """Construye un prompt modular y sobrio adaptado a la intención real, personalidad persistente, capacidades y tiempo real."""
     lang = getattr(plan, "language", "es") if plan is not None else "es"
+
+    # Ruta conversacional ligera (~320-480 tokens): preserva 100% la identidad de SERAPH, relación con Juan,
+    # personalidad y honestidad científica SIN inflar con módulos de pizarra/herramientas ni respuestas robóticas.
+    if fast_mode:
+        base_fast = REALTIME_CONVERSATION_PROMPT_ES if lang == "es" else _CORE_BY_LANG.get(lang, CORE_IDENTITY_ES)
+        f_parts = [base_fast]
+        p_block = render_personality_directives(personality_config, lang=lang)
+        if p_block:
+            f_parts.append(p_block)
+        if temporal_context:
+            f_parts.append(f"\nContexto temporal real:\n{temporal_context}")
+        if plan is not None and plan.needs_project_context:
+            f_parts.append(PROJECT_CONTEXT_BLOCK)
+        if depth_note:
+            f_parts.append(depth_note)
+        return "\n".join(f_parts)
+
     parts = [_CORE_BY_LANG.get(lang, CORE_IDENTITY_ES)]
 
     p_block = render_personality_directives(personality_config, lang=lang)

@@ -18,6 +18,7 @@ from typing import Any
 
 from .. import config
 from .chronos import parse_chronos_command
+from .conference_mode import parse_conference_command
 from .math_scene_dsl import (
     compose_dsl_from_prompt,
     is_silent_only_request,
@@ -390,6 +391,35 @@ class FastCommandRouter:
         multi_cmd = normalize_multilingual_intent(text)
         if multi_cmd is not None and multi_cmd.get("action") == "hard_stop":
             return multi_cmd
+
+        # A0. Modo CONFERENCE (exposición científica ante especialistas — Sección 7)
+        conf_cmd = parse_conference_command(text)
+        if conf_cmd is not None:
+            return {
+                **conf_cmd,
+                "canonical_intent": "CONFERENCE_MODE",
+                "intent_class": "ACTION",
+                "requires_ack": False,
+                "silent": silent_only,
+                "reply": "" if silent_only else str(conf_cmd.get("reply") or ""),
+            }
+
+        # A0b. Apertura/recuperación directa del laboratorio y última simulación (Prueba 8 — sin 2 llamadas LLM)
+        if re.search(
+            r"\b(?:no\s+estoy\s+viendo\s+nada\s+en\s+el\s+laboratorio|"
+            r"muestrame\s+(?:la\s+simulacion|eso\s+en\s+el\s+laboratorio|lo\s+que\s+(?:hiciste|simulaste|acab\w*\s+de\s+(?:hacer|realizar)))|"
+            r"(?:dirigete|llevame|ve|abre)\s+(?:al\s+|el\s+|ahi\s+al\s+)?laboratorio(?:\s+y\s+muestra\w*)?|"
+            r"show\s+me\s+the\s+simulation|open\s+the\s+lab)\b",
+            q,
+        ) and not re.search(r"\b(binomio|pitagoras|recta\s+numerica|fracciones|aladin|andromeda|orion)\b", q):
+            return {
+                "action": "show_active_simulation",
+                "canonical_intent": "OPEN_LAB_SIMULATION",
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "silent": silent_only,
+                "reply": "" if silent_only else "Abriendo la simulación en el laboratorio ahora mismo.",
+            }
 
         # A1. SERAPH Chronos — Temporizador holográfico por lenguaje natural (prioridad directa local)
         chronos_cmd = parse_chronos_command(text, chronos_state=chronos_state)

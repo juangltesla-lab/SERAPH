@@ -1575,3 +1575,36 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
 .dictation-finish-btn{padding:.22rem .6rem;border-radius:999px;background:#1a4b49;border:1px solid #4df3e3;color:#e6fffd;font:.72rem var(--mono);cursor:pointer;white-space:nowrap}
 .dictation-toggle-btn{min-height:36px;padding:.35rem .58rem;border-radius:9px;background:#10222b;border:1px solid #2b454f;color:#9cc2c8;font:.72rem var(--mono);cursor:pointer;white-space:nowrap}
 .dictation-toggle-btn[aria-pressed="true"]{background:rgba(77,243,227,.18);border-color:#4df3e3;color:#e4fffe}
+
+/* Modo CONFERENCE discreto (Sección 7: cero efectos distractores en sala científica) */
+.conference-bar{
+  display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.45rem;
+  padding:.36rem .62rem;margin-bottom:.34rem;border-radius:10px;
+  background:rgba(8,22,30,.92);border:1px solid rgba(244,196,107,.38);
+  font-size:.76rem;color:#e4eceb;
+}
+.conference-bar[hidden]{display:none!important}
+.conf-status-text{font:.72rem var(--mono);color:#e7cf9a;letter-spacing:.02em}
+.conf-controls{display:flex;flex-wrap:wrap;align-items:center;gap:.3rem}
+.conf-pill-btn{
+  padding:.22rem .58rem;border-radius:999px;background:#0e212b;border:1px solid #2b4854;
+  color:#d3e7e6;font:.70rem var(--mono);cursor:pointer;transition:background .15s ease,border-color .15s ease;
+}
+.conf-pill-btn[aria-pressed="true"]{background:rgba(77,243,227,.16);border-color:#4df3e3;color:#e8fffd}
+.conf-pill-btn.danger{border-color:rgba(248,113,113,.55);color:#fecaca}
+.conf-ready-badge{
+  padding:.22rem .58rem;border-radius:999px;background:rgba(52,211,153,.16);
+  border:1px solid rgba(52,211,153,.6);color:#a7f3d0;font:.70rem var(--mono);cursor:pointer;
+}
+.conf-ready-badge[hidden]{display:none!important}
+body[data-conference="true"] .system-toasts{opacity:.55}
+
+/* Registro explícito de requisitos por tarea (Sección 6) */
+.task-req-list{display:flex;flex-wrap:wrap;gap:.26rem;margin:.1rem 0}
+.task-req-chip{
+  font:.64rem var(--mono);padding:.12rem .42rem;border-radius:999px;
+  background:#0f2029;border:1px solid #294652;color:#a8c5cc;
+}
+.task-req-chip[data-status="VERIFIED"]{background:#123426;border-color:#2c7a56;color:#86efac}
+.task-req-chip[data-status="FAILED"]{background:#3b1818;border-color:#8a3030;color:#fca5a5}
+.task-req-chip[data-status="RUNNING"]{background:#332813;border-color:#a58034;color:#fde68a}

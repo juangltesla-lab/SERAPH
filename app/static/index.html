@@ -41,6 +41,9 @@
     <button id="pill-tasks" type="button" class="engine-pill" data-status="idle" aria-expanded="false" aria-controls="seraph-tasks-panel" title="Panel de tareas activas y subsistemas desacoplados">
       <i class="dot"></i><span id="pill-tasks-text">Tareas · 0</span>
     </button>
+    <button id="pill-conference" type="button" class="engine-pill" data-status="off" aria-pressed="false" title="Modo CONFERENCE: escucha pasiva en exposiciones científicas (solo interviene si lo llamas o pulsas PTT)">
+      <i class="dot"></i><span id="pill-conference-text">Conferencia</span>
+    </button>
     <output id="state" data-state="reposo" aria-live="polite">Reposo</output>
     <button id="core-info-btn" type="button" class="icon-pill" aria-expanded="false" aria-controls="core-popover" title="Subsistemas de los 9 anillos">◎ 9</button>
     <div class="connection" title="Estado del servidor"><i id="led"></i><span id="connection">Conectando</span></div>
@@ -94,6 +97,15 @@
     <p id="subtitle-bar" class="subtitle-bar" aria-live="polite" hidden></p>
     <small id="mic-status" class="mic-status" role="status"></small>
     <div id="composer-wrap" class="composer-wrap">
+      <div id="conference-bar" class="conference-bar" hidden role="region" aria-label="Modo conferencia científica">
+        <span id="conf-status-text" class="conf-status-text">CONFERENCE · Escucha pasiva (di «SERAPH, intervén» o usa PTT)</span>
+        <div class="conf-controls">
+          <button id="btn-conf-ptt" type="button" class="conf-pill-btn" aria-pressed="false" title="Activa intervención directa para SERAPH">Hablar a SERAPH (PTT)</button>
+          <button id="btn-conf-silent" type="button" class="conf-pill-btn" aria-pressed="false" title="Trabajar y mostrar resultados sin reproducir voz">Silencio</button>
+          <button id="btn-conf-stop" type="button" class="conf-pill-btn danger" title="Detener voz inmediatamente (Esc)">Silenciar ya</button>
+          <button id="conf-ready-badge" type="button" class="conf-ready-badge" hidden title="Hay resultados preparados en segundo plano">Resultados listos</button>
+        </div>
+      </div>
       <div id="dictation-bar" class="dictation-bar" hidden>
         <span id="dictation-preview" class="dictation-preview">Dictado científico activo (tolerancia extendida a pausas)…</span>
         <button id="btn-finish-dictation" type="button" class="dictation-finish-btn">Finalizar y enviar ✓</button>

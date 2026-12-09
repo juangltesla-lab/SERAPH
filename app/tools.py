@@ -160,14 +160,15 @@ class ToolRegistry:
         q = _norm(text)
         fams: set[str] = set()
         if re.search(
-            r"\b(hora|fecha|reloj|zona\s+horaria|temporizador|contador|chronos|sesion|alarma|recuerdame|avisame|"
-            r"recordatorio|agenda|pendiente|minuto|minutos|segundo|segundos|manana|cronometro)\b",
+            r"\b(que\s+hora\s+es|hora\s+actual|que\s+fecha|reloj|zona\s+horaria|temporizador|contador|chronos|alarma|"
+            r"recuerdame|avisame|recordatorio|agenda|cronometro|(?:pon|dame|inicia|anade|extiende)\s+(?:un\s+)?(?:contador|temporizador|\d+\s+minutos?))\b",
             q,
         ):
             fams.add("temporal")
         if re.search(
-            r"\b(simul|laboratorio|orbita|cuerpos|gravit|relativista|postnewton|1pn|runge|kutta|rk4|three[\s-]*body|"
-            r"einstein|hawking|agujero\s+negro|parametro|masa|oscilador|pendulo|rlc|bode|lorenz|fourier)\b",
+            r"\b(simul\w*|abrir?\s+(?:el\s+)?laboratorio|en\s+el\s+laboratorio|orbita\w*|tres\s+cuerpos|3\s+cuerpos|n\s+cuerpos|"
+            r"runge|kutta|rk4|three[\s-]*body|oscilador|pendulo|rlc|bode|lorenz|fourier|perturbacion(?:es)?\s+del\s+campo|"
+            r"contrasta\w*.*(?:newton|modelo|cuerpos|campo))\b",
             q,
         ):
             fams.add("simulation")
@@ -261,20 +262,21 @@ class ToolRegistry:
         ):
             fams.add("interface")
         if re.search(
-            r"\b(camara|ves|viendo|mirar|observa|sensor|sensores|mano|manos|gesto|gestos|movimiento|reflex|"
-            r"capacidad|capacidades|puedes\s+ver|tienes\s+camara|seguimiento)\b",
+            r"\b(camara|que\s+ves|estas\s+viendo|mira\s+(?:la\s+camara|esto|aqui)|sensor(?:es)?|detecta\w*\s+mano|"
+            r"gesto(?:s)?|high\s*five|capacidad(?:es)?\s+(?:visuales|de\s+camara)|puedes\s+ver|tienes\s+camara|seguimiento\s+visual)\b",
             q,
         ):
             fams.add("perception")
         if re.search(
-            r"\b(conversacion|conversaciones|tarjeta|tarjetas|memoria|historial|recuerda\s+que|"
-            r"formal|sarcasmo|humor|espontaneo|llamame|dime|personalidad)\b",
+            r"\b(conversacion(?:es)?\s+(?:guardad|anteriores|nueva)|tarjeta(?:s)?|guarda\w*\s+en\s+memoria|historial|"
+            r"recuerda\s+que|cambia\s+(?:tu\s+)?personalidad|llamame)\b",
             q,
         ):
             fams.add("workspace")
         if re.search(
-            r"\b(estado|diagnostico|modo\s+(?:local|gemini|automatico|cientifico)|"
-            r"nucleo\s+local|gesto|papelera)\b",
+            r"\b(estado\s+(?:del\s+sistema|de\s+seraph|de\s+los\s+motores|tecnico|actual\s+del\s+sistema)|"
+            r"diagnostico(?:\s+tecnico)?|modo\s+(?:local|gemini|automatico|cientifico|conferencia)|"
+            r"nucleo\s+local|papelera)\b",
             q,
         ):
             fams.add("system")

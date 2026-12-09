@@ -226,14 +226,12 @@ class HybridCognitiveRouter:
             self.status_label = "gemini_active"
         set_runtime_state(cognitive_provider=self.active_provider, cognitive_model=self.active_model)
 
-    # Preferencia de modelos Gemini verificada empíricamente: gemini-2.5-flash primero (estable, sin 503 de preview)
+    # Cadena verificada empíricamente (gemini-2.5-flash-lite eliminado por 404; gemini-3.1-flash-lite-preview ~0.44-0.71 s TTFT)
     GEMINI_FALLBACK_CHAIN = (
         "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-flash-latest",
-        "gemini-3-flash-preview",
         "gemini-3.1-flash-lite-preview",
         "gemini-3.1-flash-lite",
+        "gemini-3-flash-preview",
         "gemini-2.5-pro",
         "gemini-3.1-pro-preview",
     )
@@ -451,10 +449,10 @@ class HybridCognitiveRouter:
         )
         cfg_kwargs: dict[str, Any] = {
             "system_instruction": system_prompt,
-            "temperature": 0.55 if fast_mode else 0.6,
-            "max_output_tokens": 512 if fast_mode else 6144,
+            "temperature": 0.62 if fast_mode else 0.6,
+            "max_output_tokens": 360 if fast_mode else 6144,
         }
-        # Optimización empírica verificada: thinking_budget=0 en conversación cotidiana reduce TTFT de 3.5 s a ~1.0 s
+        # Optimización empírica verificada: thinking_budget=0 en conversación cotidiana reduce TTFT de 3.5-9 s a ~0.51 s
         # SIN reducir jamás el presupuesto de razonamiento en tareas científicas profundas.
         if fast_mode and "2.5" in model_name and not tool_declarations:
             cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
@@ -477,9 +475,9 @@ class HybridCognitiveRouter:
         seen_text = False
         seen_tools = False
 
-        # Timeout acotado al primer fragmento para rotar inmediatamente si un modelo preview se cuelga (503/hang)
-        first_chunk_timeout = 10.0 if fast_mode else min(24.0, config.AI_TIMEOUT_S)
-        idle_timeout = 12.0 if fast_mode else max(20.0, config.AI_TIMEOUT_S * 0.6)
+        # Timeout acotado al primer fragmento para rotar en < 5.5 s (charla) o < 16 s (ciencia) si un modelo se congestiona
+        first_chunk_timeout = 5.5 if fast_mode else min(16.0, config.AI_TIMEOUT_S)
+        idle_timeout = 9.0 if fast_mode else max(18.0, config.AI_TIMEOUT_S * 0.6)
         async with asyncio.timeout(first_chunk_timeout):
             stream = await client.aio.models.generate_content_stream(
                 model=model_name,

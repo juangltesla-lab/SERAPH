@@ -273,7 +273,8 @@ async def synthesize_edge_tts(
             pitch="+0Hz",
         )
         chunks = bytearray()
-        async with asyncio.timeout(max(config.TTS_TIMEOUT, 20.0)):
+        # Timeout acotado (6.5 s) en Edge TTS para evitar bloqueos largos y caer al instante a Piper si Edge se congestiona
+        async with asyncio.timeout(min(max(config.TTS_TIMEOUT, 6.5), 10.0)):
             async for item in comm.stream():
                 if item.get("type") == "audio" and item.get("data"):
                     chunks.extend(item["data"])

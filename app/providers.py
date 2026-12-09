@@ -68,8 +68,10 @@ _GEMINI_STT_SYSTEM_PROMPT = (
     "respiración, tos o sonidos ininteligibles sin habla humana clara, responde EXACTAMENTE con una sola palabra: SILENCIO\n"
     "3) Si el hablante llama al asistente («Seraf», «Serap», «Seraph», «Cera», «Zera»), escribe «SERAPH». "
     "Conserva «será» normal en español cuando sea el verbo ser.\n"
-    "4) Escribe las expresiones matemáticas habladas en lenguaje natural SIN delimitadores LaTeX `$`.\n"
-    "5) Jamás respondas al usuario ni agregues explicaciones ni comillas."
+    "4) Vocabulario científico frecuente (escríbelo correctamente solo si se pronuncia): "
+    "campo phi (φ), Hamiltoniano, Lagrangiano, espacio de Hilbert, Runge-Kutta, N cuerpos, límite newtoniano, Palmira, Aladin Lite, SymPy.\n"
+    "5) Conserva las repeticiones naturales que realmente pronuncie el hablante; escribe expresiones matemáticas en lenguaje natural SIN delimitadores LaTeX `$`.\n"
+    "6) Jamás respondas al usuario ni agregues explicaciones ni comillas."
 )
 
 _gemini_stt_client = None
@@ -77,10 +79,21 @@ _gemini_stt_cooldown_until: dict[str, float] = {}
 
 
 def _get_gemini_stt_client():
+    """Comparte un cliente persistente HTTP/2 (v1beta) con el router cognitivo para evitar handshakes TLS fríos."""
     global _gemini_stt_client
     if _gemini_stt_client is None:
+        try:
+            from .cognitive.llm_adapter import cognitive_router
+            _gemini_stt_client = cognitive_router._get_gemini_client()
+            return _gemini_stt_client
+        except Exception:
+            pass
         from google import genai
-        _gemini_stt_client = genai.Client(api_key=config.GEMINI_API_KEY)
+        from google.genai import types
+        _gemini_stt_client = genai.Client(
+            api_key=config.GEMINI_API_KEY,
+            http_options=types.HttpOptions(api_version="v1beta"),
+        )
     return _gemini_stt_client
 
 
@@ -134,6 +147,8 @@ async def _transcribe_single_gemini_chunk(pcm_chunk: bytes) -> str:
     if not ordered:
         ordered = list(dict.fromkeys(config.GEMINI_STT_FALLBACK_MODELS))
 
+    dur_s = len(pcm_chunk) / 32000.0
+    per_try_timeout = 5.5 if dur_s <= 12.0 else 10.5
     last_err = ""
     for model_name in ordered:
         try:
@@ -153,7 +168,7 @@ async def _transcribe_single_gemini_chunk(pcm_chunk: bytes) -> str:
                     ],
                     config=types.GenerateContentConfig(**cfg_kwargs),
                 ),
-                timeout=9.0,
+                timeout=per_try_timeout,
             )
             raw = str(getattr(resp, "text", "") or "").strip()
             return sanitize_stt_transcript(raw)
@@ -253,6 +268,13 @@ def sanitize_stt_transcript(raw_text: str) -> str:
         r"\b([Bb])[uú]scala\s+(nebulosa|galaxia|estrella|constelaci[oó]n|c[aá]mara|imagen|ecuaci[oó]n|f[oó]rmula|informaci[oó]n|derivada|integral|temperatura|distancia|definici[oó]n)\b",
         lambda m: f"{'Busca' if m.group(1).isupper() else 'busca'} la {m.group(2)}",
         cleaned,
+    )
+    # Normaliza fusión fonética frecuente en español de «campo phi la contraste» -> «campo phi la contraste»
+    cleaned = re.sub(
+        r"\b(teor[ií]a|hip[oó]tesis|modelo|ecuaci[oó]n|simulaci[oó]n)\s+del\s+campo\s+fila\s+(contrast\w*|compar\w*|simul\w*|formul\w*)\b",
+        r"\1 del campo phi la \2",
+        cleaned,
+        flags=re.I,
     )
     return cleaned
 

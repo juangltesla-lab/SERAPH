@@ -38,7 +38,7 @@ INTERRUPTION_INTENTS = (
 
 _NONVERBAL_TEXT_SET = {
     "", "eh", "em", "ah", "hm", "hmm", "mm", "mmm", "uh", "um", "uhm",
-    "uff", "uf", "ay", "oh", "shh", "cof", "ajam", "aja", "silencio",
+    "uff", "uf", "ay", "oh", "shh", "cof", "ajam", "aja",
 }
 
 _STOP_SPEECH_ONLY_RE = re.compile(

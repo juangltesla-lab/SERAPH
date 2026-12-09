@@ -21,17 +21,49 @@ from .. import config
 from .multilingual import detect_language_info
 from .pedagogy import PedagogyPlan
 
-SCIENTIFIC_ESCALATION_RE = re.compile(
-    r"\b(demuestra|demostraci[oó]n|teorema|deduce|derivad\w*|integral\w*|ecuaci[oó]n\s+diferencial|"
-    r"runge[\s-]*kutta|rk4|tres\s+cuerpos|3\s+cuerpos|three[\s-]*body|gravitacional|simulaci[oó]n|simula\w*|"
-    r"lagrang\w*|hamilton\w*|schr[oö]dinger|maxwell|navier|stokes|bernoulli|relatividad|lorentz|minkowski|"
-    r"tensor\w*|m[eé]trica|matriz|autovalor|eigen\w*|fourier|laplace|bode|pid|rlc|circuito|algoritmo|"
-    r"c[oó]digo|python|c\+\+|javascript|sql|aladin|nebulosa|galaxia|estrella|exoplaneta|gaia|simbad|jwst|"
-    r"espectro|fotometr[ií]a|binomio|pit[aá]goras|recta\s+num[eé]rica|plano\s+cartesiano|fracci[oó]n|"
-    r"prove|proof|theorem|derivative|integral|differential\s+equation|quantum|relativity|simulation|"
-    r"beweise|ableitung|quanten|relativit[aä]t|berechne|d[eé]montre|calcule)\b",
+# Verbos de acción científica explícita (requieren cálculo, derivación, simulación, código u observatorio)
+SCIENTIFIC_ACTION_RE = re.compile(
+    r"\b(demuestra|demostraci[oó]n\s+formal|deduce|deriva(?:r|da)?(?:\s+el|\s+la|\s+las|\s+los|\s+de)?|"
+    r"calcula(?:r|me)?|resuelve|integra(?:r|l\s+de)?|formula(?:r)?\s+(?:el|la|un|una)|linealiza\w*|"
+    r"ecuaci[oó]n\s+diferencial|runge[\s-]*kutta|rk4|tres\s+cuerpos|3\s+cuerpos|three[\s-]*body|n[\s-]+cuerpos|"
+    r"simulaci[oó]n|simula(?:r|me)?|contrasta\w*.*(?:newton|modelo|cuerpos|num[eé]ric)|"
+    r"grafica(?:r|me)?|parametriza\w*|espacio\s+de\s+hilbert|espacio\s+de\s+fock|lagrangiano\s+de|"
+    r"schr[oö]dinger|maxwell|navier[\s-]*stokes|bernoulli|transformada\s+de\s+(?:fourier|laplace)|"
+    r"diagrama\s+de\s+bode|circuito\s+rlc|autovalor\w*|eigen\w*|matriz\s+de|tensor\s+de|"
+    r"c[oó]digo|programa(?:r)?|script\s+en|python|c\+\+|javascript|sql|"
+    r"aladin|nebulosa|galaxia|exoplaneta|gaia|simbad|jwst|fotometr[ií]a|espectro\s+de|"
+    r"binomio\s+al\s+(?:cuadrado|cubo)|pit[aá]goras|recta\s+num[eé]rica|plano\s+cartesiano|"
+    r"prove|proof|theorem|derive|derivative|integral|differential\s+equation|run\s+a\s+simulation|"
+    r"beweise|ableitung|berechne|d[eé]montre|calcule)\b",
     re.I,
 )
+
+# Encuadre conversacional, emocional, social o de preparación estratégica (NO debe escalar por mención pasiva de física)
+CONVERSATIONAL_CONTEXT_RE = re.compile(
+    r"\b(c[oó]mo\s+(?:has\s+estado|est[aá]s|te\s+sientes|ves\s+eso|me\s+ves|la\s+ves)|"
+    r"me\s+siento\s+(?:muy\s+)?(?:motivad|nervios|cansad|feliz|tranquil|preocupad|listo)|"
+    r"estoy\s+(?:muy\s+)?(?:nervios|motivad|cansad|content|preocupad|listo)|"
+    r"qu[eé]\s+tal\s+me\s+ve|ser[aá]\s+que\s+nos\s+da|vamos\s+a\s+trabajar|vamos\s+a\s+exponer|"
+    r"qu[eé]\s+opinas|qu[eé]\s+dices|usted\s+qu[eé]\s+dice|nos\s+la\s+pueden\s+derrumbar|"
+    r"no\s+la\s+pueden\s+derrumbar|por\s+qu[eé]\s+punto\s+se\s+pueden\s+meter|"
+    r"te\s+(?:voy\s+a\s+llevar|llevo)\s+en\s+el\s+computador|me\s+lo\s+voy\s+a\s+llevar|"
+    r"no\s+puedes?\s+meter\s+la\s+cucharada|ponerte\s+a\s+prueba|escane[aá]ndote|"
+    r"hola|buenas|hey|qu[eé]\s+m[aá]s|parcero|parce|hermano|manito|papi|amigo|bro|"
+    r"hello|hi\s+seraph|how\s+are\s+you|how\s+have\s+you\s+been|wie\s+geht|salut|bonjour)\b",
+    re.I,
+)
+
+# Solicitudes de acción directa sobre la interfaz / laboratorio (recuperar o abrir simulación ya creada)
+UI_LAB_ACTION_RE = re.compile(
+    r"\b(mu[eé]strame\s+(?:la\s+simulaci[oó]n|eso\s+en\s+el\s+laboratorio|lo\s+que\s+hiciste)|"
+    r"no\s+estoy\s+viendo\s+nada\s+en\s+el\s+laboratorio|"
+    r"(?:dir[ií]gete|ve|ll[eé]vame|abre)\s+(?:al\s+|el\s+|ah[ií]\s+al\s+)?laboratorio|"
+    r"show\s+me\s+the\s+simulation|open\s+the\s+lab)\b",
+    re.I,
+)
+
+# Alias retrocompatible para pruebas existentes que importen SCIENTIFIC_ESCALATION_RE
+SCIENTIFIC_ESCALATION_RE = SCIENTIFIC_ACTION_RE
 
 
 def is_three_body_rk4_request(text: str) -> bool:
@@ -39,6 +71,14 @@ def is_three_body_rk4_request(text: str) -> bool:
     has_bodies = bool(re.search(r"\b(tres\s+cuerpos|3\s+cuerpos|three[\s-]*body|drei[\s-]*k[oö]rper)\b", q))
     has_grav_or_rk4 = bool(re.search(r"\b(gravit\w*|runge[\s-]*kutta|rk4|[oó]rbit\w*|simul\w*)\b", q))
     return has_bodies and has_grav_or_rk4
+
+
+def is_ui_lab_recovery_request(text: str) -> bool:
+    """Detecta solicitudes de acción directa para mostrar/abrir una simulación en el laboratorio."""
+    q = (text or "").strip()
+    if not q:
+        return False
+    return bool(UI_LAB_ACTION_RE.search(q))
 
 
 def classify_cognitive_layer(
@@ -49,7 +89,8 @@ def classify_cognitive_layer(
     has_tools: bool = False,
     active_science_context: bool = False,
 ) -> dict[str, Any]:
-    """Determina la capa cognitiva óptima (REFLEX | REALTIME_CONVERSATION | SCIENTIFIC_COGNITION)."""
+    """Determina la capa cognitiva óptima (REFLEX | REALTIME_CONVERSATION | SCIENTIFIC_COGNITION)
+    según la INTENCIÓN COMUNICATIVA REAL, jamás por simple presencia de palabras científicas o longitud."""
     lang_info = detect_language_info(text)
     if fast_match is not None:
         return {
@@ -61,6 +102,15 @@ def classify_cognitive_layer(
         }
 
     q = (text or "").strip()
+    if is_ui_lab_recovery_request(q):
+        return {
+            "layer": "REFLEX",
+            "reason": "ui_lab_recovery_action",
+            "language": lang_info["code"],
+            "mixed_language": lang_info["mixed"],
+            "escalated_from_realtime": False,
+        }
+
     if is_three_body_rk4_request(q):
         return {
             "layer": "SCIENTIFIC_COGNITION",
@@ -70,26 +120,57 @@ def classify_cognitive_layer(
             "escalated_from_realtime": False,
         }
 
-    # Auto-escalación al motor científico si aparecen temas complejos, herramientas, código, CAS o tarjetas
-    needs_scientific = bool(
-        SCIENTIFIC_ESCALATION_RE.search(q)
-        or has_tools
-        or (plan is not None and (plan.needs_cas or plan.needs_cards or plan.needs_lab or plan.is_code))
+    has_explicit_science = bool(
+        SCIENTIFIC_ACTION_RE.search(q)
         or re.search(r"[=^\\]|\\frac|\\int|\\sum", q)
-        or len(q) > 210
+        or (plan is not None and (plan.needs_cas or plan.is_code or plan.needs_lab or plan.intent in {"demostracion", "resolucion", "verificacion_dimensional"}))
     )
-    if needs_scientific:
+    # Preguntas de consejo/opinión sobre llevar o hablar de una simulación ("¿tú crees que conviene llevar una simulación?")
+    # no son órdenes de ejecución ni derivación.
+    if has_explicit_science and re.search(
+        r"\b(?:t[uú]\s+crees\s+que\s+conviene|conviene\s+llevar|valdr[ií]a\s+la\s+pena\s+llevar|qu[eé]\s+te\s+parece\s+si\s+llevo)\b",
+        q,
+        re.I,
+    ) and not re.search(r"\b(deriva|formula|calcula|resuelve|ejecuta|haz\s+una\s+simulaci[oó]n|simula\s+)\b", q, re.I):
+        has_explicit_science = False
+    has_conversational_frame = bool(CONVERSATIONAL_CONTEXT_RE.search(q))
+
+    # 1. Si hay petición científica explícita (derivar, simular, contrastar numéricamente, demostrar, código, ecuaciones):
+    # SIEMPRE preservar toda la profundidad y presupuesto del motor científico.
+    if has_explicit_science:
         return {
             "layer": "SCIENTIFIC_COGNITION",
-            "reason": "scientific_depth_or_tools_required",
+            "reason": "explicit_scientific_computation_or_derivation",
             "language": lang_info["code"],
             "mixed_language": lang_info["mixed"],
             "escalated_from_realtime": True,
         }
 
-    # Si hay contexto científico activo y el usuario hace seguimiento directo sobre él ("profundiza", "y la energía?", "demuestra el paso 2")
+    # 2. Si el encuadre es conversacional, emocional, preparatorio o de conferencia (p. ej. "estoy nervioso por exponer
+    # nuestra hipótesis gravitacional en Palmira" o "qué tal nos ves para el jueves"): mantener ruta rápida contextual
+    # CON identidad, personalidad y memoria de Juan, sin disparar derivaciones ni ensayos largos.
+    if has_conversational_frame:
+        return {
+            "layer": "REALTIME_CONVERSATION",
+            "reason": "contextual_conversational_intent",
+            "language": lang_info["code"],
+            "mixed_language": lang_info["mixed"],
+            "escalated_from_realtime": False,
+        }
+
+    # 3. Herramientas activas explícitas (observatorio, fluidos, cálculo, simulaciones)
+    if has_tools or (plan is not None and plan.needs_cards):
+        return {
+            "layer": "SCIENTIFIC_COGNITION",
+            "reason": "tools_or_structured_science_required",
+            "language": lang_info["code"],
+            "mixed_language": lang_info["mixed"],
+            "escalated_from_realtime": True,
+        }
+
+    # 4. Seguimiento científico directo cuando hay una demostración o simulación activa
     if active_science_context and re.search(
-        r"\b(energ[ií]a|momento|paso|ecuaci[oó]n|gr[aá]fica|trayectoria|resultado|deriva|error|profundiza|demuestra|verifica|energy|step|orbit|ergebnis)\b",
+        r"\b(energ[ií]a|momento|hamiltoniano|lagrangiano|paso\s+\d|ecuaci[oó]n|gr[aá]fica|trayectoria|deriva|error\s+relativo|profundiza|demuestra|verifica|energy|step|orbit|ergebnis)\b",
         q,
         re.I,
     ):

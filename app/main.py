@@ -104,16 +104,30 @@ async def lifespan(app: FastAPI):
         app.state.providers = Providers(http)
         discover_task = asyncio.create_task(cognitive_router.discover_gemini_models(http)) if config.GEMINI_API_KEY else None
         prewarm_task = asyncio.create_task(prewarm_fast_tts_cache())
+
+        async def _prewarm_engines():
+            # Pre-calentamiento en segundo plano: elimina carga fría de Smart Turn v3 (~3.7 s) y cliente Gemini persistente
+            try:
+                from .cognitive.turn_detector import smart_turn_endpointer
+                await asyncio.to_thread(smart_turn_endpointer._ensure_loaded)
+            except Exception:
+                pass
+            if config.GEMINI_API_KEY:
+                try:
+                    cognitive_router._get_gemini_client()
+                except Exception:
+                    pass
+
+        warmup_engines_task = asyncio.create_task(_prewarm_engines())
         if os.environ.get("SERAPH_ABRIR") == "1":
             asyncio.get_running_loop().call_later(0.5, webbrowser.open, f"http://127.0.0.1:{config.PORT}")
         try:
             yield
         finally:
             await app.state.events.stop()
-            if discover_task and not discover_task.done():
-                discover_task.cancel()
-            if prewarm_task and not prewarm_task.done():
-                prewarm_task.cancel()
+            for bg_t in (discover_task, prewarm_task, warmup_engines_task):
+                if bg_t and not bg_t.done():
+                    bg_t.cancel()
             for handler in list(log.handlers):
                 log.removeHandler(handler)
                 handler.close()
@@ -2580,6 +2594,43 @@ async def set_default_turn_profile(body: TurnProfileBody, request: Request):
         "config": resolved,
         "turn_detection": smart_turn_endpointer.status(),
     }
+
+
+class ConferenceModeBody(BaseModel):
+    enabled: bool = True
+    silent_work: bool = False
+    topic: str = Field(default="", max_length=140)
+
+
+@app.get("/api/conference/status")
+async def conference_mode_status(request: Request):
+    """Expone el estado actual del modo CONFERENCE (Sección 7)."""
+    snap = getattr(request.app.state, "last_hybrid_snapshot", None) or {}
+    conf = snap.get("conference") or getattr(request.app.state, "conference_defaults", None) or {
+        "enabled": False,
+        "mode": "NORMAL",
+        "silent_work": False,
+        "ptt_active": False,
+        "topic": "Exposición científica",
+        "ignored_count": 0,
+        "interventions_count": 0,
+        "passive_notes_count": 0,
+        "ready_results": [],
+        "unseen_results_count": 0,
+    }
+    return {"ok": True, "conference": conf}
+
+
+@app.post("/api/conference/mode")
+async def set_conference_mode_defaults(body: ConferenceModeBody, request: Request):
+    conf = {
+        "enabled": bool(body.enabled),
+        "mode": "CONFERENCE" if body.enabled else "NORMAL",
+        "silent_work": bool(body.silent_work),
+        "topic": body.topic or "Exposición científica",
+    }
+    request.app.state.conference_defaults = conf
+    return {"ok": True, "conference": conf}
 
 
 @app.get("/api/tasks")
