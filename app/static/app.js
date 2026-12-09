@@ -1194,6 +1194,18 @@ async function handleUiCommand(cmd) {
     }
     return;
   }
+  if (action === "cad_open" && cmd.model) {
+    toggleSheet(null, false);
+    if (cmd.open_lab !== false) {
+      labLockedForTurn = true;
+      setMode("lab");
+    }
+    const cadCtrl = lab.openCadStudio?.(cmd.model);
+    syncUniversalGestureContext({ mode: "lab", tab: "cad", objectId: cmd.model.model_id });
+    ackOk = Boolean(cadCtrl);
+    ackDetail = cmd.model.model_id || "cad";
+    return;
+  }
   if (action === "sci3d_load" && cmd.scene) {
     toggleSheet(null, false);
     if (cmd.open_lab !== false) {

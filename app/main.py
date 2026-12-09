@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import io
 import json
 import mimetypes
@@ -99,6 +100,13 @@ from .cognitive.scientific_sandbox import (
     detect_scientific_backends,
     run_with_controlled_debug,
 )
+from .cognitive.cad_studio import (
+    CAD_EXAMPLES,
+    CadSessionStore,
+    cad_engine_status,
+    parse_cad_prompt,
+    run_cad_worker,
+)
 
 
 @asynccontextmanager
@@ -109,6 +117,7 @@ async def lifespan(app: FastAPI):
     app.state.events = EventEngine(app.state.temporal, app.state.profile)
     app.state.gestures = GestureEngine(app.state.profile)
     app.state.sci3d_store = ScientificSceneSessionStore()
+    app.state.cad_store = CadSessionStore()
     app.state.events.start()
     async with httpx.AsyncClient(timeout=config.TIMEOUT, trust_env=False) as http:
         app.state.providers = Providers(http)
@@ -135,6 +144,11 @@ async def lifespan(app: FastAPI):
             yield
         finally:
             await app.state.events.stop()
+            try:
+                from .cognitive.cad_studio import _cad_worker_pool
+                _cad_worker_pool.stop()
+            except Exception:
+                pass
             for bg_t in (discover_task, prewarm_task, warmup_engines_task):
                 if bg_t and not bg_t.done():
                     bg_t.cancel()
@@ -1664,6 +1678,79 @@ async def run_sci3d_sandbox_endpoint(body: dict[str, Any]):
         max_attempts=max_attempts,
     )
     return res
+
+
+# --- SERAPH CAD Studio (Fase 5 · Sección 6 · build123d / OpenCascade B-Rep) ---
+@app.get("/api/cad/status")
+def cad_status_endpoint():
+    return {"ok": True, "cad": cad_engine_status(), "examples": list(CAD_EXAMPLES.keys())}
+
+
+@app.get("/api/cad/state")
+def cad_state_endpoint(request: Request):
+    store = getattr(request.app.state, "cad_store", None)
+    return {"ok": True, "active": store.active_model if store else None}
+
+
+@app.post("/api/cad/build")
+async def cad_build_endpoint(body: dict[str, Any], request: Request):
+    store = getattr(request.app.state, "cad_store", None)
+    if store is None:
+        store = request.app.state.cad_store = CadSessionStore()
+    try:
+        if isinstance((body or {}).get("spec"), dict):
+            spec = dict(body["spec"])
+        else:
+            prompt = str((body or {}).get("prompt") or "").strip()
+            if not prompt:
+                raise ValueError("Se requiere `prompt` o `spec` para diseñar el modelo CAD.")
+            spec = parse_cad_prompt(prompt)
+        model = await run_cad_worker(spec)
+        store.register(model)
+        return {"ok": True, "model": model}
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(500, str(exc)) from exc
+
+
+@app.post("/api/cad/mutate")
+async def cad_mutate_endpoint(body: dict[str, Any], request: Request):
+    store = getattr(request.app.state, "cad_store", None)
+    if store is None or store.active_model is None:
+        raise HTTPException(404, "No hay un modelo CAD activo para modificar.")
+    try:
+        base = store.models.get(str((body or {}).get("model_id") or "")) or store.active_model
+        spec = copy.deepcopy(base["spec"])
+        spec["revision"] = int(base.get("revision") or 1) + 1
+        updates = (body or {}).get("parameters") or {}
+        params = spec.get("parameters") or {}
+        for k, val in updates.items():
+            if k in params and isinstance(params[k], dict):
+                params[k]["value"] = float(val)
+            else:
+                params[k] = {"value": float(val), "min": 1.0, "max": 500.0, "step": 1.0, "unit": "mm", "label": k}
+        spec["parameters"] = params
+        model = await run_cad_worker(spec, model_id=base["model_id"])
+        store.register(model)
+        return {"ok": True, "model": model}
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(500, str(exc)) from exc
+
+
+@app.get("/api/cad/export/{model_id}/{fmt}")
+def cad_export_endpoint(model_id: str, fmt: str, request: Request):
+    if fmt.lower() not in {"step", "stp", "stl"}:
+        raise HTTPException(400, "Formato CAD no soportado. Usa 'step' o 'stl'.")
+    store = getattr(request.app.state, "cad_store", None)
+    path = store.get_export_path(model_id, fmt) if store else None
+    if not path or not path.is_file():
+        raise HTTPException(404, "Archivo de exportación CAD no encontrado.")
+    ext = "step" if fmt.lower() in {"step", "stp"} else "stl"
+    media = "application/step" if ext == "step" else "model/stl"
+    return FileResponse(str(path), media_type=media, filename=f"{model_id}.{ext}")
 
 
 @app.post("/api/gestures")

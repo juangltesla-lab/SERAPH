@@ -11,6 +11,7 @@
 import { appendSafeMathML, appendSafeSvg, renderDefinitionSymbol } from "./markdown_math.js";
 import { renderFluidsWorkbench } from "./fluids_ui.js";
 import { renderCalculusWorkbench } from "./calculus_ui.js";
+import { mountCadStudio } from "./cad_studio_ui.js";
 import { createHilBench } from "./hil.js";
 import { studioStore } from "./studio_store.js";
 
@@ -782,6 +783,8 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
   let activePlayback = null;
   let calculusPayload = null;
   let calculusCtrl = null;
+  let cadModelPayload = null;
+  let cadCtrl = null;
   let fluidRev = 0;
   let fluidState = (() => {
     try {
@@ -1659,6 +1662,10 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     hilBench.stop();
     stopPlayback();
     calculusCtrl?.suspendHeavy?.();
+    if (cadCtrl) {
+      try { cadCtrl.destroy(); } catch {}
+      cadCtrl = null;
+    }
     releaseAladin({ preserveSaved: true });
   }
 
@@ -2472,7 +2479,9 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     const hdrTitle =
       activeTab === "calculus"
         ? "SERAPH Calculus Laboratory"
-        : activeTab === "hil" ? "Banco de robótica HIL" : activeTab === "fluids"
+        : activeTab === "cad"
+          ? "SERAPH CAD Studio · Modelado Paramétrico B-Rep"
+          : activeTab === "hil" ? "Banco de robótica HIL" : activeTab === "fluids"
           ? "Mecánica de Fluidos · Hidráulica 1D y Navier–Stokes 2D"
           : activeTab === "astro"
             ? "Investigación Astronómica y Atlas Celeste"
@@ -2485,15 +2494,16 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     );
     const actions = el("div", undefined, "lab-actions");
 
-    // Pestañas integradas (Cálculo | Simulación | Fluidos | Robótica HIL | Astronomía | Web)
+    // Pestañas integradas (Cálculo | Simulación | CAD Studio | Fluidos | Robótica HIL | Astronomía | Web)
     const tabs = el("div", undefined, "lab-tabs");
-    for (const [tid, tlabel] of [["calculus", "Cálculo"], ["sim", "Simulación"], ["fluids", "Fluidos"], ["hil", "Robótica HIL"], ["astro", "Astronomía"], ["web", "Web"]]) {
+    for (const [tid, tlabel] of [["calculus", "Cálculo"], ["sim", "Simulación"], ["cad", "CAD Studio"], ["fluids", "Fluidos"], ["hil", "Robótica HIL"], ["astro", "Astronomía"], ["web", "Web"]]) {
       const tb = el("button", tlabel, "lab-tab-btn" + (activeTab === tid ? " active" : ""));
       tb.type = "button";
       tb.dataset.labTab = tid;
       tb.onclick = () => {
         if (activeTab === tid) return;
         if (activeTab === "astro") releaseAladin();
+        if (activeTab === "cad" && cadCtrl) { try { cadCtrl.destroy(); } catch {} cadCtrl = null; }
         activeTab = tid;
         studioStore.saveSceneState({ activeLabTab: tid });
         render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
@@ -2575,6 +2585,19 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
             onCalculusStateSync(data.state);
           }
         },
+      });
+      return;
+    }
+
+    // ===== PESTAÑA SERAPH CAD STUDIO (build123d / OCCT B-Rep) =====
+    if (activeTab === "cad") {
+      if (cadCtrl) { try { cadCtrl.destroy(); } catch {} cadCtrl = null; }
+      const cadHost = el("div", undefined, "cad-stage-host");
+      container.append(cadHost);
+      cadCtrl = mountCadStudio(cadHost, {
+        initialModel: cadModelPayload,
+        onNotice,
+        onSetRendererSuspended,
       });
       return;
     }
@@ -4436,6 +4459,19 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       }
       return calculusCtrl?.openSim3D?.() || null;
     },
+    openCadStudio(model = null) {
+      if (model) cadModelPayload = model;
+      if (activeTab === "cad" && cadCtrl) {
+        if (model) cadCtrl.loadModel(model, { preserveCamera: false });
+        return cadCtrl;
+      }
+      if (activeTab === "astro") releaseAladin();
+      activeTab = "cad";
+      studioStore.saveSceneState({ activeLabTab: "cad" });
+      render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
+      return cadCtrl;
+    },
+    getCadCtrl: () => cadCtrl,
     openMathStudio(scenePayload = null, opts = {}) {
       const reqId = String(opts.request_id || scenePayload?.request_id || "");
       studioStore.saveSceneState({ activeLabTab: "calculus", activeCalcDomain: "math_studio" });

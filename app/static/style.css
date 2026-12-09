@@ -1626,3 +1626,11 @@ body[data-conference="true"] .system-toasts{opacity:.55}
 .sim3d-timeline-wrap input[type="range"]{flex:1}
 .sim3d-timeline-lbl{font-family:var(--mono);font-size:.7rem;color:#7dd3fc;min-width:56px;text-align:right}
 .sim3d-sci-meta{margin-top:.38rem;padding:.38rem .5rem;border-radius:8px;background:#07131e;border:1px solid #193244;font-size:.71rem;color:#cbd5e1;line-height:1.35}
+.cad-stage-host{flex:1 1 0;min-height:520px;display:flex;flex-direction:column}
+.cad-examples-wrap{display:flex;flex-wrap:wrap;gap:.28rem;margin-top:.38rem}
+.cad-ex-btn{font-size:.69rem!important;padding:.24rem .45rem!important}
+.cad-comp-list{display:flex;flex-direction:column;gap:.26rem;max-height:130px;overflow:auto}
+.cad-comp-row{display:flex;align-items:center;gap:.4rem;font-size:.73rem;color:#cbd5e1}
+.cad-swatch{width:10px;height:10px;border-radius:3px;flex:0 0 10px;border:1px solid rgba(255,255,255,.25)}
+.cad-comp-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cad-export-link{text-align:center;text-decoration:none;color:#e0f2fe;display:inline-flex;align-items:center;justify-content:center}

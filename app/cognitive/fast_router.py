@@ -554,6 +554,17 @@ class FastCommandRouter:
             return {"action": "rotate_3d", "dYaw": yaw, "dPitch": pitch, "intent_class": "ACTION", "requires_ack": True, "reply": "Listo."}
 
         # D2. Control de escena científica 3D dinámica, CAD y salida holográfica (Secciones 3, 6, 10 y 11)
+        if re.search(
+            r"\b(?:disena|genera|construye|crea|modela|representa|abre)\b.*\b(?:cad\s+studio|carcasa\s+para\s+raspberry|soporte\s+mecanico|cuatro\s+perforaciones|4\s+perforaciones|brazo\s+robotico\s+articulado|pieza\s+de\s+union.*capsula\s+holografica|conducto.*instalacion\s+hidraulica|modelo\s+cad|pieza\s+cad|pieza\s+parametrica)\b",
+            q,
+        ):
+            return {
+                "action": "cad_build",
+                "prompt": text.strip(),
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": "Diseño CAD paramétrico listo en SERAPH CAD Studio.",
+            }
         if re.search(r"\b(?:envia|abre|abrir|muestra|lanza|proyecta)\b.*\b(?:salida\s+holografica|ventana\s+holografica|banco\s+holografico|holograma\s+externo)\b", q):
             return {
                 "action": "hologram_open",
