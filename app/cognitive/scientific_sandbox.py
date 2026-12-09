@@ -204,7 +204,27 @@ _WORKER_HARNESS = textwrap.dedent(
     socket.create_connection = _deny_net  # type: ignore[assignment]
     socket.getaddrinfo = _deny_net  # type: ignore[assignment]
 
-    # 2. Restringir sistema de archivos exclusivamente a OUT_DIR
+    # 2. Cargar código e inputs desde stdin + pre-importar solo los módulos científicos autorizados usados
+    raw_in = sys.stdin.buffer.read().decode("utf-8")
+    payload = json.loads(raw_in)
+    user_code = payload["code"]
+    user_inputs = payload.get("inputs") or {}
+
+    import numpy as np
+    sp = None
+    scipy = None
+    if "sympy" in user_code or "sp." in user_code:
+        import sympy as sp
+    if "scipy" in user_code:
+        try:
+            import scipy
+            import scipy.integrate
+            import scipy.optimize
+            import scipy.linalg
+        except Exception:
+            scipy = None
+
+    # 3. Restringir sistema de archivos exclusivamente a OUT_DIR antes de ejecutar código de usuario
     _real_open = builtins.open
     def _restricted_open(file, mode="r", *args, **kwargs):
         p = Path(file).resolve()
@@ -213,22 +233,6 @@ _WORKER_HARNESS = textwrap.dedent(
         return _real_open(p, mode, *args, **kwargs)
 
     builtins.open = _restricted_open  # type: ignore[assignment]
-
-    # 3. Cargar código e inputs desde stdin
-    raw_in = sys.stdin.buffer.read().decode("utf-8")
-    payload = json.loads(raw_in)
-    user_code = payload["code"]
-    user_inputs = payload.get("inputs") or {}
-
-    import numpy as np
-    import sympy as sp
-    try:
-        import scipy
-        import scipy.integrate
-        import scipy.optimize
-        import scipy.linalg
-    except Exception:
-        scipy = None
 
     safe_builtins = {
         k: getattr(builtins, k)
@@ -452,12 +456,19 @@ async def run_sandboxed_scientific_code(
             proc.kill()
         raise
     finally:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.kill()
-                proc.wait(timeout=2)
-            except Exception:
-                pass
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 

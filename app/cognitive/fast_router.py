@@ -600,7 +600,7 @@ class FastCommandRouter:
             }
         m_param3d = re.search(
             r"\b(?:cambia|ajusta|pon|modifica|sube|baja)\s+(?:el\s+)?(?:parametro\s+)?([a-zA-Z]\w{0,10})\s+(?:a|por|=|en)\s+([+-]?\d+(?:[.,]\d+)?)\b",
-            text,
+            q,
             re.I,
         )
         if m_param3d and not re.search(r"\b(?:binomio|pitagoras|recta|triangulo|cateto)\b", q):
