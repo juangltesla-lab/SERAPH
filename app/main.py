@@ -95,6 +95,10 @@ from .cognitive.scientific_scene import (
     build_scene_from_prompt,
     compile_scientific_scene,
 )
+from .cognitive.scientific_sandbox import (
+    detect_scientific_backends,
+    run_with_controlled_debug,
+)
 
 
 @asynccontextmanager
@@ -1640,6 +1644,26 @@ def undo_sci3d_scene_endpoint(request: Request):
         return {"ok": True, "scene": payload}
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/api/sci3d/backends")
+def sci3d_backends_endpoint():
+    return {"ok": True, "backends": detect_scientific_backends()}
+
+
+@app.post("/api/sci3d/sandbox/run")
+async def run_sci3d_sandbox_endpoint(body: dict[str, Any]):
+    code = str((body or {}).get("code") or "")
+    inputs = (body or {}).get("inputs") if isinstance((body or {}).get("inputs"), dict) else {}
+    timeout_s = float((body or {}).get("timeout_s") or 10.0)
+    max_attempts = int((body or {}).get("max_attempts") or 2)
+    res = await run_with_controlled_debug(
+        code,
+        inputs=inputs,
+        timeout_s=timeout_s,
+        max_attempts=max_attempts,
+    )
+    return res
 
 
 @app.post("/api/gestures")
