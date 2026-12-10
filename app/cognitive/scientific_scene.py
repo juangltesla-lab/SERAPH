@@ -1162,7 +1162,127 @@ def build_scene_from_prompt(prompt: str) -> dict[str, Any]:
         }
         return compile_scientific_scene(spec)
 
-    # 5. Por defecto: superficie ondulatoria acoplada paramétrica dependiente del tiempo (nueva, no catálogo rígido)
+    explicit_wave = _build_explicit_wave_only_if_requested(low)
+    if explicit_wave is not None:
+        return explicit_wave
+
+    # 5. PROHIBIDO sustituir silenciosamente una solicitud no reconocida por otra figura o Yukawa
+    _reject_unresolved_scene(raw, low)
+    raise UnresolvedScientificSceneError("Escena no resuelta.")
+
+
+class UnresolvedScientificSceneError(ValueError):
+    """Error explícito cuando una solicitud no puede resolverse sin sustituirla silenciosamente."""
+
+    def __init__(self, message: str, *, reason: str = "unrecognized_geometry", missing_info: str = ""):
+        super().__init__(message)
+        self.reason = reason
+        self.missing_info = missing_info
+
+
+def _is_undefined_physical_field_request(low: str) -> bool:
+    """Detecta solicitudes de campos físicos sin ecuación matemática ni modelo establecido explícito."""
+    has_field_word = bool(
+        re.search(r"\b(campo\s+escalar|campo\s+phi|campo\s+fi|campo\s+cuantico|campo\s+de\s+gauge|campo\s+fisico)\b", low)
+    )
+    if not has_field_word:
+        return False
+    has_explicit_math = bool(re.search(r"[=]|x\^|x\*\*|y\^|y\*\*|sin\(|cos\(|exp\(|sqrt\(|yukawa|higgs|sombrero\s+mexicano|coulomb|newton", low))
+    return not has_explicit_math
+
+
+async def _synthesize_spec_with_ai(prompt: str, *, timeout_s: float = 12.0) -> dict[str, Any] | None:
+    """Sintetiza una especificación declarativa ScientificSceneSpec vía Gemini JSON (sin código arbitrario)."""
+    try:
+        import asyncio as _asyncio
+        import json as _json
+        from .. import config as _cfg
+        if not getattr(_cfg, "GEMINI_API_KEY", ""):
+            return None
+        from google.genai import types
+        from .llm_adapter import cognitive_router
+
+        client = cognitive_router._get_gemini_client()
+        model_name = cognitive_router.fast_model or _cfg.GEMINI_MODEL_FAST or "gemini-2.5-flash"
+        sys_prompt = (
+            "Eres el compilador declarativo ScientificSceneSpec de SERAPH. "
+            "Convierte la solicitud geométrica/matemática del usuario en UN único objeto JSON válido "
+            "(sin Markdown ni texto extra) usando SOLO estas primitivas seguras:\n"
+            "1) explicit_surface: {\"type\":\"explicit_surface\",\"expr\":\"...\",\"domain_x\":[-3,3],\"domain_y\":[-3,3]}\n"
+            "2) parametric_surface: {\"type\":\"parametric_surface\",\"x_expr\":\"...\",\"y_expr\":\"...\",\"z_expr\":\"...\",\"u_range\":[0,6.283185],\"v_range\":[0,3.141593]}\n"
+            "3) implicit_surface: {\"type\":\"implicit_surface\",\"expr\":\"F(x,y,z)\",\"domain\":[-2.6,2.6]}\n"
+            "4) parametric_curve: {\"type\":\"parametric_curve\",\"x_expr\":\"...\",\"y_expr\":\"...\",\"z_expr\":\"...\",\"t_range\":[0,6.283185]}\n"
+            "Formato exacto:\n"
+            "{\"ok\":true,\"title\":\"...\",\"epistemic_status\":\"pure_math\",\"equations\":{\"latex\":\"...\"},"
+            "\"parameters\":{\"R\":{\"value\":1.0,\"min\":0.2,\"max\":5.0,\"step\":0.1,\"label\":\"Radio R\"}},"
+            "\"objects\":[...]}\n"
+            "REGLAS ESTRICTAS:\n"
+            "- Si el usuario pide un campo físico o hipótesis sin definir su ecuación matemática (ej. 'simula el campo phi' sin fórmula), "
+            "responde {\"ok\":false,\"reason\":\"undefined_physical_field\",\"message\":\"Falta definir la ecuación matemática del campo.\"}.\n"
+            "- JAMÁS sustituyas la figura solicitada por otra distinta ni uses Yukawa o interferencia armónica si no se pidió.\n"
+            "- Usa sintaxis Python matemática segura (`**`, `sin`, `cos`, `sqrt`, `exp`, `pi`)."
+        )
+        cfg_kwargs: dict[str, Any] = {
+            "system_instruction": sys_prompt,
+            "temperature": 0.15,
+            "max_output_tokens": 1024,
+            "response_mime_type": "application/json",
+        }
+        if "2.5" in model_name:
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        gen_cfg = types.GenerateContentConfig(**cfg_kwargs)
+
+        def _call_sync() -> str:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt.strip(),
+                config=gen_cfg,
+            )
+            return str(getattr(resp, "text", "") or "")
+
+        raw = await _asyncio.wait_for(_asyncio.to_thread(_call_sync), timeout=timeout_s)
+        if not raw:
+            return None
+        m = re.search(r"\{.*\}", raw, re.S)
+        if not m:
+            return None
+        parsed = _json.loads(m.group(0))
+        if not isinstance(parsed, dict):
+            return None
+        if parsed.get("ok") is False:
+            raise UnresolvedScientificSceneError(
+                str(parsed.get("message") or "La ecuación o geometría solicitada no está definida."),
+                reason=str(parsed.get("reason") or "undefined_physical_field"),
+            )
+        if not isinstance(parsed.get("objects"), list) or not parsed["objects"]:
+            return None
+        return parsed
+    except UnresolvedScientificSceneError:
+        raise
+    except Exception:
+        return None
+
+
+async def build_scene_from_prompt_async(prompt: str, *, resolution: str = "standard", use_ai: bool = True) -> dict[str, Any]:
+    """Construye una escena científica 3D sin sustituciones silenciosas; usa síntesis declarativa IA solo si es una geometría novedosa."""
+    try:
+        payload = build_scene_from_prompt(prompt)
+        if resolution != "standard":
+            payload = compile_scientific_scene(payload["spec"], resolution=resolution)
+        return payload
+    except UnresolvedScientificSceneError as exc:
+        if exc.reason == "undefined_physical_field" or not use_ai:
+            raise
+        ai_spec = await _synthesize_spec_with_ai(prompt)
+        if ai_spec is not None:
+            return compile_scientific_scene(ai_spec, resolution=resolution)
+        raise
+
+
+def _build_explicit_wave_only_if_requested(low: str) -> dict[str, Any] | None:
+    """Solo construye la onda de interferencia armónica cuando se solicita explícitamente."""
+    if not re.search(r"\b(interferencia\s+armonica|onda\s+armonica|onda\s+amortiguada|onda\s+radial|patron\s+de\s+interferencia)\b", low):
+        return None
     spec = {
         "title": "Superficie de interferencia armónica amortiguada",
         "epistemic_status": "pure_math",
@@ -1178,6 +1298,28 @@ def build_scene_from_prompt(prompt: str) -> dict[str, Any]:
         }],
     }
     return compile_scientific_scene(spec)
+
+
+# (Mantenemos este bloque al final de build_scene_from_prompt: CERO sustituciones silenciosas)
+def _reject_unresolved_scene(raw: str, low: str) -> None:
+    if _is_undefined_physical_field_request(low):
+        raise UnresolvedScientificSceneError(
+            f"No se generó una simulación sustituta para «{raw}»: el campo físico solicitado todavía no tiene una ecuación matemática explícita definida. "
+            "Indica la expresión del campo (por ejemplo z = f(x,y), F(x,y,z) = 0 o el potencial específico que deseas modelar).",
+            reason="undefined_physical_field",
+            missing_info="ecuación matemática del campo o ley física explícita",
+        )
+    raise UnresolvedScientificSceneError(
+        f"No pude resolver «{raw}» de forma exacta sin sustituirla por una figura distinta. "
+        "Puedes especificar la expresión explícita z = f(x,y), paramétrica r(u,v) o implícita F(x,y,z) = 0.",
+        reason="unrecognized_geometry",
+        missing_info="ecuación explícita, paramétrica o implícita",
+    )
+
+
+def _legacy_fallback_removed_marker():
+    return None
+
 
 
 @dataclass

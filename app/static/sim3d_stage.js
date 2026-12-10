@@ -616,8 +616,9 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       return dPrev.scene;
     } catch (err) {
       const msg = err?.message || String(err);
-      sciMetaBox.textContent = `Error: ${msg}`;
-      onNotice?.(msg, "error");
+      const preserved = dynamicScenePayload ? ` Se conserva «${dynamicScenePayload.title}».` : "";
+      sciMetaBox.textContent = `No generado: ${msg}${preserved}`;
+      onNotice?.(`${msg}${preserved}`, "error");
       return null;
     } finally {
       dynBuildBtn.disabled = false;
@@ -910,14 +911,25 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   };
   gradBtn.onclick = () => {
     if (!dynamicScenePayload) {
-      void buildDynamicFromPrompt("z = sin(a*x)*cos(b*y)*exp(-0.15*(x^2+y^2)) mostrando el gradiente");
+      const msg = "Primero genera una superficie escalar z = f(x, y) o una superficie implícita F(x,y,z) = 0 para mostrar su gradiente.";
+      sciMetaBox.textContent = msg;
+      onNotice?.(msg, "info");
+      return;
+    }
+    const compat = dynamicScenePayload.compatible_tools;
+    if (Array.isArray(compat) && compat.length && !compat.includes("gradient")) {
+      const msg = "El gradiente escalar no aplica a esta geometría; usa las herramientas compatibles del modelo activo.";
+      sciMetaBox.textContent = msg;
+      onNotice?.(msg, "info");
       return;
     }
     void mutateDynamicScene({ show_gradient: !dynamicScenePayload.show_gradient });
   };
   secBtn.onclick = () => {
     if (!dynamicScenePayload) {
-      void buildDynamicFromPrompt("z = cos(r)*exp(-0.12*r^2) con sección transversal");
+      const msg = "Primero genera un modelo 3D compatible para aplicar una sección transversal.";
+      sciMetaBox.textContent = msg;
+      onNotice?.(msg, "info");
       return;
     }
     const enabled = !Boolean(dynamicScenePayload.cross_section?.enabled);

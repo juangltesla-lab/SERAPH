@@ -20,7 +20,9 @@ from uuid import uuid4
 
 from .scientific_scene import (
     ScientificSceneSessionStore,
+    UnresolvedScientificSceneError,
     build_scene_from_prompt,
+    build_scene_from_prompt_async,
     compile_scientific_scene,
     normalize_math_expr,
 )
@@ -168,9 +170,7 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
                     spec = dict(spec, title=str(args["title"]))
                 compiled = await asyncio.to_thread(compile_scientific_scene, spec, resolution=resolution)
             elif prompt:
-                compiled = await asyncio.to_thread(build_scene_from_prompt, prompt)
-                if resolution != "standard":
-                    compiled = await asyncio.to_thread(compile_scientific_scene, compiled["spec"], resolution=resolution)
+                compiled = await build_scene_from_prompt_async(prompt, resolution=resolution)
             else:
                 return {
                     "ok": False,

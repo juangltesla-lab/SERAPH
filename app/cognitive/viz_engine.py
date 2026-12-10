@@ -2420,8 +2420,8 @@ def infer_dynamic_viz_from_question(
         }
         return compile_visualization_spec(spec, sim_id=sim_id, param_overrides=parameters)
 
-    # 8. Campo vectorial explícito mencionado por el usuario
-    if "campo vectorial" in q:
+    # 8. Campo vectorial 2D solo cuando el usuario pide explícitamente un ejemplo 2D sin ecuación propia
+    if "campo vectorial 2d" in q and "=" not in question:
         spec = {
             "engine": "vector_field_2d",
             "title": "Campo vectorial 2D interactivo",

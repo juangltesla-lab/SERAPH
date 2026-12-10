@@ -1819,7 +1819,7 @@ class Session:
         elif action in {"sci3d_build", "sci3d_mutate", "sci3d_mutate_param", "sci3d_undo"}:
             from .cognitive.scientific_scene import (
                 ScientificSceneSessionStore,
-                build_scene_from_prompt,
+                build_scene_from_prompt_async,
                 compile_scientific_scene,
             )
             store = getattr(self, "_sci3d_store", None)
@@ -1850,7 +1850,7 @@ class Session:
                 try:
                     req_id = f"sci3d-{uuid4().hex[:10]}"
                     if action == "sci3d_build":
-                        compiled = await asyncio.to_thread(build_scene_from_prompt, str(cmd.get("prompt") or ""))
+                        compiled = await build_scene_from_prompt_async(str(cmd.get("prompt") or ""))
                         store.set_scene(compiled)
                         reply = f"{compiled['title']} lista en el Laboratorio 3D."
                     elif action == "sci3d_mutate":

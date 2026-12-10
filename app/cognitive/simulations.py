@@ -744,7 +744,13 @@ def catalog_simulations() -> list[dict]:
 
 def infer_simulation_kind(topic_text: str) -> str | None:
     q = _norm(topic_text)
-    if any(k in q for k in ("campo phi", "campo fi", "graviton", "limite newtoniano", "yukawa", "escalar-tensor", "brans-dicke", "perturbacion gravitacional")):
+    if (
+        any(k in q for k in ("yukawa", "brans-dicke", "escalar-tensor", "potencial efectivo", "perturbacion gravitacional"))
+        or (
+            any(k in q for k in ("campo phi", "campo fi"))
+            and any(k in q for k in ("yukawa", "newton", "perturbacion", "potencial", "acoplamiento", "contrasta", "efectiv"))
+        )
+    ):
         return "phi_gravity_perturbation"
     if any(k in q for k in ("tres cuerpos", "3 cuerpos", "three body", "three-body", "runge-kutta", "runge kutta", "rk4", "n cuerpos", "n-body")) and any(
         k in q for k in ("gravit", "cuerpos", "body", "orbita", "orbit", "rk4", "runge")
@@ -764,7 +770,7 @@ def infer_simulation_kind(topic_text: str) -> str | None:
         return "rlc_circuit"
     if any(k in q for k in ("maxwell", "electromagnet", "velocidad de la luz", "onda electromagnetica")):
         return "em_wave_propagation"
-    if any(k in q for k in ("pendulo", "espacio de fases", "lagrang", "hamilton", "dinamica", "simpl")):
+    if any(k in q for k in ("pendulo", "pendulum", "espacio de fases")):
         return "phase_space_pendulum"
     return None
 

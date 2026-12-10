@@ -1616,21 +1616,20 @@ def get_sci3d_state_endpoint(request: Request):
 
 
 @app.post("/api/sci3d/build")
-def build_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
+async def build_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
+    from .cognitive.scientific_scene import build_scene_from_prompt_async
     store = getattr(request.app.state, "sci3d_store", None)
     if store is None:
         store = request.app.state.sci3d_store = ScientificSceneSessionStore()
     resolution = str((body or {}).get("resolution") or "standard")
     try:
         if isinstance((body or {}).get("spec"), dict):
-            payload = compile_scientific_scene(body["spec"], resolution=resolution)
+            payload = await asyncio.to_thread(compile_scientific_scene, body["spec"], resolution=resolution)
         else:
             prompt = str((body or {}).get("prompt") or "").strip()
             if not prompt:
                 raise ValueError("Se requiere `prompt` o `spec` para construir la escena 3D.")
-            payload = build_scene_from_prompt(prompt)
-            if resolution != "standard":
-                payload = compile_scientific_scene(payload["spec"], resolution=resolution)
+            payload = await build_scene_from_prompt_async(prompt, resolution=resolution)
         store.set_scene(payload)
         return {"ok": True, "scene": payload}
     except ValueError as exc:

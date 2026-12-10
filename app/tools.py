@@ -2728,7 +2728,7 @@ class ToolRegistry:
 
             ToolSpec(
                 "physics.simulate_phi_gravity",
-                "Ejecuta una simulación numérica verificada del potencial gravitacional efectivo escalar-tensorial (campo φ tipo Yukawa vs límite newtoniano) y la evolución RK4 de perturbaciones δφ_k(t), abriendo el laboratorio con la gráfica.",
+                "SOLO cuando el usuario solicite EXPLÍCITAMENTE el potencial efectivo tipo Yukawa escalar-tensorial (campo φ con acoplamiento α y alcance λ) comparado con el límite newtoniano. JAMÁS la uses como sustituto silencioso para un campo escalar genérico o un campo φ cuya ecuación aún no se ha definido.",
                 "reversible",
                 {
                     "type": "object",
