@@ -1208,6 +1208,18 @@ async function handleUiCommand(cmd) {
   }
   if (action === "sci3d_load" && cmd.scene) {
     toggleSheet(null, false);
+    const incomingId = String(cmd.scene.scene_id || "");
+    const incomingRev = Number(cmd.revision || cmd.scene.revision || 1);
+    if (
+      window.__SERAPH_LAST_SCI3D_META__ &&
+      window.__SERAPH_LAST_SCI3D_META__.scene_id === incomingId &&
+      incomingRev < window.__SERAPH_LAST_SCI3D_META__.revision
+    ) {
+      ackOk = true;
+      ackDetail = "stale_revision_ignored";
+      return;
+    }
+    window.__SERAPH_LAST_SCI3D_META__ = { scene_id: incomingId, revision: incomingRev, request_id: cmd.request_id || "" };
     if (cmd.open_lab !== false) {
       labLockedForTurn = true;
       setMode("lab");
@@ -1216,7 +1228,26 @@ async function handleUiCommand(cmd) {
     const ok = Boolean(simCtrl?.loadDynamicScene?.(cmd.scene, { preserveCamera: Boolean(cmd.preserve_camera) }));
     syncUniversalGestureContext({ mode: "lab", tab: "calculus", calcDomain: "sim3d", objectId: cmd.scene.scene_id });
     ackOk = ok;
-    ackDetail = cmd.scene.scene_id || "sci3d";
+    ackDetail = `${cmd.scene.scene_id || "sci3d"}:rev${incomingRev}`;
+    return;
+  }
+  if (action === "sci3d_set_time") {
+    const simCtrl = lab.openSim3D?.();
+    if (simCtrl?.setSceneTime) {
+      simCtrl.setSceneTime(Number(cmd.t) || 0, cmd.playing);
+    }
+    ackOk = Boolean(simCtrl);
+    ackDetail = `t=${Number(cmd.t) || 0}`;
+    return;
+  }
+  if (action === "open_lab_module") {
+    toggleSheet(null, false);
+    labLockedForTurn = true;
+    setMode("lab");
+    const mod = String(cmd.module || "sim3d");
+    const res = lab.openModule?.(mod);
+    ackOk = Boolean(res);
+    ackDetail = `module:${mod}`;
     return;
   }
   if (action === "hologram_open") {

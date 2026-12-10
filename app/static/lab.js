@@ -4582,6 +4582,33 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       }
       return calculusCtrl?.openSim3D?.() || null;
     },
+    openModule(moduleName = "sim3d") {
+      const m = String(moduleName || "sim3d").toLowerCase().trim();
+      if (m === "sim3d" || m === "3d" || m === "simulacion_3d") {
+        return this.openSim3D();
+      }
+      if (m === "math_studio" || m === "mathstudio") {
+        return this.openMathStudio(null);
+      }
+      if (m === "cad" || m === "cad_studio") {
+        return this.openCadStudio(null);
+      }
+      if (m === "diferencial" || m === "multivariable" || m === "integral" || m === "vectorial" || m === "tensorial") {
+        if (activeTab !== "calculus" || !calculusCtrl || !container.querySelector(".calc-workbench")) {
+          activeTab = "calculus";
+          render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
+        }
+        calculusCtrl?.selectDomain?.(m);
+        return calculusCtrl;
+      }
+      const tabMap = { sim: "sim", simulation: "sim", simulacion: "sim", fluids: "fluids", fluidos: "fluids", astro: "astro", astronomia: "astro", hil: "hil", robotica: "hil", web: "web" };
+      const targetTab = tabMap[m] || "calculus";
+      if (activeTab === "astro" && targetTab !== "astro") releaseAladin();
+      activeTab = targetTab;
+      studioStore.saveSceneState({ activeLabTab: targetTab });
+      render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
+      return true;
+    },
     openCadStudio(model = null) {
       if (model) cadModelPayload = model;
       if (activeTab === "cad" && cadCtrl) {

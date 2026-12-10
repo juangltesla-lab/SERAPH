@@ -595,13 +595,49 @@ class FastCommandRouter:
                 "requires_ack": True,
                 "reply": f"Sección transversal en {axis} = {val:g} aplicada.",
             }
-        if re.search(r"\b(?:muestra(?:me)?|activa|dibuja)\s+(?:el\s+)?(?:campo\s+)?gradiente\b", q):
+        if re.search(r"\b(?:muestra(?:me)?|activa|dibuja|calcula)\s+(?:el\s+)?(?:campo\s+)?gradiente\b", q) and not EXPLANATION_PATTERNS.search(q):
+            m_pt = re.search(r"(?:en(?:\s+el\s+punto)?\s*)\(?\s*([+-]?\d+(?:[.,]\d+)?)\s*[,;]\s*([+-]?\d+(?:[.,]\d+)?)\s*\)?", q)
+            pt = [float(m_pt.group(1).replace(",", ".")), float(m_pt.group(2).replace(",", "."))] if m_pt else None
             return {
                 "action": "sci3d_mutate",
                 "show_gradient": True,
+                "gradient_point": pt,
                 "intent_class": "ACTION",
                 "requires_ack": True,
-                "reply": "Campo gradiente activado sobre la superficie.",
+                "reply": f"Gradiente evaluado en ({pt[0]:g}, {pt[1]:g})." if pt else "Campo gradiente activado sobre la superficie.",
+            }
+        m_tplane = re.search(
+            r"\b(?:muestra(?:me)?|dibuja|calcula|construye|traza)\s+(?:el\s+)?plano\s+tangente\b"
+            r"(?:.*?(?:en(?:\s+el\s+punto)?\s*)\(?\s*([+-]?\d+(?:[.,]\d+)?)\s*[,;]\s*([+-]?\d+(?:[.,]\d+)?)\s*\)?)?",
+            q,
+        )
+        if m_tplane and not EXPLANATION_PATTERNS.search(q):
+            x0 = float(m_tplane.group(1).replace(",", ".")) if m_tplane.group(1) else 0.0
+            y0 = float(m_tplane.group(2).replace(",", ".")) if m_tplane.group(2) else 0.0
+            return {
+                "action": "sci3d_mutate",
+                "tangent_point": [x0, y0],
+                "show_tangent_plane": True,
+                "show_gradient": True,
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": f"Plano tangente en ({x0:g}, {y0:g}) activado.",
+            }
+        if re.search(r"\b(?:muestra(?:me)?|activa|dibuja)\s+(?:los\s+)?vectores?\s+(?:normales?|tangentes?)\b", q) and not EXPLANATION_PATTERNS.search(q):
+            return {
+                "action": "sci3d_mutate",
+                "show_normals": True,
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": "Vectores tangentes y normales activados.",
+            }
+        if re.search(r"\b(?:muestra(?:me)?|activa|dibuja)\s+(?:las\s+)?curvas?\s+de\s+nivel\b", q) and not EXPLANATION_PATTERNS.search(q):
+            return {
+                "action": "sci3d_mutate",
+                "show_level_curves": True,
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": "Curvas de nivel activadas.",
             }
         m_param3d = re.search(
             r"\b(?:cambia|ajusta|pon|modifica|sube|baja)\s+(?:el\s+)?(?:parametro\s+)?([a-zA-Z]\w{0,10})\s+(?:a|por|=|en)\s+([+-]?\d+(?:[.,]\d+)?)\b",
@@ -623,15 +659,21 @@ class FastCommandRouter:
                     "reply": f"Parámetro {pname} actualizado a {pval:g}.",
                 }
         if re.search(
-            r"\b(?:genera|construye|grafica|muestra(?:me)?|crea|dibuja|simula)\b.*\b(?:superficie\s+(?:parametrica|implicita|3d|matematica|minimal|de\s+enneper)|z\s*\(?\s*x\s*,\s*y\s*\)?\s*=|z\s*=|cinta\s+de\s+mobius|helicoide|giroide|hiperboloide|sombrero\s+mexicano|atractor\s+de\s+lorenz|toro\s+parametrico)\b",
+            r"\b(?:genera|construye|grafica|muestra(?:me)?|crea|dibuja|simula|representa)\b.*"
+            r"(?:\b(?:superficie\s+(?:parametrica|implicita|3d|matematica|minimal|de\s+enneper|explicita)|"
+            r"cinta\s+de\s+m[oö]bius|m[oö]bius|helicoide|giroide|hiperboloide|sombrero\s+mexicano|"
+            r"atractor\s+de\s+lorenz|toro(?:\s+parametrico)?|toroide|esfera|elipsoide|cilindro|cono|"
+            r"paraboloide|silla\s+de\s+montar|botella\s+de\s+klein|enneper|"
+            r"(?:un\s+)anillo(?:\s+(?:3d|geometrico|matematico|toroidal))?|"
+            r"campo\s+vectorial)\b|\bz\s*(?:\(\s*x\s*,\s*y\s*\))?\s*=|\bf\s*\(\s*x\s*,\s*y\s*\)\s*=)",
             q,
-        ) and not EXPLANATION_PATTERNS.search(q):
+        ) and not EXPLANATION_PATTERNS.search(q) and not re.search(r"\b(?:cad\s+studio|en\s+cad|pieza\s+cad|carcasa|soporte|engranaje)\b", q):
             return {
                 "action": "sci3d_build",
                 "prompt": text.strip(),
                 "intent_class": "ACTION",
                 "requires_ack": True,
-                "reply": "Superficie 3D dinámica lista en el laboratorio.",
+                "reply": "Escena científica 3D generada en el laboratorio.",
             }
 
         # E. Observatorio astronómico rápido (navegación estable & análisis de puntero)
@@ -707,9 +749,13 @@ class FastCommandRouter:
             r"(?:^|(?:hazme|ponme|muestrame|quiero\s+ver)\s+(?:la\s+)?)(?:grafica(?:me|r)?|dibuja(?:me)?|traza(?:me)?|(?:grafica|simulacion)\s+de(?:\s+la\s+funcion)?|simula(?:me)?\s+la\s+funcion)\s+(.+)$",
             q,
         )
-        if m_plot and not re.search(r"\b(y\s+explica|detalladamente|paso\s+a\s+paso)\b", q):
+        if m_plot and not re.search(r"\b(y\s+explica|detalladamente|paso\s+a\s+paso)\b", q) and not re.search(
+            r"\b(esfera|elipsoide|toro|toroide|anillo|mobius|helicoide|giroide|cilindro|cono|paraboloide|hiperboloide|"
+            r"superficie|campo\s+escalar|campo\s+vectorial|campo\s+phi|campo\s+fi|z\s*=|f\s*\(\s*x\s*,\s*y\s*\))\b",
+            q,
+        ):
             expr_cand = spoken_spanish_to_expr(m_plot.group(1))
-            if expr_cand and len(expr_cand) <= 80 and not re.search(r"\b(estrellas|galaxia|nebulosa|aladin|binomio|pitagoras|fraccion|balanza|exponentes)\b", expr_cand):
+            if expr_cand and len(expr_cand) <= 80 and not re.search(r"\b(estrellas|galaxia|nebulosa|aladin|binomio|pitagoras|fraccion|balanza|exponentes|y)\b", expr_cand):
                 return {
                     "action": "fast_plot_function",
                     "expr": expr_cand,

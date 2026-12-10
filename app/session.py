@@ -644,15 +644,22 @@ class Session:
         ).to_dict()
         await self.send("state", value=value, visual_state=visual)
 
-    async def _dispatch_ui_events(self, ui_events: list[dict]):
+    async def _dispatch_ui_events(self, ui_events: list[dict]) -> list[dict]:
+        confirmations: list[dict] = []
         for ev in ui_events or []:
             action = ev.get("action")
             if action == "cognitive_status":
                 await self.send("cognitive_status", cognitive=ev.get("cognitive") or cognitive_router.status_snapshot(profile=self.profile))
             elif action == "refresh_status":
                 await self.emit_engine_statuses()
+            elif ev.get("require_ack"):
+                payload = {k: v for k, v in ev.items() if k != "require_ack"}
+                ack_ok, ack_ms, detail = await self.send_ui_with_ack(payload, timeout_s=float(ev.get("ack_timeout_s") or 2.2))
+                record(self.turn, "frontend_ack", ack_ms, "ok" if ack_ok else "timeout", f"{action}:{detail}")
+                confirmations.append({"action": action, "ok": ack_ok, "ms": round(ack_ms, 1), "detail": detail})
             else:
                 await self.send("ui_command", **ev)
+        return confirmations
 
     def _cancel_pending_voice_timer(self, *, clear_buffer: bool = False):
         task = self._pending_voice_task
@@ -1813,13 +1820,20 @@ class Session:
             from .cognitive.scientific_scene import (
                 ScientificSceneSessionStore,
                 build_scene_from_prompt,
+                compile_scientific_scene,
             )
             store = getattr(self, "_sci3d_store", None)
             if store is None:
-                store = getattr(self.socket.app.state, "sci3d_store", None)
-                if store is None:
+                app_state = getattr(self, "app_state", None)
+                if app_state is None and getattr(self, "socket", None) is not None:
+                    app_state = getattr(getattr(self.socket, "app", None), "state", None)
+                if app_state is not None:
+                    store = getattr(app_state, "sci3d_store", None)
+                    if store is None:
+                        store = ScientificSceneSessionStore()
+                        app_state.sci3d_store = store
+                else:
                     store = ScientificSceneSessionStore()
-                    self.socket.app.state.sci3d_store = store
                 self._sci3d_store = store
 
             if action == "sci3d_mutate_param" and store.active_payload is None and self.math_studio_scene is not None:
@@ -1828,22 +1842,50 @@ class Session:
                 mut = mutate_dsl_scene(self.math_studio_scene, cmd.get("raw_text") or f"cambia {cmd.get('param_name')} por {cmd.get('param_value')}")
                 if mut and mut.get("ok"):
                     self.math_studio_scene = mut
-                    req_id = f"req-{uuid.uuid4().hex[:10]}"
+                    req_id = f"req-{uuid4().hex[:10]}"
                     mut["request_id"] = req_id
                     ui_payload = {"action": "math_studio_open", "payload": mut, "request_id": req_id, "preserve_time": True, "morph": True, "open_lab": True}
                     reply = f"Actualizado {cmd.get('param_name')} a {cmd.get('param_value'):g}."
             else:
                 try:
+                    req_id = f"sci3d-{uuid4().hex[:10]}"
                     if action == "sci3d_build":
                         compiled = await asyncio.to_thread(build_scene_from_prompt, str(cmd.get("prompt") or ""))
                         store.set_scene(compiled)
-                        reply = f"{compiled['title']} lista en Simulación 3D."
+                        reply = f"{compiled['title']} lista en el Laboratorio 3D."
                     elif action == "sci3d_mutate":
-                        compiled = await asyncio.to_thread(
-                            store.mutate,
-                            show_gradient=cmd.get("show_gradient"),
-                            cross_section=cmd.get("cross_section"),
-                        )
+                        if cmd.get("tangent_point") is not None or cmd.get("gradient_point") is not None or cmd.get("show_normals") is not None or cmd.get("show_level_curves") is not None:
+                            if not store.active_payload or not isinstance(store.active_payload.get("spec"), dict):
+                                raise ValueError("No hay una escena 3D activa para modificar.")
+                            import copy as _copy
+                            next_spec = _copy.deepcopy(store.active_payload["spec"])
+                            next_spec["scene_id"] = store.active_payload["scene_id"]
+                            next_spec["revision"] = int(store.active_payload.get("revision") or 1) + 1
+                            if cmd.get("show_gradient") is not None:
+                                next_spec["show_gradient"] = bool(cmd["show_gradient"])
+                            if cmd.get("gradient_point") is not None:
+                                next_spec["gradient_point"] = list(cmd["gradient_point"])
+                            if cmd.get("tangent_point") is not None:
+                                next_spec["tangent_point"] = list(cmd["tangent_point"])
+                                next_spec["show_tangent_plane"] = bool(cmd.get("show_tangent_plane", True))
+                            if cmd.get("show_normals") is not None:
+                                next_spec["show_normals"] = bool(cmd["show_normals"])
+                            if cmd.get("show_level_curves") is not None:
+                                next_spec["show_level_curves"] = bool(cmd["show_level_curves"])
+                            compiled = await asyncio.to_thread(compile_scientific_scene, next_spec)
+                            store.set_scene(compiled)
+                            tp_info = (compiled.get("diagnostics") or {}).get("tangent_plane") or {}
+                            gr_info = (compiled.get("diagnostics") or {}).get("gradient_at_point") or {}
+                            if cmd.get("tangent_point") is not None and tp_info.get("equation_text"):
+                                reply = f"Plano tangente visible: {tp_info['equation_text']}."
+                            elif cmd.get("gradient_point") is not None and gr_info:
+                                reply = f"Gradiente en ({gr_info['x0']:g}, {gr_info['y0']:g}): ({gr_info['gx']:g}, {gr_info['gy']:g})."
+                        else:
+                            compiled = await asyncio.to_thread(
+                                store.mutate,
+                                show_gradient=cmd.get("show_gradient"),
+                                cross_section=cmd.get("cross_section"),
+                            )
                     elif action == "sci3d_mutate_param":
                         pname = str(cmd.get("param_name") or "")
                         pval = float(cmd.get("param_value") or 0.0)
@@ -1852,9 +1894,13 @@ class Session:
                     else:
                         compiled = await asyncio.to_thread(store.undo)
                         reply = "Estado anterior de la escena 3D restaurado."
+                    compiled = dict(compiled, request_id=req_id)
                     ui_payload = {
                         "action": "sci3d_load",
                         "scene": compiled,
+                        "request_id": req_id,
+                        "revision": int(compiled.get("revision") or 1),
+                        "scene_id": compiled.get("scene_id"),
                         "preserve_camera": action != "sci3d_build",
                         "open_lab": True,
                     }

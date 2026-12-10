@@ -82,6 +82,8 @@ def _infer_family(name: str) -> str:
         "agenda": "temporal",
         "simulation": "simulation",
         "physics": "simulation",
+        "sci3d": "sci3d",
+        "cad": "cad",
         "calculus": "calculus",
         "astro": "astronomy",
         "web": "web",
@@ -128,11 +130,13 @@ class ToolRegistry:
         from .cognitive.math_studio_tools import register_math_studio_tools
         from .cognitive.perception_tools import register_perception_tools
         from .cognitive.observatory_tools import register_observatory_tools
+        from .cognitive.sci3d_tools import register_sci3d_tools
         register_calculus_tools(self, ToolSpec)
         register_chronos_tools(self, ToolSpec)
         register_math_studio_tools(self, ToolSpec)
         register_perception_tools(self, ToolSpec)
         register_observatory_tools(self, ToolSpec)
+        register_sci3d_tools(self, ToolSpec)
 
     def register(self, spec: ToolSpec):
         if spec.name.startswith("astro.kronox_"):
@@ -255,9 +259,30 @@ class ToolRegistry:
         ):
             fams.add("fluids")
         if re.search(
-            r"\b(anillo|ojo|fondo|apariencia|estetica|color|perfil|voz|volumen|silencia|"
+            r"\b(esfera|elipsoide|toro|toroide|cinta\s+de\s+m[oö]bius|m[oö]bius|helicoide|giroide|gyroid|"
+            r"enneper|klein|cilindro|cono|paraboloide|hiperboloide|superficie\w*|campo\s+escalar|"
+            r"campo\s+vectorial|plano\s+tangente|curvas?\s+de\s+nivel|vectores?\s+(?:normales?|tangentes?)|"
+            r"hessian\w*|gradiente|secci[oó]n\s+transversal|multivariable|simulaci[oó]n\s+3d|motor\s+generativo)\b|"
+            r"\bz\s*(?:\(\s*x\s*,\s*y\s*\))?\s*=|\bf\s*\(\s*x\s*,\s*y\s*\)\s*=|\br\s*\(\s*u\s*,\s*v\s*\)|"
+            r"\b(?:genera|crea|dibuja|construye|grafica|muestra(?:me)?|simula)\s+(?:un\s+|una\s+)?anillo\b",
+            q,
+        ):
+            fams.add("sci3d")
+        if session is not None:
+            sci_store = getattr(session, "_sci3d_store", None)
+            if sci_store is not None and getattr(sci_store, "active_payload", None) is not None:
+                if re.search(
+                    r"\b(cambia\w*|ajusta\w*|modifica\w*|radio|semieje\w*|parametro\w*|gradiente|"
+                    r"plano\s+tangente|normal(?:es)?|tangente(?:s)?|seccion|corte|curvas?\s+de\s+nivel|"
+                    r"hessian\w*|rotacional|divergencia|tiempo|pausa|reanuda|escena\s+activa|herramientas)\b",
+                    q,
+                ):
+                    fams.add("sci3d")
+        if re.search(
+            r"\b(ojo|fondo|apariencia|estetica|color|perfil|voz|volumen|silencia|"
             r"fish|piper|google|modo\s+(?:entidad|pedagogico|laboratorio|memoria)|"
-            r"interfaz|pantalla|inicio|ajustes|camara|ecuacion|expresiv|parpadea|dinamismo)\b",
+            r"interfaz|pantalla|inicio|ajustes|camara|ecuacion|expresiv|parpadea|dinamismo|"
+            r"(?:tus|los)\s+anillos|anillos\s+(?:orbitales|de\s+seraph|a\s+|de\s+color)|\d+\s+anillos)\b",
             q,
         ):
             fams.add("interface")
