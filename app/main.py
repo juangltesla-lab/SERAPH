@@ -1645,6 +1645,12 @@ def mutate_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
         payload = store.mutate(
             param_updates=body.get("parameters") or body.get("param_updates"),
             show_gradient=body.get("show_gradient"),
+            gradient_point=body.get("gradient_point"),
+            show_tangent_plane=body.get("show_tangent_plane"),
+            tangent_point=body.get("tangent_point"),
+            show_normals=body.get("show_normals"),
+            show_level_curves=body.get("show_level_curves"),
+            show_field_lines=body.get("show_field_lines"),
             cross_section=body.get("cross_section"),
             resolution=str(body.get("resolution") or "standard"),
         )

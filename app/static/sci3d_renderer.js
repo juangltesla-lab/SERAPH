@@ -96,11 +96,47 @@ function buildLineNode(g) {
   return line;
 }
 
+function buildLineSegmentsNode(g) {
+  const geom = new THREE.BufferGeometry();
+  const verts = new Float32Array(g.vertices || []);
+  geom.setAttribute("position", new THREE.BufferAttribute(verts, 3));
+  const mat = new THREE.LineBasicMaterial({
+    color: new THREE.Color(g.color || "#fbbf24"),
+    transparent: true,
+    opacity: 0.9,
+  });
+  const segs = new THREE.LineSegments(geom, mat);
+  segs.name = String(g.id || "line_segments");
+  segs.userData = { sciId: g.id, kind: "line_segments", name: g.name || g.id, vertexCount: verts.length / 3 };
+  return segs;
+}
+
+function buildPointsNode(g) {
+  const grp = new THREE.Group();
+  grp.name = String(g.id || "points");
+  grp.userData = { sciId: g.id, kind: "points", name: g.name || g.id };
+  const pts = Array.isArray(g.points) ? g.points : [];
+  for (const p of pts) {
+    if (!Array.isArray(p.pos) || p.pos.length < 3) continue;
+    const rad = Math.max(0.04, Math.min(0.35, Number(p.radius) || 0.1));
+    const mat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(p.color || g.color || "#fbbf24"),
+      emissive: new THREE.Color(p.color || g.color || "#fbbf24"),
+      emissiveIntensity: 0.45,
+      roughness: 0.22,
+    });
+    const sp = new THREE.Mesh(new THREE.SphereGeometry(rad, 16, 12), mat);
+    sp.position.set(p.pos[0], p.pos[1], p.pos[2]);
+    grp.add(sp);
+  }
+  return grp;
+}
+
 function buildVectorsNode(g) {
   const grp = new THREE.Group();
   grp.name = String(g.id || "vectors");
   grp.userData = { sciId: g.id, kind: "vectors", name: g.name || g.id };
-  const colorHex = new THREE.Color(g.color || "#38bdf8").getHex();
+  const defaultHex = new THREE.Color(g.color || "#38bdf8").getHex();
   const arr = Array.isArray(g.vectors) ? g.vectors : [];
   for (const v of arr) {
     if (!Array.isArray(v.origin) || !Array.isArray(v.dir)) continue;
@@ -108,6 +144,7 @@ function buildVectorsNode(g) {
     const len = dir.length();
     if (len < 1e-4) continue;
     const origin = new THREE.Vector3(v.origin[0], v.origin[1], v.origin[2]);
+    const colorHex = v.color ? new THREE.Color(v.color).getHex() : defaultHex;
     const arrow = new THREE.ArrowHelper(dir.normalize(), origin, len, colorHex, Math.min(0.18, len * 0.32), Math.min(0.10, len * 0.2));
     grp.add(arrow);
   }
@@ -227,6 +264,8 @@ export function buildOrUpdateDynamicGroup(existingGroup, payload) {
   for (const g of geometries) {
     if (g.kind === "mesh") root.add(buildMeshNode(g));
     else if (g.kind === "line") root.add(buildLineNode(g));
+    else if (g.kind === "line_segments") root.add(buildLineSegmentsNode(g));
+    else if (g.kind === "points") root.add(buildPointsNode(g));
     else if (g.kind === "vectors") root.add(buildVectorsNode(g));
     else if (g.kind === "particles") root.add(buildParticlesNode(g));
   }
@@ -252,7 +291,26 @@ export function applyTemporalInterpolation(group, uNorm) {
     const f0 = frames[i0];
     const f1 = frames[i1];
 
-    if (child.userData.kind === "mesh" && Array.isArray(f0.y) && Array.isArray(f1.y)) {
+    if (child.userData.kind === "mesh" && Array.isArray(f0.positions) && Array.isArray(f1.positions)) {
+      const solid = child.children[0];
+      const geom = solid?.geometry;
+      const posAttr = geom?.getAttribute?.("position");
+      const colAttr = geom?.getAttribute?.("color");
+      if (posAttr && f0.positions.length === posAttr.array.length) {
+        for (let k = 0; k < posAttr.array.length; k++) {
+          posAttr.array[k] = f0.positions[k] + (f1.positions[k] - f0.positions[k]) * alpha;
+        }
+        posAttr.needsUpdate = true;
+        geom.computeVertexNormals();
+        if (colAttr && Array.isArray(f0.colors) && Array.isArray(f1.colors) && f0.colors.length === colAttr.array.length) {
+          for (let k = 0; k < colAttr.array.length; k++) {
+            colAttr.array[k] = f0.colors[k] + (f1.colors[k] - f0.colors[k]) * alpha;
+          }
+          colAttr.needsUpdate = true;
+        }
+        updated = true;
+      }
+    } else if (child.userData.kind === "mesh" && Array.isArray(f0.y) && Array.isArray(f1.y)) {
       const solid = child.children[0];
       const geom = solid?.geometry;
       const posAttr = geom?.getAttribute?.("position");

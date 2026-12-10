@@ -214,30 +214,152 @@ def compile_safe_numpy_expr(expr: str, allowed_vars: set[str]):
     return evaluator
 
 
-def sympy_metadata_for_explicit(expr: str, param_names: list[str]) -> dict[str, str]:
-    """Deriva LaTeX exacto y gradiente simbólico (∂f/∂x, ∂f/∂y) vía SymPy."""
+def _fmt_num_clean(v: float) -> str:
+    if abs(v) < 1e-9:
+        return "0"
+    if abs(v - round(v)) < 1e-6:
+        return str(int(round(v)))
+    return f"{v:.4g}"
+
+
+def _format_tangent_plane_eq(fx0: float, fy0: float, c0: float) -> tuple[str, str]:
+    """Formatea exactamente la ecuación z = fx0*x + fy0*y + c0 en texto y LaTeX."""
+    terms_txt: list[str] = []
+    terms_tex: list[str] = []
+
+    def _add_var(coef: float, var: str) -> None:
+        if abs(coef) < 1e-9:
+            return
+        sign = "-" if coef < 0 else "+"
+        mag = abs(coef)
+        mag_s = "" if abs(mag - 1.0) < 1e-6 else _fmt_num_clean(mag)
+        if not terms_txt:
+            prefix = "-" if coef < 0 else ""
+            terms_txt.append(f"{prefix}{mag_s}{var}")
+            terms_tex.append(f"{prefix}{mag_s}{var}")
+        else:
+            terms_txt.append(f" {sign} {mag_s}{var}")
+            terms_tex.append(f" {sign} {mag_s}{var}")
+
+    _add_var(fx0, "x")
+    _add_var(fy0, "y")
+    if abs(c0) >= 1e-9 or not terms_txt:
+        c_s = _fmt_num_clean(abs(c0))
+        if not terms_txt:
+            prefix = "-" if c0 < 0 else ""
+            terms_txt.append(f"{prefix}{c_s}")
+            terms_tex.append(f"{prefix}{c_s}")
+        else:
+            sign = "-" if c0 < 0 else "+"
+            terms_txt.append(f" {sign} {c_s}")
+            terms_tex.append(f" {sign} {c_s}")
+    rhs_txt = "".join(terms_txt)
+    rhs_tex = "".join(terms_tex)
+    return f"z = {rhs_txt}", f"z = {rhs_tex}"
+
+
+def sympy_metadata_for_explicit(expr: str, param_names: list[str]) -> dict[str, Any]:
+    """Deriva LaTeX exacto, derivadas parciales, gradiente y matriz Hessiana vía SymPy."""
     clean = normalize_math_expr(expr)
     try:
         local_syms = {v: sp.Symbol(v, real=True) for v in (["x", "y", "t", "r"] + list(param_names))}
         local_dict = {**_SAFE_SP_FUNCS, **local_syms}
-        parsed = sp.sympify(clean.replace("hypot(x, y)", "sqrt(x**2 + y**2)").replace("hypot(x,y)", "sqrt(x**2 + y**2)"), locals=local_dict)
+        parsed = sp.sympify(
+            clean.replace("hypot(x, y)", "sqrt(x**2 + y**2)").replace("hypot(x,y)", "sqrt(x**2 + y**2)"),
+            locals=local_dict,
+        )
         if "r" in [str(s) for s in parsed.free_symbols]:
             parsed = parsed.subs(local_syms["r"], sp.sqrt(local_syms["x"] ** 2 + local_syms["y"] ** 2))
-        dfx = sp.diff(parsed, local_syms["x"])
-        dfy = sp.diff(parsed, local_syms["y"])
+        sx, sy = local_syms["x"], local_syms["y"]
+        dfx = sp.simplify(sp.diff(parsed, sx))
+        dfy = sp.simplify(sp.diff(parsed, sy))
+        fxx = sp.simplify(sp.diff(dfx, sx))
+        fxy = sp.simplify(sp.diff(dfx, sy))
+        fyy = sp.simplify(sp.diff(dfy, sy))
+        det_h = sp.simplify(fxx * fyy - fxy ** 2)
+        hess_mat = sp.Matrix([[fxx, fxy], [fxy, fyy]])
         return {
             "latex": f"z(x,y) = {sp.latex(parsed)}",
             "grad_x_expr": str(dfx),
             "grad_y_expr": str(dfy),
+            "partial_x_latex": rf"\frac{{\partial z}}{{\partial x}} = {sp.latex(dfx)}",
+            "partial_y_latex": rf"\frac{{\partial z}}{{\partial y}} = {sp.latex(dfy)}",
             "gradient_latex": rf"\nabla z = \left({sp.latex(dfx)},\; {sp.latex(dfy)}\right)",
+            "hessian_latex": rf"H(x,y) = {sp.latex(hess_mat)}",
+            "det_hessian_latex": rf"\det H = {sp.latex(det_h)}",
+            "parsed_expr": parsed,
+            "dfx_expr": dfx,
+            "dfy_expr": dfy,
+            "fxx_expr": fxx,
+            "fxy_expr": fxy,
+            "fyy_expr": fyy,
+            "symbols": local_syms,
         }
     except Exception:
         return {
             "latex": f"z(x,y) = {clean}",
             "grad_x_expr": "",
             "grad_y_expr": "",
+            "partial_x_latex": "",
+            "partial_y_latex": "",
             "gradient_latex": "",
+            "hessian_latex": "",
+            "det_hessian_latex": "",
         }
+
+
+def _extract_level_curves_2d(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    Z: np.ndarray,
+    *,
+    cx: float,
+    cy: float,
+    vis_scale: float,
+    z_scale: float,
+    n_levels: int = 7,
+    project_y: float | None = None,
+) -> list[float]:
+    """Extrae segmentos de curvas de nivel z = c con Marching Squares en 2D."""
+    zmin = float(np.nanmin(Z))
+    zmax = float(np.nanmax(Z))
+    if not math.isfinite(zmin) or not math.isfinite(zmax) or (zmax - zmin) < 1e-6:
+        return []
+    levels = np.linspace(zmin + 0.1 * (zmax - zmin), zmax - 0.1 * (zmax - zmin), n_levels)
+    ny, nx = Z.shape
+    segs: list[float] = []
+    for c in levels:
+        for j in range(ny - 1):
+            y0, y1 = float(ys[j]), float(ys[j + 1])
+            for i in range(nx - 1):
+                v00 = float(Z[j, i] - c)
+                v10 = float(Z[j, i + 1] - c)
+                v11 = float(Z[j + 1, i + 1] - c)
+                v01 = float(Z[j + 1, i] - c)
+                if (v00 > 0 and v10 > 0 and v11 > 0 and v01 > 0) or (v00 < 0 and v10 < 0 and v11 < 0 and v01 < 0):
+                    continue
+                x0, x1 = float(xs[i]), float(xs[i + 1])
+                pts: list[tuple[float, float]] = []
+                edges = [
+                    ((x0, y0, v00), (x1, y0, v10)),
+                    ((x1, y0, v10), (x1, y1, v11)),
+                    ((x1, y1, v11), (x0, y1, v01)),
+                    ((x0, y1, v01), (x0, y0, v00)),
+                ]
+                for (ax, ay, va), (bx, by, vb) in edges:
+                    if (va >= 0 and vb < 0) or (va < 0 and vb >= 0):
+                        denom = vb - va
+                        t = 0.5 if abs(denom) < 1e-12 else max(0.0, min(1.0, -va / denom))
+                        pts.append((ax + t * (bx - ax), ay + t * (by - ay)))
+                if len(pts) >= 2:
+                    py_val = float(c * z_scale + 0.03) if project_y is None else float(project_y)
+                    for k in range(0, len(pts) - 1, 2):
+                        pA, pB = pts[k], pts[k + 1]
+                        segs.extend([
+                            round((pA[0] - cx) * vis_scale, 4), round(py_val, 4), round((pA[1] - cy) * vis_scale, 4),
+                            round((pB[0] - cx) * vis_scale, 4), round(py_val, 4), round((pB[1] - cy) * vis_scale, 4),
+                        ])
+    return segs
 
 
 def _colormap_scientific(vals: np.ndarray, palette: str = "seraph_cyan_gold") -> list[float]:
@@ -445,6 +567,210 @@ def _build_explicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
         })
 
     sym = sympy_metadata_for_explicit(expr, param_names)
+    z_scale = min(vis_scale, 1.35)
+
+    def _eval_point_calculus(px: float, py: float) -> dict[str, Any]:
+        """Evalúa exactamente f, ∇f y Hessiano en (px, py) vía SymPy con respaldo numérico."""
+        subs_map = {}
+        syms = sym.get("symbols") or {}
+        if syms:
+            subs_map[syms["x"]] = float(px)
+            subs_map[syms["y"]] = float(py)
+            if "t" in syms:
+                subs_map[syms["t"]] = float(t0)
+            for pname, pval in params.items():
+                if pname in syms:
+                    subs_map[syms[pname]] = float(pval)
+        try:
+            if sym.get("parsed_expr") is not None:
+                z0_val = float(sym["parsed_expr"].evalf(subs=subs_map))
+                gx_val = float(sym["dfx_expr"].evalf(subs=subs_map))
+                gy_val = float(sym["dfy_expr"].evalf(subs=subs_map))
+                fxx_val = float(sym["fxx_expr"].evalf(subs=subs_map))
+                fxy_val = float(sym["fxy_expr"].evalf(subs=subs_map))
+                fyy_val = float(sym["fyy_expr"].evalf(subs=subs_map))
+            else:
+                raise ValueError("no_sympy")
+        except Exception:
+            eps = 1e-4
+            z0_val = float(fn(x=px, y=py, r=math.hypot(px, py), t=t0, **params))
+            zp_x = float(fn(x=px + eps, y=py, r=math.hypot(px + eps, py), t=t0, **params))
+            zm_x = float(fn(x=px - eps, y=py, r=math.hypot(px - eps, py), t=t0, **params))
+            zp_y = float(fn(x=px, y=py + eps, r=math.hypot(px, py + eps), t=t0, **params))
+            zm_y = float(fn(x=px, y=py - eps, r=math.hypot(px, py - eps), t=t0, **params))
+            gx_val = (zp_x - zm_x) / (2 * eps)
+            gy_val = (zp_y - zm_y) / (2 * eps)
+            fxx_val = (zp_x - 2 * z0_val + zm_x) / (eps * eps)
+            fyy_val = (zp_y - 2 * z0_val + zm_y) / (eps * eps)
+            zpp = float(fn(x=px + eps, y=py + eps, r=math.hypot(px + eps, py + eps), t=t0, **params))
+            zpm = float(fn(x=px + eps, y=py - eps, r=math.hypot(px + eps, py - eps), t=t0, **params))
+            zmp = float(fn(x=px - eps, y=py + eps, r=math.hypot(px - eps, py + eps), t=t0, **params))
+            zmm = float(fn(x=px - eps, y=py - eps, r=math.hypot(px - eps, py - eps), t=t0, **params))
+            fxy_val = (zpp - zpm - zmp + zmm) / (4 * eps * eps)
+        det_val = fxx_val * fyy_val - fxy_val * fxy_val
+        grad_norm = math.hypot(gx_val, gy_val)
+        if grad_norm < 1e-4:
+            if det_val > 1e-6 and fxx_val > 0:
+                crit_cls = "mínimo local"
+            elif det_val > 1e-6 and fxx_val < 0:
+                crit_cls = "máximo local"
+            elif det_val < -1e-6:
+                crit_cls = "punto silla"
+            else:
+                crit_cls = "crítico degenerado"
+        else:
+            crit_cls = "punto regular (∇f ≠ 0)"
+        return {
+            "x0": round(float(px), 6),
+            "y0": round(float(py), 6),
+            "z0": round(float(z0_val), 6),
+            "gx": round(float(gx_val), 6),
+            "gy": round(float(gy_val), 6),
+            "norm": round(float(grad_norm), 6),
+            "hessian": [[round(float(fxx_val), 6), round(float(fxy_val), 6)], [round(float(fxy_val), 6), round(float(fyy_val), 6)]],
+            "det_hessian": round(float(det_val), 6),
+            "classification": crit_cls,
+        }
+
+    # Evaluación puntual del gradiente y/o plano tangente en (x0, y0)
+    grad_point_diag = None
+    tangent_plane_diag = None
+    hessian_point_diag = None
+    pt_raw = obj.get("tangent_point") or obj.get("gradient_point")
+    want_tangent = bool(obj.get("show_tangent_plane") or obj.get("tangent_point") is not None)
+    if pt_raw is not None and isinstance(pt_raw, (list, tuple)) and len(pt_raw) >= 2:
+        px, py = float(pt_raw[0]), float(pt_raw[1])
+        pt_calc = _eval_point_calculus(px, py)
+        grad_point_diag = {
+            "x0": pt_calc["x0"], "y0": pt_calc["y0"], "z0": pt_calc["z0"],
+            "gx": pt_calc["gx"], "gy": pt_calc["gy"], "norm": pt_calc["norm"],
+        }
+        hessian_point_diag = {
+            "x0": pt_calc["x0"], "y0": pt_calc["y0"],
+            "matrix": pt_calc["hessian"],
+            "det": pt_calc["det_hessian"],
+            "classification": pt_calc["classification"],
+        }
+        # Vector gradiente destacado en (x0, y0, z0)
+        if obj.get("show_gradient") or want_tangent:
+            gmag = max(1e-6, pt_calc["norm"])
+            g_scale = min(1.3, 0.45 + 0.18 * math.log1p(gmag)) / gmag
+            p_vis = [
+                round((px - cx) * vis_scale, 4),
+                round(pt_calc["z0"] * z_scale + 0.05, 4),
+                round((py - cy) * vis_scale, 4),
+            ]
+            geoms.append({
+                "id": f"{obj.get('id') or 'surface_0'}_grad_point",
+                "kind": "vectors",
+                "name": f"∇z({px:g}, {py:g}) = ({pt_calc['gx']:g}, {pt_calc['gy']:g})",
+                "vectors": [{
+                    "origin": p_vis,
+                    "dir": [round(pt_calc["gx"] * g_scale, 4), round(min(0.6, gmag * 0.12), 4), round(pt_calc["gy"] * g_scale, 4)],
+                    "mag": pt_calc["norm"],
+                    "color": "#fbbf24",
+                }],
+                "color": "#fbbf24",
+                "metadata": {"type": "gradient_at_point", **grad_point_diag},
+            })
+            geoms.append({
+                "id": f"{obj.get('id') or 'surface_0'}_anchor_point",
+                "kind": "points",
+                "name": f"Punto ({px:g}, {py:g}, {pt_calc['z0']:g})",
+                "points": [{"pos": p_vis, "color": "#fbbf24", "radius": 0.11}],
+            })
+
+        if want_tangent:
+            fx0, fy0, z0_v = pt_calc["gx"], pt_calc["gy"], pt_calc["z0"]
+            c0 = z0_v - fx0 * px - fy0 * py
+            eq_txt, eq_tex = _format_tangent_plane_eq(fx0, fy0, c0)
+            tangent_plane_diag = {
+                "x0": pt_calc["x0"], "y0": pt_calc["y0"], "z0": pt_calc["z0"],
+                "fx": fx0, "fy": fy0, "c0": round(float(c0), 6),
+                "equation_text": eq_txt,
+                "equation_latex": eq_tex,
+            }
+            half = max(0.7, min(1.8, span_xy * 0.22))
+            tx_grid = np.linspace(px - half, px + half, 12)
+            ty_grid = np.linspace(py - half, py + half, 12)
+            TX, TY = np.meshgrid(tx_grid, ty_grid)
+            TZ = np.clip(z0_v + fx0 * (TX - px) + fy0 * (TY - py), -25.0, 25.0)
+            tvx = (TX - cx) * vis_scale
+            tvz = (TY - cy) * vis_scale
+            tvy = TZ * z_scale + 0.02
+            tnrm = _compute_grid_normals(tvx, tvy, tvz)
+            geoms.append({
+                "id": f"{obj.get('id') or 'surface_0'}_tangent_plane",
+                "kind": "mesh",
+                "name": f"Plano tangente: {eq_txt}",
+                "vertices": np.round(np.stack([tvx, tvy, tvz], axis=-1).reshape(-1), 4).tolist(),
+                "indices": _grid_triangle_indices(12, 12),
+                "normals": np.round(tnrm.reshape(-1), 4).tolist(),
+                "color": "#fbbf24",
+                "material": {
+                    "color": "#fbbf24",
+                    "opacity": 0.42,
+                    "roughness": 0.25,
+                    "metalness": 0.1,
+                    "wireframe_overlay": True,
+                    "double_sided": True,
+                },
+                "frames": [],
+                "metadata": {"type": "tangent_plane", **tangent_plane_diag},
+            })
+
+    # Curvas de nivel opcionales (z = c)
+    if obj.get("show_level_curves"):
+        lv_surface = _extract_level_curves_2d(xs, ys, Z0, cx=cx, cy=cy, vis_scale=vis_scale, z_scale=z_scale, n_levels=7)
+        if lv_surface:
+            geoms.append({
+                "id": f"{obj.get('id') or 'surface_0'}_level_curves",
+                "kind": "line_segments",
+                "name": "Curvas de nivel z = c",
+                "vertices": lv_surface,
+                "color": "#fbbf24",
+                "metadata": {"type": "level_curves", "levels": 7},
+            })
+
+    # Sección transversal horizontal z = c adicional
+    if isinstance(cs, dict) and cs.get("enabled") and str(cs.get("axis") or "").lower() == "z":
+        z_cut = float(cs.get("value") or 0.0)
+        segs_z = _extract_level_curves_2d(xs, ys, Z0, cx=cx, cy=cy, vis_scale=vis_scale, z_scale=z_scale, n_levels=1)
+        # Re-extraer específicamente al nivel z_cut
+        segs_exact: list[float] = []
+        for j in range(ny - 1):
+            for i in range(nx - 1):
+                vals = [float(Z0[j, i] - z_cut), float(Z0[j, i + 1] - z_cut), float(Z0[j + 1, i + 1] - z_cut), float(Z0[j + 1, i] - z_cut)]
+                if all(v > 0 for v in vals) or all(v < 0 for v in vals):
+                    continue
+                x0c, x1c, y0c, y1c = float(xs[i]), float(xs[i + 1]), float(ys[j]), float(ys[j + 1])
+                pts_c = []
+                for (ax, ay, va), (bx, by, vb) in [
+                    ((x0c, y0c, vals[0]), (x1c, y0c, vals[1])),
+                    ((x1c, y0c, vals[1]), (x1c, y1c, vals[2])),
+                    ((x1c, y1c, vals[2]), (x0c, y1c, vals[3])),
+                    ((x0c, y1c, vals[3]), (x0c, y0c, vals[0])),
+                ]:
+                    if (va >= 0 and vb < 0) or (va < 0 and vb >= 0):
+                        denom = vb - va
+                        t_i = 0.5 if abs(denom) < 1e-12 else max(0.0, min(1.0, -va / denom))
+                        pts_c.append((ax + t_i * (bx - ax), ay + t_i * (by - ay)))
+                if len(pts_c) >= 2:
+                    py_c = round(z_cut * z_scale + 0.04, 4)
+                    segs_exact.extend([
+                        round((pts_c[0][0] - cx) * vis_scale, 4), py_c, round((pts_c[0][1] - cy) * vis_scale, 4),
+                        round((pts_c[1][0] - cx) * vis_scale, 4), py_c, round((pts_c[1][1] - cy) * vis_scale, 4),
+                    ])
+        if segs_exact or segs_z:
+            geoms.append({
+                "id": f"{obj.get('id') or 'surface_0'}_section_z",
+                "kind": "line_segments",
+                "name": f"Sección horizontal (z = {z_cut:.2f})",
+                "vertices": segs_exact or segs_z,
+                "color": "#fbbf24",
+                "metadata": {"axis": "z", "value": z_cut},
+            })
+
     diag = {
         "kind": "explicit_surface",
         "z_min": round(float(np.min(Z0)), 5),
@@ -455,8 +781,18 @@ def _build_explicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
         "finite_ok": bool(np.all(np.isfinite(Z0))),
         "has_time_animation": has_t,
         "sympy_latex": sym["latex"],
+        "partial_x_latex": sym.get("partial_x_latex", ""),
+        "partial_y_latex": sym.get("partial_y_latex", ""),
         "gradient_latex": sym["gradient_latex"],
+        "hessian_latex": sym.get("hessian_latex", ""),
+        "det_hessian_latex": sym.get("det_hessian_latex", ""),
     }
+    if grad_point_diag:
+        diag["gradient_at_point"] = grad_point_diag
+    if tangent_plane_diag:
+        diag["tangent_plane"] = tangent_plane_diag
+    if hessian_point_diag:
+        diag["hessian_at_point"] = hessian_point_diag
     return geoms, diag
 
 
@@ -479,14 +815,72 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
     vs = np.linspace(float(v_dom[0]), float(v_dom[1]), nv)
     U, V = np.meshgrid(us, vs)
 
-    X = np.broadcast_to(fx(u=U, v=V, t=0.0, **params), U.shape).astype(np.float64)
-    Y = np.broadcast_to(fy(u=U, v=V, t=0.0, **params), U.shape).astype(np.float64)
-    Z = np.broadcast_to(fz(u=U, v=V, t=0.0, **params), U.shape).astype(np.float64)
+    t_range = obj.get("t_range")
+    has_t = bool(
+        re.search(r"\bt\b", normalize_math_expr(x_expr))
+        or re.search(r"\bt\b", normalize_math_expr(y_expr))
+        or re.search(r"\bt\b", normalize_math_expr(z_expr))
+        or t_range
+    )
+    t0 = float(t_range[0]) if isinstance(t_range, (list, tuple)) and len(t_range) >= 2 else 0.0
+    t1 = float(t_range[1]) if isinstance(t_range, (list, tuple)) and len(t_range) >= 2 else (6.2832 if has_t else 0.0)
 
-    # Normalizar tamaño visual a radio ~2.6 preservando relaciones de aspecto exactas
+    def eval_param_t(tv: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        Xe = np.broadcast_to(fx(u=U, v=V, t=tv, **params), U.shape).astype(np.float64)
+        Ye = np.broadcast_to(fy(u=U, v=V, t=tv, **params), U.shape).astype(np.float64)
+        Ze = np.broadcast_to(fz(u=U, v=V, t=tv, **params), U.shape).astype(np.float64)
+        return Xe, Ye, Ze
+
+    X, Y, Z = eval_param_t(t0)
+
+    # Preservar escala unitaria exacta hasta radio 3.6 para inspección geométrica directa
     max_abs = float(max(np.max(np.abs(X)), np.max(np.abs(Y)), np.max(np.abs(Z)), 1e-4))
-    vis_scale = min(1.0, 2.8 / max_abs) if max_abs > 3.4 else (2.4 / max_abs if max_abs < 0.8 else 1.0)
+    vis_scale = min(1.0, 3.2 / max_abs) if max_abs > 3.6 else (2.4 / max_abs if max_abs < 0.7 else 1.0)
     vx, vy, vz = X * vis_scale, Z * vis_scale, Y * vis_scale
+
+    # Geometría diferencial real: vectores tangentes r_u, r_v, normales N, área y curvaturas (H, K)
+    du_step = (float(u_dom[1]) - float(u_dom[0])) / max(1, nu - 1)
+    dv_step = (float(v_dom[1]) - float(v_dom[0])) / max(1, nv - 1)
+    pts_math = np.stack([X, Y, Z], axis=-1)
+    r_v_grid, r_u_grid = np.gradient(pts_math, dv_step, du_step, axis=(0, 1))
+    cross_uv = np.cross(r_u_grid, r_v_grid)
+    dA = np.linalg.norm(cross_uv, axis=-1)
+    surface_area = float(np.sum(dA) * du_step * dv_step)
+    N_math = np.where(dA[..., None] > 1e-9, cross_uv / np.maximum(dA[..., None], 1e-9), np.array([0.0, 0.0, 1.0]))
+
+    # Primera y segunda formas fundamentales para curvatura media y gaussiana en zona interior regular
+    E = np.sum(r_u_grid * r_u_grid, axis=-1)
+    F_ff = np.sum(r_u_grid * r_v_grid, axis=-1)
+    G_ff = np.sum(r_v_grid * r_v_grid, axis=-1)
+    _, r_uu = np.gradient(r_u_grid, dv_step, du_step, axis=(0, 1))
+    r_vv, r_uv = np.gradient(r_v_grid, dv_step, du_step, axis=(0, 1))
+    L_ff = np.sum(r_uu * N_math, axis=-1)
+    M_ff = np.sum(r_uv * N_math, axis=-1)
+    N_ff = np.sum(r_vv * N_math, axis=-1)
+    denom_ff = np.maximum(1e-8, E * G_ff - F_ff * F_ff)
+    interior = (slice(2, max(3, nv - 2)), slice(2, max(3, nu - 2)))
+    K_gauss = (L_ff[interior] * N_ff[interior] - M_ff[interior] ** 2) / denom_ff[interior]
+    H_mean = (E[interior] * N_ff[interior] - 2.0 * F_ff[interior] * M_ff[interior] + G_ff[interior] * L_ff[interior]) / (2.0 * denom_ff[interior])
+    k_median = float(np.nanmedian(np.clip(K_gauss, -1e3, 1e3))) if K_gauss.size else 0.0
+    h_median = float(np.nanmedian(np.clip(H_mean, -1e3, 1e3))) if H_mean.size else 0.0
+
+    # Muestra verificada de marco tangente/normal en el punto regular central (o indicado)
+    cj, ci = nv // 2, nu // 2
+    if dA[cj, ci] < 1e-6:
+        cj, ci = max(1, nv // 3), max(1, nu // 3)
+    ru_s = r_u_grid[cj, ci]
+    rv_s = r_v_grid[cj, ci]
+    nm_s = N_math[cj, ci]
+    surface_frame = {
+        "u0": round(float(us[ci]), 5),
+        "v0": round(float(vs[cj]), 5),
+        "point": [round(float(X[cj, ci]), 5), round(float(Y[cj, ci]), 5), round(float(Z[cj, ci]), 5)],
+        "r_u": [round(float(c), 5) for c in ru_s],
+        "r_v": [round(float(c), 5) for c in rv_s],
+        "normal": [round(float(c), 5) for c in nm_s],
+        "dot_ru_n": round(float(np.dot(ru_s, nm_s)), 8),
+        "dot_rv_n": round(float(np.dot(rv_s, nm_s)), 8),
+    }
 
     normals = _compute_grid_normals(vx, vy, vz)
     verts = np.stack([vx, vy, vz], axis=-1).reshape(-1)
@@ -494,7 +888,21 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
     mag = np.sqrt(X * X + Y * Y + Z * Z)
     colors = _colormap_scientific(Z if float(np.ptp(Z)) > 1e-5 else mag, obj.get("palette", "seraph_cyan_gold"))
 
-    geom = {
+    frames: list[dict[str, Any]] = []
+    if has_t and t1 > t0:
+        n_frames = 14 if resolution == "preview" else 22
+        for fi in range(n_frames):
+            tf = t0 + (t1 - t0) * (fi / max(1, n_frames - 1))
+            Xf, Yf, Zf = eval_param_t(tf)
+            vxf, vyf, vzf = Xf * vis_scale, Zf * vis_scale, Yf * vis_scale
+            pts_f = np.stack([vxf, vyf, vzf], axis=-1).reshape(-1)
+            frames.append({
+                "t": round(tf, 4),
+                "positions": np.round(pts_f, 4).tolist(),
+                "colors": _colormap_scientific(Zf if float(np.ptp(Zf)) > 1e-5 else np.sqrt(Xf * Xf + Yf * Yf + Zf * Zf), obj.get("palette", "seraph_cyan_gold")),
+            })
+
+    geoms: list[dict[str, Any]] = [{
         "id": str(obj.get("id") or "parametric_surface_0"),
         "kind": "mesh",
         "name": str(obj.get("name") or "Superficie paramétrica"),
@@ -506,7 +914,7 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
         "scalar_label": "z(u, v)",
         "scalar_unit": str(obj.get("scalar_unit") or "u"),
         "material": {"roughness": 0.34, "metalness": 0.24, "wireframe_overlay": True, "double_sided": True},
-        "frames": [],
+        "frames": frames,
         "metadata": {
             "x_expr": x_expr,
             "y_expr": y_expr,
@@ -514,17 +922,82 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
             "u_range": [round(float(u_dom[0]), 4), round(float(u_dom[1]), 4)],
             "v_range": [round(float(v_dom[0]), 4), round(float(v_dom[1]), 4)],
             "vis_scale": round(vis_scale, 4),
+            "has_time": has_t,
         },
-    }
+    }]
+
+    # Vectores tangentes y normales locales reales si se solicitan
+    if obj.get("show_normals"):
+        step_u = max(4, nu // 7)
+        step_v = max(4, nv // 7)
+        vec_list: list[dict[str, Any]] = []
+        for j in range(2, nv - 2, step_v):
+            for i in range(2, nu - 2, step_u):
+                if dA[j, i] < 1e-6:
+                    continue
+                orig = [round(float(vx[j, i]), 4), round(float(vy[j, i]), 4), round(float(vz[j, i]), 4)]
+                n_m = N_math[j, i]
+                # Mapear vector matemático (nx, ny, nz) -> Three.js (nx, nz, ny)
+                vec_list.append({
+                    "origin": orig,
+                    "dir": [round(float(n_m[0] * 0.48), 4), round(float(n_m[2] * 0.48), 4), round(float(n_m[1] * 0.48), 4)],
+                    "color": "#fbbf24",
+                })
+                ru_n = r_u_grid[j, i] / max(1e-6, float(np.linalg.norm(r_u_grid[j, i])))
+                rv_n = r_v_grid[j, i] / max(1e-6, float(np.linalg.norm(r_v_grid[j, i])))
+                vec_list.append({
+                    "origin": orig,
+                    "dir": [round(float(ru_n[0] * 0.36), 4), round(float(ru_n[2] * 0.36), 4), round(float(ru_n[1] * 0.36), 4)],
+                    "color": "#38bdf8",
+                })
+                vec_list.append({
+                    "origin": orig,
+                    "dir": [round(float(rv_n[0] * 0.36), 4), round(float(rv_n[2] * 0.36), 4), round(float(rv_n[1] * 0.36), 4)],
+                    "color": "#34d399",
+                })
+        geoms.append({
+            "id": f"{obj.get('id') or 'parametric_surface_0'}_normals",
+            "kind": "vectors",
+            "name": "Normales N (oro) y tangentes r_u, r_v (cian/verde)",
+            "vectors": vec_list,
+            "color": "#fbbf24",
+            "metadata": {"type": "parametric_frame", "count": len(vec_list)},
+        })
+
+    # Sección transversal sobre curva isoparamétrica u o v
+    cs = obj.get("cross_section")
+    if isinstance(cs, dict) and cs.get("enabled"):
+        axis = str(cs.get("axis") or "y").lower()
+        slice_idx = (nu // 2) if axis == "x" else (nv // 2)
+        pts_s = (
+            np.stack([vx[:, slice_idx], vy[:, slice_idx], vz[:, slice_idx]], axis=-1).reshape(-1)
+            if axis == "x"
+            else np.stack([vx[slice_idx, :], vy[slice_idx, :], vz[slice_idx, :]], axis=-1).reshape(-1)
+        )
+        geoms.append({
+            "id": f"{obj.get('id') or 'parametric_surface_0'}_section",
+            "kind": "line",
+            "name": f"Curva sección ({'u = const' if axis == 'x' else 'v = const'})",
+            "vertices": np.round(pts_s, 4).tolist(),
+            "color": "#fbbf24",
+            "line_width": 3,
+        })
+
     diag = {
         "kind": "parametric_surface",
         "bbox_min": [round(float(np.min(X)), 4), round(float(np.min(Y)), 4), round(float(np.min(Z)), 4)],
         "bbox_max": [round(float(np.max(X)), 4), round(float(np.max(Y)), 4), round(float(np.max(Z)), 4)],
         "vertex_count": int(nu * nv),
         "triangle_count": int(2 * (nu - 1) * (nv - 1)),
+        "surface_area": round(surface_area, 4),
+        "gaussian_curvature_median": round(k_median, 5),
+        "mean_curvature_median": round(h_median, 5),
+        "surface_frame": surface_frame,
+        "has_time_animation": has_t,
+        "vis_scale": round(vis_scale, 6),
         "finite_ok": bool(np.all(np.isfinite(X)) and np.all(np.isfinite(Y)) and np.all(np.isfinite(Z))),
     }
-    return [geom], diag
+    return geoms, diag
 
 
 def _build_implicit_surface_geom(obj: dict[str, Any], params: dict[str, float], resolution: str = "standard") -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -635,10 +1108,168 @@ def _build_implicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
         "frames": [],
         "metadata": {"expr": expr, "isovalue": iso, "grid_n": n},
     }
-    return [geom], {
+    geoms: list[dict[str, Any]] = [geom]
+
+    # Gradiente simbólico de F(x,y,z) y normales reales en puntos regulares si se solicitan
+    grad_imp_latex = ""
+    try:
+        sx, sy, sz = sp.Symbol("x", real=True), sp.Symbol("y", real=True), sp.Symbol("z", real=True)
+        loc_imp = {**_SAFE_SP_FUNCS, "x": sx, "y": sy, "z": sz, **{k: sp.Symbol(k, real=True) for k in params}}
+        clean_imp = normalize_math_expr(expr)
+        parsed_imp = sp.sympify(clean_imp, locals=loc_imp)
+        gx_s = sp.simplify(sp.diff(parsed_imp, sx))
+        gy_s = sp.simplify(sp.diff(parsed_imp, sy))
+        gz_s = sp.simplify(sp.diff(parsed_imp, sz))
+        grad_imp_latex = rf"\nabla F = \left({sp.latex(gx_s)},\; {sp.latex(gy_s)},\; {sp.latex(gz_s)}\right)"
+    except Exception:
+        grad_imp_latex = ""
+
+    if obj.get("show_normals") or obj.get("show_gradient"):
+        n_pts_all = len(verts) // 3
+        stride = max(3, n_pts_all // 60)
+        arrows_imp: list[dict[str, Any]] = []
+        for idx_v in range(0, n_pts_all, stride):
+            px_v, py_v, pz_v = verts[idx_v * 3], verts[idx_v * 3 + 1], verts[idx_v * 3 + 2]
+            nx_v, ny_v, nz_v = normals[idx_v * 3], normals[idx_v * 3 + 1], normals[idx_v * 3 + 2]
+            ln_n = math.sqrt(nx_v * nx_v + ny_v * ny_v + nz_v * nz_v)
+            if ln_n < 1e-4:
+                continue
+            arrows_imp.append({
+                "origin": [round(px_v, 4), round(py_v, 4), round(pz_v, 4)],
+                "dir": [round(nx_v / ln_n * 0.42, 4), round(ny_v / ln_n * 0.42, 4), round(nz_v / ln_n * 0.42, 4)],
+                "color": "#fbbf24",
+            })
+        geoms.append({
+            "id": f"{obj.get('id') or 'implicit_surface_0'}_normals",
+            "kind": "vectors",
+            "name": "Normales ∇F en puntos regulares",
+            "vectors": arrows_imp,
+            "color": "#fbbf24",
+        })
+
+    return geoms, {
         "kind": "implicit_surface",
         "vertex_count": len(verts) // 3,
         "triangle_count": len(indices) // 3,
+        "gradient_latex": grad_imp_latex,
+        "finite_ok": True,
+    }
+
+
+def _build_vector_field_geom(obj: dict[str, Any], params: dict[str, float], resolution: str = "standard") -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Construye un campo vectorial 3D F(x,y,z) = (fx, fy, fz) con divergencia, rotacional y líneas de campo RK4."""
+    fx_expr = str(obj.get("fx") or "-y")
+    fy_expr = str(obj.get("fy") or "x")
+    fz_expr = str(obj.get("fz") or "0.2*z")
+    dom = obj.get("domain") or [-2.4, 2.4]
+    lo, hi = float(dom[0]), float(dom[1])
+    n = 4 if resolution == "preview" else (6 if resolution == "high" else 5)
+    allowed = {"x", "y", "z", "r", "t", *params.keys()}
+    ffx = compile_safe_numpy_expr(fx_expr, allowed)
+    ffy = compile_safe_numpy_expr(fy_expr, allowed)
+    ffz = compile_safe_numpy_expr(fz_expr, allowed)
+
+    lin = np.linspace(lo, hi, n)
+    vis_scale = 5.0 / max(1e-4, hi - lo)
+    mid = 0.5 * (lo + hi)
+    arrows: list[dict[str, Any]] = []
+    mags: list[float] = []
+    for xi in lin:
+        for yi in lin:
+            for zi in lin:
+                ri = math.sqrt(xi * xi + yi * yi + zi * zi)
+                vx_m = float(ffx(x=xi, y=yi, z=zi, r=ri, t=0.0, **params))
+                vy_m = float(ffy(x=xi, y=yi, z=zi, r=ri, t=0.0, **params))
+                vz_m = float(ffz(x=xi, y=yi, z=zi, r=ri, t=0.0, **params))
+                mag = math.sqrt(vx_m * vx_m + vy_m * vy_m + vz_m * vz_m)
+                if not math.isfinite(mag) or mag < 1e-6:
+                    continue
+                mags.append(mag)
+                scale_a = min(0.72, 0.25 + 0.16 * math.log1p(mag)) / mag
+                arrows.append({
+                    "origin": [round((xi - mid) * vis_scale, 4), round((zi - mid) * vis_scale, 4), round((yi - mid) * vis_scale, 4)],
+                    "dir": [round(vx_m * scale_a, 4), round(vz_m * scale_a, 4), round(vy_m * scale_a, 4)],
+                    "mag": round(mag, 4),
+                    "color": "#fbbf24" if mag > 2.2 else "#38bdf8",
+                })
+
+    geoms: list[dict[str, Any]] = [{
+        "id": str(obj.get("id") or "vector_field_0"),
+        "kind": "vectors",
+        "name": str(obj.get("name") or f"Campo vectorial F = ({fx_expr}, {fy_expr}, {fz_expr})"),
+        "vectors": arrows,
+        "color": "#38bdf8",
+        "metadata": {"fx": fx_expr, "fy": fy_expr, "fz": fz_expr, "count": len(arrows)},
+    }]
+
+    # Líneas de campo (streamlines RK4) cuando están habilitadas
+    if obj.get("show_field_lines", True):
+        seeds = [
+            (lo * 0.55, 0.0, 0.0), (hi * 0.55, 0.0, 0.0),
+            (0.0, lo * 0.55, 0.0), (0.0, hi * 0.55, 0.0),
+            (lo * 0.45, lo * 0.45, lo * 0.35), (hi * 0.45, hi * 0.45, hi * 0.35),
+        ]
+        dt = 0.06
+        for si, s0 in enumerate(seeds):
+            p = np.array(s0, dtype=np.float64)
+            pts_s: list[float] = []
+            for _ in range(70):
+                if np.any(np.abs(p) > hi * 1.35):
+                    break
+                pts_s.extend([round(float((p[0] - mid) * vis_scale), 4), round(float((p[2] - mid) * vis_scale), 4), round(float((p[1] - mid) * vis_scale), 4)])
+                def _eval_v(pt_v):
+                    rv = float(np.linalg.norm(pt_v))
+                    vv = np.array([
+                        float(ffx(x=pt_v[0], y=pt_v[1], z=pt_v[2], r=rv, t=0.0, **params)),
+                        float(ffy(x=pt_v[0], y=pt_v[1], z=pt_v[2], r=rv, t=0.0, **params)),
+                        float(ffz(x=pt_v[0], y=pt_v[1], z=pt_v[2], r=rv, t=0.0, **params)),
+                    ], dtype=np.float64)
+                    nv_l = float(np.linalg.norm(vv))
+                    return vv / max(nv_l, 1e-6) if nv_l > 1e-6 else np.zeros(3)
+                k1 = _eval_v(p)
+                k2 = _eval_v(p + 0.5 * dt * k1)
+                k3 = _eval_v(p + 0.5 * dt * k2)
+                k4 = _eval_v(p + dt * k3)
+                step_v = (dt / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
+                if float(np.linalg.norm(step_v)) < 1e-5:
+                    break
+                p = p + step_v
+            if len(pts_s) >= 6:
+                geoms.append({
+                    "id": f"streamline_{si}",
+                    "kind": "line",
+                    "name": f"Línea de campo {si + 1}",
+                    "vertices": pts_s,
+                    "color": "#fbbf24" if si % 2 == 0 else "#34d399",
+                    "line_width": 2.0,
+                })
+
+    # Divergencia y rotacional simbólicos vía SymPy
+    div_latex = ""
+    curl_latex = ""
+    try:
+        sx, sy, sz = sp.Symbol("x", real=True), sp.Symbol("y", real=True), sp.Symbol("z", real=True)
+        loc_v = {**_SAFE_SP_FUNCS, "x": sx, "y": sy, "z": sz, **{k: sp.Symbol(k, real=True) for k in params}}
+        px_s = sp.sympify(normalize_math_expr(fx_expr), locals=loc_v)
+        py_s = sp.sympify(normalize_math_expr(fy_expr), locals=loc_v)
+        pz_s = sp.sympify(normalize_math_expr(fz_expr), locals=loc_v)
+        div_s = sp.simplify(sp.diff(px_s, sx) + sp.diff(py_s, sy) + sp.diff(pz_s, sz))
+        curl_s = (
+            sp.simplify(sp.diff(pz_s, sy) - sp.diff(py_s, sz)),
+            sp.simplify(sp.diff(px_s, sz) - sp.diff(pz_s, sx)),
+            sp.simplify(sp.diff(py_s, sx) - sp.diff(px_s, sy)),
+        )
+        div_latex = rf"\nabla \cdot \mathbf{{F}} = {sp.latex(div_s)}"
+        curl_latex = rf"\nabla \times \mathbf{{F}} = \left({sp.latex(curl_s[0])},\; {sp.latex(curl_s[1])},\; {sp.latex(curl_s[2])}\right)"
+    except Exception:
+        pass
+
+    return geoms, {
+        "kind": "vector_field",
+        "vector_count": len(arrows),
+        "max_magnitude": round(max(mags), 4) if mags else 0.0,
+        "divergence_latex": div_latex,
+        "curl_latex": curl_latex,
         "finite_ok": True,
     }
 
@@ -908,10 +1539,12 @@ def compile_scientific_scene(spec: dict[str, Any], *, resolution: str = "standar
     for idx, obj in enumerate(objects):
         otype = str(obj.get("type") or obj.get("kind") or "explicit_surface").lower()
         obj_copy = dict(obj)
-        if spec.get("show_gradient") is not None and "show_gradient" not in obj_copy:
-            obj_copy["show_gradient"] = bool(spec["show_gradient"])
-        if spec.get("cross_section") and "cross_section" not in obj_copy:
-            obj_copy["cross_section"] = spec["cross_section"]
+        for passthrough in (
+            "show_gradient", "gradient_point", "show_tangent_plane", "tangent_point",
+            "show_normals", "normal_point", "show_level_curves", "show_field_lines", "cross_section",
+        ):
+            if spec.get(passthrough) is not None and passthrough not in obj_copy:
+                obj_copy[passthrough] = spec[passthrough]
 
         if otype == "explicit_surface":
             gs, d = _build_explicit_surface_geom(obj_copy, param_vals, resolution=resolution)
@@ -919,6 +1552,8 @@ def compile_scientific_scene(spec: dict[str, Any], *, resolution: str = "standar
             gs, d = _build_parametric_surface_geom(obj_copy, param_vals, resolution=resolution)
         elif otype == "implicit_surface":
             gs, d = _build_implicit_surface_geom(obj_copy, param_vals, resolution=resolution)
+        elif otype == "vector_field":
+            gs, d = _build_vector_field_geom(obj_copy, param_vals, resolution=resolution)
         elif otype == "parametric_curve":
             gs, d = _build_parametric_curve_geom(obj_copy, param_vals)
         elif otype in {"nbody_3d", "three_body_3d"}:
@@ -942,10 +1577,54 @@ def compile_scientific_scene(spec: dict[str, Any], *, resolution: str = "standar
 
     elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
     equations = dict(spec.get("equations") or {})
-    if diagnostics_list and diagnostics_list[0].get("sympy_latex") and not equations.get("latex"):
-        equations["latex"] = diagnostics_list[0]["sympy_latex"]
-    if diagnostics_list and diagnostics_list[0].get("gradient_latex") and not equations.get("gradient_latex"):
-        equations["gradient_latex"] = diagnostics_list[0]["gradient_latex"]
+    d0 = diagnostics_list[0] if diagnostics_list else {}
+    primary_type = str(spec.get("representation_type") or d0.get("kind") or "explicit_surface")
+    if d0.get("sympy_latex") and not equations.get("latex"):
+        equations["latex"] = d0["sympy_latex"]
+    for eq_k in ("partial_x_latex", "partial_y_latex", "gradient_latex", "hessian_latex", "det_hessian_latex", "divergence_latex", "curl_latex"):
+        if d0.get(eq_k) and not equations.get(eq_k):
+            equations[eq_k] = d0[eq_k]
+    if d0.get("tangent_plane") and d0["tangent_plane"].get("equation_latex"):
+        equations["tangent_plane_latex"] = d0["tangent_plane"]["equation_latex"]
+
+    # Herramientas contextuales estrictamente compatibles con el tipo de modelo activo (Sección 8)
+    tools_by_type = {
+        "explicit_surface": ["gradient", "partial_derivatives", "level_curves", "tangent_plane", "hessian", "cross_section"],
+        "scalar_field": ["gradient", "partial_derivatives", "level_curves", "tangent_plane", "hessian", "cross_section"],
+        "parametric_surface": ["tangent_vectors", "normal_vectors", "curvature", "surface_area", "cross_section"],
+        "implicit_surface": ["implicit_gradient", "normal_vectors", "cross_section"],
+        "vector_field": ["field_lines", "divergence", "curl"],
+        "nbody_3d": ["trajectories", "state_variables", "energy", "timeline"],
+        "ode_trajectory": ["trajectories", "state_variables", "timeline"],
+        "parametric_curve": ["trajectories", "cross_section"],
+    }
+    compatible_tools = list(spec.get("compatible_tools") or tools_by_type.get(primary_type, ["cross_section"]))
+    if max_frames > 1 and "timeline" not in compatible_tools:
+        compatible_tools.append("timeline")
+
+    # Clasificación epistemológica y metodológica explícita (Sección 7)
+    if primary_type in {"nbody_3d", "ode_trajectory"}:
+        classification = "provisional_model" if epistemic_status == "provisional_model" else "physical_simulation"
+    elif primary_type in {"parametric_surface", "implicit_surface", "parametric_curve"}:
+        classification = "geometric_representation"
+    else:
+        classification = "provisional_model" if epistemic_status == "provisional_model" else "mathematical_evaluation"
+
+    # Registro contextual de símbolos para verbalización fiel (Fase 7)
+    sym_reg = dict(spec.get("symbol_registry") or {})
+    for pk, pspec in param_specs.items():
+        if pk not in sym_reg and pspec.get("label"):
+            sym_reg[pk] = str(pspec["label"])
+
+    top_diag: dict[str, Any] = {
+        "compute_ms": elapsed_ms,
+        "scipy_available": SCIPY_AVAILABLE,
+        "objects": diagnostics_list,
+        "all_finite": all(bool(d.get("finite_ok", True)) for d in diagnostics_list),
+    }
+    for promo in ("gradient_at_point", "tangent_plane", "hessian_at_point", "surface_frame", "surface_area", "gaussian_curvature_median", "mean_curvature_median"):
+        if promo in d0:
+            top_diag[promo] = d0[promo]
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -953,12 +1632,22 @@ def compile_scientific_scene(spec: dict[str, Any], *, resolution: str = "standar
         "revision": revision,
         "title": title,
         "description": str(spec.get("description") or ""),
+        "representation_type": primary_type,
+        "classification": str(spec.get("classification") or classification),
         "epistemic_status": epistemic_status,
+        "compatible_tools": compatible_tools,
+        "symbol_registry": sym_reg,
         "assumptions": list(spec.get("assumptions") or []),
         "units": dict(spec.get("units") or {"length": "u", "time": "s"}),
         "equations": equations,
         "parameters": param_specs,
         "show_gradient": bool(spec.get("show_gradient", False)),
+        "show_tangent_plane": bool(spec.get("show_tangent_plane", False) or spec.get("tangent_point") is not None),
+        "tangent_point": list(spec["tangent_point"]) if isinstance(spec.get("tangent_point"), (list, tuple)) else None,
+        "gradient_point": list(spec["gradient_point"]) if isinstance(spec.get("gradient_point"), (list, tuple)) else None,
+        "show_normals": bool(spec.get("show_normals", False)),
+        "show_level_curves": bool(spec.get("show_level_curves", False)),
+        "show_field_lines": bool(spec.get("show_field_lines", True)),
         "cross_section": dict(spec.get("cross_section") or {"enabled": False, "axis": "y", "value": 0.0}),
         "resolution": resolution,
         "geometries": geometries,
@@ -969,12 +1658,7 @@ def compile_scientific_scene(spec: dict[str, Any], *, resolution: str = "standar
             "frame_count": max_frames,
             "duration_s": round(max(4.0, min(14.0, max_frames / 30.0 * 1.5)), 2) if max_frames > 1 else 0.0,
         },
-        "diagnostics": {
-            "compute_ms": elapsed_ms,
-            "scipy_available": SCIPY_AVAILABLE,
-            "objects": diagnostics_list,
-            "all_finite": all(bool(d.get("finite_ok", True)) for d in diagnostics_list),
-        },
+        "diagnostics": top_diag,
         "spec": copy.deepcopy(spec),
     }
 
@@ -1035,12 +1719,16 @@ def build_scene_from_prompt(prompt: str) -> dict[str, Any]:
         }
         return compile_scientific_scene(spec)
 
-    # 3. Superficie explícita arbitraria z = f(x, y) o f(x, y) = ...
+    # 3. Superficie explícita arbitraria z = f(x, y) o f(x, y) = ... (incluyendo punto para plano tangente / gradiente)
     m_z = re.search(r"(?:z\s*(?:\(\s*x\s*,\s*y(?:\s*,\s*t)?\s*\))?|f\s*\(\s*x\s*,\s*y(?:\s*,\s*t)?\s*\))\s*=\s*([^\n;]+)", raw, re.I)
     if m_z:
-        expr_raw = re.split(r"\b(?:con|para|donde|sobre|en\s+el\s+dominio|mostrando)\b", m_z.group(1), maxsplit=1, flags=re.I)[0].strip(" .,;?")
+        expr_raw = re.split(
+            r"\b(?:con|para|donde|sobre|en\s+el\s+dominio|mostrando|y\s+muestra|y\s+calcula|evalua(?:do)?|plano\s+tangente|gradiente)\b",
+            m_z.group(1),
+            maxsplit=1,
+            flags=re.I,
+        )[0].strip(" .,;?")
         expr_clean = normalize_math_expr(expr_raw)
-        # Detectar parámetros libres a, b, c, k, w, omega
         sym_candidates = [name for name in sorted(set(re.findall(r"\b[a-zA-Z]\w*\b", expr_clean)))
                           if name not in {"x", "y", "r", "t", *_SAFE_CONSTS, *_SAFE_NP_FUNCS}]
         params = {}
@@ -1048,19 +1736,179 @@ def build_scene_from_prompt(prompt: str) -> dict[str, Any]:
             m_val = re.search(rf"\b{re.escape(p)}\s*(?:=|igual\s+a)\s*([+-]?\d+(?:\.\d+)?)", raw, re.I)
             val = float(m_val.group(1)) if m_val else 1.0
             params[p] = {"value": val, "min": round(val - 3.0, 2), "max": round(val + 3.0, 2), "step": 0.05, "label": f"Parámetro {p}"}
+        m_pt = re.search(r"(?:en(?:\s+el\s+punto)?\s*)\(?\s*([+-]?\d+(?:[.,]\d+)?)\s*[,;]\s*([+-]?\d+(?:[.,]\d+)?)\s*\)?", low)
+        pt = [float(m_pt.group(1).replace(",", ".")), float(m_pt.group(2).replace(",", "."))] if m_pt else None
+        want_tp = bool(re.search(r"\bplano\s+tangente\b", low))
+        want_grad = bool(re.search(r"\bgradiente\b", low)) or want_tp
+        want_lv = bool(re.search(r"\bcurvas?\s+de\s+nivel\b", low))
         spec = {
-            "title": f"Superficie dinámica z(x, y) = {expr_raw}",
+            "title": f"Superficie z(x, y) = {expr_raw}",
+            "representation_type": "explicit_surface",
             "epistemic_status": "pure_math",
-            "assumptions": ["Evaluación numérica validada por AST/NumPy + derivación simbólica del gradiente en SymPy."],
+            "assumptions": ["Evaluación numérica validada por AST/NumPy + derivación simbólica en SymPy."],
             "parameters": params,
-            "show_gradient": bool(re.search(r"\bgradiente\b", low)),
+            "show_gradient": want_grad,
+            "show_tangent_plane": want_tp,
+            "tangent_point": pt if want_tp else None,
+            "gradient_point": pt if (want_grad and pt) else None,
+            "show_level_curves": want_lv,
             "cross_section": {"enabled": bool(re.search(r"\bsecci[oó]n\s+transversal\b", low)), "axis": "y", "value": 0.0},
             "objects": [{"id": "explicit_main", "type": "explicit_surface", "expr": expr_clean, "domain_x": [-3.2, 3.2], "domain_y": [-3.2, 3.2]}],
         }
         return compile_scientific_scene(spec)
 
-    # 3.5 Superficie implícita F(x,y,z) = 0 (p. ej. giroide, hiperboloide, x^2+y^2-z^2=1)
-    if re.search(r"\b(giroide|gyroid|superficie\s+implicita|hiperboloide)\b", low):
+    # 3.2 Campo vectorial 3D explícito F = (fx, fy, fz)
+    m_vf = re.search(
+        r"(?:campo\s+vectorial(?:\s+3d)?|F\s*(?:\(\s*x\s*,\s*y(?:\s*,\s*z)?\s*\))?\s*=)\s*\(\s*([^,()]+)\s*,\s*([^,()]+)(?:\s*,\s*([^,()]+))?\s*\)",
+        raw,
+        re.I,
+    )
+    if m_vf:
+        fx_e = normalize_math_expr(m_vf.group(1))
+        fy_e = normalize_math_expr(m_vf.group(2))
+        fz_e = normalize_math_expr(m_vf.group(3) or "0")
+        spec = {
+            "title": f"Campo vectorial 3D F = ({fx_e}, {fy_e}, {fz_e})",
+            "representation_type": "vector_field",
+            "epistemic_status": "pure_math",
+            "equations": {"latex": rf"\mathbf{{F}}(x,y,z) = \left({fx_e},\; {fy_e},\; {fz_e}\right)"},
+            "parameters": {},
+            "show_field_lines": True,
+            "objects": [{"id": "vector_field_0", "type": "vector_field", "fx": fx_e, "fy": fy_e, "fz": fz_e, "domain": [-2.4, 2.4]}],
+        }
+        return compile_scientific_scene(spec)
+
+    # 3.4 Ecuación implícita explícita F(x, y, z) = c (ej. x^2 + y^2 + z^2 = 9, x^2 + y^2 - z^2 = 1)
+    m_imp = re.search(r"([xyz0-9\s\+\-\*\/\^\(\)\._]+)\s*=\s*([+-]?\d+(?:\.\d+)?)\b", raw, re.I)
+    if m_imp and all(v in m_imp.group(1).lower() for v in ("x", "y", "z")):
+        lhs_clean = normalize_math_expr(m_imp.group(1))
+        rhs_val = float(m_imp.group(2))
+        imp_expr = f"({lhs_clean}) - ({rhs_val})" if abs(rhs_val) > 1e-12 else lhs_clean
+        dom_lim = max(2.8, min(6.0, math.sqrt(abs(rhs_val)) * 1.45 if rhs_val > 0 else 3.2))
+        spec = {
+            "title": f"Superficie implícita {m_imp.group(1).strip()} = {rhs_val:g}",
+            "representation_type": "implicit_surface",
+            "epistemic_status": "pure_math",
+            "equations": {"latex": f"{m_imp.group(1).strip()} = {rhs_val:g}"},
+            "parameters": {},
+            "show_normals": bool(re.search(r"\bnormal(?:es)?\b", low)),
+            "objects": [{"id": "implicit_custom_0", "type": "implicit_surface", "expr": imp_expr, "domain": [-dom_lim, dom_lim]}],
+        }
+        return compile_scientific_scene(spec)
+
+    # 3.5 Superficies geométricas parametrizadas exactas: esfera, elipsoide, cilindro, cono, paraboloide, toro/anillo
+    if re.search(r"\besfera\b", low):
+        m_r = re.search(r"(?:radio(?:\s+igual\s+a)?|r\s*=|de\s+radio)\s*([+-]?\d+(?:[.,]\d+)?)", low)
+        r_val = max(0.2, min(10.0, float(m_r.group(1).replace(",", ".")) if m_r else 2.0))
+        spec = {
+            "title": f"Esfera 3D de radio R = {r_val:g}",
+            "representation_type": "parametric_surface",
+            "epistemic_status": "pure_math",
+            "symbol_registry": {"R": "el radio R"},
+            "equations": {"latex": r"\mathbf{r}(u,v)=\left(R\sin v\cos u,\; R\sin v\sin u,\; R\cos v\right),\quad x^2+y^2+z^2=R^2"},
+            "parameters": {"R": {"value": r_val, "min": 0.2, "max": max(6.0, round(r_val * 2.0, 1)), "step": 0.1, "label": "Radio R"}},
+            "show_normals": bool(re.search(r"\bnormal(?:es)?|tangent(?:es)?\b", low)),
+            "objects": [{
+                "id": "sphere_0", "type": "parametric_surface",
+                "x_expr": "R*sin(v)*cos(u)", "y_expr": "R*sin(v)*sin(u)", "z_expr": "R*cos(v)",
+                "u_range": [0.0, 2.0 * math.pi], "v_range": [0.0, math.pi],
+            }],
+        }
+        return compile_scientific_scene(spec)
+
+    if re.search(r"\belipsoide\b", low):
+        nums_abc: list[float] = []
+        ma = re.search(r"\ba\s*(?:=|igual\s+a)\s*(\d+(?:[.,]\d+)?)", low)
+        mb = re.search(r"\bb\s*(?:=|igual\s+a)\s*(\d+(?:[.,]\d+)?)", low)
+        mc = re.search(r"\bc\s*(?:=|igual\s+a)\s*(\d+(?:[.,]\d+)?)", low)
+        if ma and mb and mc:
+            nums_abc = [float(ma.group(1).replace(",", ".")), float(mb.group(1).replace(",", ".")), float(mc.group(1).replace(",", "."))]
+        else:
+            m_semi = re.search(r"semiejes?\s*(?:de\s*)?(\d+(?:[.,]\d+)?)\s*(?:,|y|\s)\s*(\d+(?:[.,]\d+)?)\s*(?:,|y|\s)+\s*(\d+(?:[.,]\d+)?)", low)
+            if m_semi:
+                nums_abc = [float(m_semi.group(1).replace(",", ".")), float(m_semi.group(2).replace(",", ".")), float(m_semi.group(3).replace(",", "."))]
+        a_v, b_v, c_v = (nums_abc if len(nums_abc) == 3 else [2.6, 1.8, 1.2])
+        spec = {
+            "title": f"Elipsoide de semiejes ({a_v:g}, {b_v:g}, {c_v:g})",
+            "representation_type": "parametric_surface",
+            "epistemic_status": "pure_math",
+            "symbol_registry": {"a": "el semieje a", "b": "el semieje b", "c": "el semieje c"},
+            "equations": {"latex": r"\frac{x^2}{a^2} + \frac{y^2}{b^2} + \frac{z^2}{c^2} = 1"},
+            "parameters": {
+                "a": {"value": a_v, "min": 0.2, "max": max(6.0, round(a_v * 2.0, 1)), "step": 0.1, "label": "Semieje a"},
+                "b": {"value": b_v, "min": 0.2, "max": max(6.0, round(b_v * 2.0, 1)), "step": 0.1, "label": "Semieje b"},
+                "c": {"value": c_v, "min": 0.2, "max": max(6.0, round(c_v * 2.0, 1)), "step": 0.1, "label": "Semieje c"},
+            },
+            "show_normals": bool(re.search(r"\bnormal(?:es)?|tangent(?:es)?\b", low)),
+            "objects": [{
+                "id": "ellipsoid_0", "type": "parametric_surface",
+                "x_expr": "a*sin(v)*cos(u)", "y_expr": "b*sin(v)*sin(u)", "z_expr": "c*cos(v)",
+                "u_range": [0.0, 2.0 * math.pi], "v_range": [0.0, math.pi],
+            }],
+        }
+        return compile_scientific_scene(spec)
+
+    if re.search(r"\bcilindro\b", low):
+        m_r = re.search(r"(?:radio|r\s*=)\s*(\d+(?:[.,]\d+)?)", low)
+        m_h = re.search(r"(?:altura|h\s*=)\s*(\d+(?:[.,]\d+)?)", low)
+        r_v = float(m_r.group(1).replace(",", ".")) if m_r else 1.6
+        h_v = float(m_h.group(1).replace(",", ".")) if m_h else 3.2
+        spec = {
+            "title": f"Cilindro circular (R = {r_v:g}, H = {h_v:g})",
+            "representation_type": "parametric_surface",
+            "epistemic_status": "pure_math",
+            "symbol_registry": {"R": "el radio R", "H": "la altura H"},
+            "equations": {"latex": r"\mathbf{r}(u,v)=\left(R\cos u,\; R\sin u,\; H v\right)"},
+            "parameters": {
+                "R": {"value": r_v, "min": 0.2, "max": max(5.0, r_v * 2.0), "step": 0.1, "label": "Radio R"},
+                "H": {"value": h_v, "min": 0.5, "max": max(6.0, h_v * 2.0), "step": 0.1, "label": "Altura H"},
+            },
+            "show_normals": bool(re.search(r"\bnormal(?:es)?|tangent(?:es)?\b", low)),
+            "objects": [{
+                "id": "cylinder_0", "type": "parametric_surface",
+                "x_expr": "R*cos(u)", "y_expr": "R*sin(u)", "z_expr": "H*v",
+                "u_range": [0.0, 2.0 * math.pi], "v_range": [-0.5, 0.5],
+            }],
+        }
+        return compile_scientific_scene(spec)
+
+    if re.search(r"\bcono\b", low):
+        m_r = re.search(r"(?:radio|r\s*=)\s*(\d+(?:[.,]\d+)?)", low)
+        m_h = re.search(r"(?:altura|h\s*=)\s*(\d+(?:[.,]\d+)?)", low)
+        r_v = float(m_r.group(1).replace(",", ".")) if m_r else 1.8
+        h_v = float(m_h.group(1).replace(",", ".")) if m_h else 3.0
+        spec = {
+            "title": f"Cono circular (R = {r_v:g}, H = {h_v:g})",
+            "representation_type": "parametric_surface",
+            "epistemic_status": "pure_math",
+            "equations": {"latex": r"\mathbf{r}(u,v)=\left(R(1-v)\cos u,\; R(1-v)\sin u,\; H(v - \tfrac{1}{2})\right)"},
+            "parameters": {
+                "R": {"value": r_v, "min": 0.2, "max": max(5.0, r_v * 2.0), "step": 0.1, "label": "Radio base R"},
+                "H": {"value": h_v, "min": 0.5, "max": max(6.0, h_v * 2.0), "step": 0.1, "label": "Altura H"},
+            },
+            "objects": [{
+                "id": "cone_0", "type": "parametric_surface",
+                "x_expr": "R*(1 - v)*cos(u)", "y_expr": "R*(1 - v)*sin(u)", "z_expr": "H*(v - 0.5)",
+                "u_range": [0.0, 2.0 * math.pi], "v_range": [0.0, 1.0],
+            }],
+        }
+        return compile_scientific_scene(spec)
+
+    if re.search(r"\b(paraboloide|silla\s+de\s+montar)\b", low):
+        is_hyp = bool(re.search(r"\b(hiperbolico|silla\s+de\s+montar)\b", low))
+        expr_p = "a*(x**2 - y**2)" if is_hyp else "a*(x**2 + y**2)"
+        spec = {
+            "title": "Paraboloide hiperbólico (silla de montar)" if is_hyp else "Paraboloide elíptico z = a(x² + y²)",
+            "representation_type": "explicit_surface",
+            "epistemic_status": "pure_math",
+            "parameters": {"a": {"value": 0.25, "min": 0.05, "max": 2.0, "step": 0.05, "label": "Curvatura a"}},
+            "show_gradient": bool(re.search(r"\bgradiente\b", low)),
+            "objects": [{"id": "paraboloid_0", "type": "explicit_surface", "expr": expr_p, "domain_x": [-3.0, 3.0], "domain_y": [-3.0, 3.0]}],
+        }
+        return compile_scientific_scene(spec)
+
+    # 3.6 Superficie implícita F(x,y,z) = 0 (p. ej. giroide, hiperboloide)
+    if re.search(r"\b(giroide|gyroid|hiperboloide)\b", low):
         if "giroide" in low or "gyroid" in low:
             expr_imp = "sin(k*x)*cos(k*y) + sin(k*y)*cos(k*z) + sin(k*z)*cos(k*x)"
             spec = {
@@ -1115,10 +1963,11 @@ def build_scene_from_prompt(prompt: str) -> dict[str, Any]:
         }
         return compile_scientific_scene(spec)
 
-    if re.search(r"\b(enneper|klein|toro|torus|superficie\s+parametrica)\b", low):
+    if re.search(r"\b(enneper|klein|toro|torus|toroide|anillo)\b", low):
         if "enneper" in low:
             spec = {
                 "title": "Superficie minimal de Enneper",
+                "representation_type": "parametric_surface",
                 "epistemic_status": "pure_math",
                 "equations": {"latex": r"\mathbf{r}(u,v)=\left(u-\frac{u^3}{3}+uv^2,\;v-\frac{v^3}{3}+vu^2,\;u^2-v^2\right)"},
                 "parameters": {"s": {"value": 1.0, "min": 0.4, "max": 1.6, "step": 0.05, "label": "Escala s"}},
@@ -1129,14 +1978,38 @@ def build_scene_from_prompt(prompt: str) -> dict[str, Any]:
                 }],
             }
             return compile_scientific_scene(spec)
+        if "klein" in low:
+            spec = {
+                "title": "Botella de Klein (inmersión figura-8 en R³)",
+                "representation_type": "parametric_surface",
+                "epistemic_status": "pure_math",
+                "equations": {"latex": r"\mathbf{r}(u,v)=\left((R+\cos\tfrac{u}{2}\sin v-\sin\tfrac{u}{2}\sin 2v)\cos u,\;(R+\cos\tfrac{u}{2}\sin v-\sin\tfrac{u}{2}\sin 2v)\sin u,\;\sin\tfrac{u}{2}\sin v+\cos\tfrac{u}{2}\sin 2v\right)"},
+                "parameters": {"R": {"value": 2.2, "min": 1.4, "max": 3.8, "step": 0.1, "label": "Radio R"}},
+                "objects": [{
+                    "id": "klein_0", "type": "parametric_surface",
+                    "x_expr": "(R + cos(u/2)*sin(v) - sin(u/2)*sin(2*v))*cos(u)",
+                    "y_expr": "(R + cos(u/2)*sin(v) - sin(u/2)*sin(2*v))*sin(u)",
+                    "z_expr": "sin(u/2)*sin(v) + cos(u/2)*sin(2*v)",
+                    "u_range": [0.0, 2.0 * math.pi], "v_range": [0.0, 2.0 * math.pi],
+                }],
+            }
+            return compile_scientific_scene(spec)
+        m_R = re.search(r"(?:radio\s+mayor(?:\s+de)?|R\s*=)\s*(\d+(?:[.,]\d+)?)", raw, re.I)
+        m_r = re.search(r"(?:radio\s+menor(?:\s+de)?|grosor(?:\s+de)?|r\s*=)\s*(\d+(?:[.,]\d+)?)", raw)
+        is_ring = "anillo" in low and "toro" not in low
+        R_val = float(m_R.group(1).replace(",", ".")) if m_R else 2.2
+        r_val = float(m_r.group(1).replace(",", ".")) if m_r else (0.32 if is_ring else 0.75)
         spec = {
-            "title": "Toro paramétrico 3D",
+            "title": f"{'Anillo toroidal 3D' if is_ring else 'Toro paramétrico 3D'} (R = {R_val:g}, r = {r_val:g})",
+            "representation_type": "parametric_surface",
             "epistemic_status": "pure_math",
+            "symbol_registry": {"R": "el radio mayor R", "r": "el radio menor r"},
             "equations": {"latex": r"\mathbf{r}(u,v)=((R+r\cos v)\cos u,\;(R+r\cos v)\sin u,\;r\sin v)"},
             "parameters": {
-                "R": {"value": 2.0, "min": 1.0, "max": 3.5, "step": 0.1, "label": "Radio mayor R"},
-                "r": {"value": 0.75, "min": 0.2, "max": 1.4, "step": 0.05, "label": "Radio menor r"},
+                "R": {"value": R_val, "min": 0.8, "max": max(5.0, round(R_val * 2.0, 1)), "step": 0.1, "label": "Radio mayor R"},
+                "r": {"value": r_val, "min": 0.1, "max": max(1.8, round(r_val * 2.5, 1)), "step": 0.05, "label": "Radio menor r"},
             },
+            "show_normals": bool(re.search(r"\bnormal(?:es)?|tangent(?:es)?\b", low)),
             "objects": [{
                 "id": "torus_0", "type": "parametric_surface",
                 "x_expr": "(R + r*cos(v))*cos(u)", "y_expr": "(R + r*cos(v))*sin(u)", "z_expr": "r*sin(v)",
@@ -1342,6 +2215,12 @@ class ScientificSceneSessionStore:
         *,
         param_updates: dict[str, float] | None = None,
         show_gradient: bool | None = None,
+        gradient_point: list[float] | None = None,
+        show_tangent_plane: bool | None = None,
+        tangent_point: list[float] | None = None,
+        show_normals: bool | None = None,
+        show_level_curves: bool | None = None,
+        show_field_lines: bool | None = None,
         cross_section: dict[str, Any] | None = None,
         resolution: str = "standard",
     ) -> dict[str, Any]:
@@ -1365,6 +2244,21 @@ class ScientificSceneSessionStore:
             next_spec["parameters"] = params
         if show_gradient is not None:
             next_spec["show_gradient"] = bool(show_gradient)
+        if gradient_point is not None:
+            next_spec["gradient_point"] = [float(gradient_point[0]), float(gradient_point[1])]
+        if show_tangent_plane is not None:
+            next_spec["show_tangent_plane"] = bool(show_tangent_plane)
+            if not show_tangent_plane:
+                next_spec.pop("tangent_point", None)
+        if tangent_point is not None:
+            next_spec["tangent_point"] = [float(tangent_point[0]), float(tangent_point[1])]
+            next_spec["show_tangent_plane"] = True
+        if show_normals is not None:
+            next_spec["show_normals"] = bool(show_normals)
+        if show_level_curves is not None:
+            next_spec["show_level_curves"] = bool(show_level_curves)
+        if show_field_lines is not None:
+            next_spec["show_field_lines"] = bool(show_field_lines)
         if cross_section is not None:
             next_spec["cross_section"] = {
                 "enabled": bool(cross_section.get("enabled", True)),
