@@ -1523,6 +1523,35 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
 
   // ===== RENDERIZADO 60 FPS DESACOPLADO + TARJETAS KPI EN TIEMPO REAL =====
   function updateLiveReadout() {
+    if (state.lab_mode === "multivariable" || payload?.mode === "multivariable_3d" || activeDomain === "multivariable") {
+      const mv = payload?.multivariable_numeric;
+      const x0m = mv?.x0 ?? Number(state.x0 ?? 0);
+      const y0m = mv?.y0 ?? Number(state.params?.y0 ?? 0);
+      kpiX.lbl.textContent = "PUNTO (x₀, y₀)";
+      kpiX.val.textContent = `(${fmtNum(x0m, 2)}, ${fmtNum(y0m, 2)})`;
+      kpiX.sub.textContent = "Dominio ℝ²";
+
+      kpiFx.lbl.textContent = "SUPERFICIE z(x, y)";
+      kpiFx.val.textContent = mv ? `z = ${fmtNum(mv.z0, precision)}` : `z = ${state.expr}`;
+      kpiFx.sub.textContent = "";
+
+      kpiD1.lbl.textContent = "GRADIENTE ∇f";
+      kpiD1.val.textContent = mv ? `(${fmtNum(mv.gx, precision)}, ${fmtNum(mv.gy, precision)})` : "∇f = (∂f/∂x, ∂f/∂y)";
+      kpiD1.sub.textContent = mv ? `‖∇f‖ = ${fmtNum(mv.grad_norm, precision)}` : "";
+
+      kpiD2.lbl.textContent = "HESSIANO det(H)";
+      kpiD2.val.textContent = mv ? `det(H) = ${fmtNum(mv.det_hessian, precision)}` : "H(x, y)";
+      kpiD2.sub.textContent = mv?.classification || "";
+
+      kpiExtra.card.hidden = false;
+      kpiExtra.lbl.textContent = "PLANO TANGENTE";
+      kpiExtra.val.textContent = mv?.tangent_plane_text || "Evaluando…";
+      kpiExtra.sub.textContent = "";
+      readoutBadge.textContent = mv
+        ? `(x₀,y₀)=(${fmtNum(x0m, 2)}, ${fmtNum(y0m, 2)}) · z=${fmtNum(mv.z0, precision)} · ∇f=(${fmtNum(mv.gx, precision)}, ${fmtNum(mv.gy, precision)}) · det(H)=${fmtNum(mv.det_hessian, precision)}`
+        : `z(x,y) = ${state.expr}`;
+      return;
+    }
     const x0 = Number(state.x0 ?? 1);
     const fFn = localEval?.ok ? (x) => localEval.evalAt(x, state.params || {}) : null;
     const symExactMatch = payload?.numeric && Math.abs(Number(payload.numeric.x0) - x0) < 1e-6;

@@ -1052,6 +1052,40 @@ def analyze_and_build_workbench(state: CalculusWorkbenchState) -> dict[str, Any]
     if is_multivar:
         dfx = sp.simplify(sp.diff(expr_sub, x_s))
         dfy = sp.simplify(sp.diff(expr_sub, y_s))
+        fxx = sp.simplify(sp.diff(dfx, x_s))
+        fxy = sp.simplify(sp.diff(dfx, y_s))
+        fyy = sp.simplify(sp.diff(dfy, y_s))
+        det_h_sym = sp.simplify(fxx * fyy - fxy ** 2)
+        hess_mat = sp.Matrix([[fxx, fxy], [fxy, fyy]])
+
+        x0_m = float(state.x0)
+        y0_m = float(state.params.get("y0", 0.0))
+        subs_mv = {x_s: x0_m, y_s: y0_m}
+        try:
+            z0_m = float(expr_sub.evalf(subs=subs_mv))
+            gx_m = float(dfx.evalf(subs=subs_mv))
+            gy_m = float(dfy.evalf(subs=subs_mv))
+            fxx_m = float(fxx.evalf(subs=subs_mv))
+            fxy_m = float(fxy.evalf(subs=subs_mv))
+            fyy_m = float(fyy.evalf(subs=subs_mv))
+            det_m = fxx_m * fyy_m - fxy_m * fxy_m
+        except Exception:
+            z0_m = gx_m = gy_m = fxx_m = fxy_m = fyy_m = det_m = 0.0
+        grad_norm_m = math.hypot(gx_m, gy_m)
+        if grad_norm_m < 1e-4:
+            if det_m > 1e-6 and fxx_m > 0:
+                mv_cls = "Mínimo local"
+            elif det_m > 1e-6 and fxx_m < 0:
+                mv_cls = "Máximo local"
+            elif det_m < -1e-6:
+                mv_cls = "Punto silla"
+            else:
+                mv_cls = "Crítico degenerado"
+        else:
+            mv_cls = "Punto regular"
+        c0_m = z0_m - gx_m * x0_m - gy_m * y0_m
+        tp_txt = f"z = {gx_m:.3g}x + {gy_m:.3g}y + {c0_m:.3g}".replace("+ -", "- ")
+
         fn = sp.lambdify((x_s, y_s), expr_sub, modules=["numpy"])
         gx = np.linspace(state.xmin, state.xmax, 26)
         gy = np.linspace(state.xmin, state.xmax, 26)
@@ -1069,6 +1103,19 @@ def analyze_and_build_workbench(state: CalculusWorkbenchState) -> dict[str, Any]
                 "df_dx_latex": sp.latex(dfx),
                 "df_dy_latex": sp.latex(dfy),
                 "gradient_latex": rf"\nabla f(x,y) = \left({sp.latex(dfx)},\; {sp.latex(dfy)}\right)",
+                "hessian_latex": rf"H(x,y) = {sp.latex(hess_mat)}",
+                "det_hessian_latex": rf"\det H = {sp.latex(det_h_sym)}",
+            },
+            "multivariable_numeric": {
+                "x0": round(x0_m, 4),
+                "y0": round(y0_m, 4),
+                "z0": round(z0_m, 4),
+                "gx": round(gx_m, 4),
+                "gy": round(gy_m, 4),
+                "grad_norm": round(grad_norm_m, 4),
+                "det_hessian": round(det_m, 4),
+                "classification": mv_cls,
+                "tangent_plane_text": tp_txt,
             },
             "surface_3d": {
                 "x": [round(float(v), 4) for v in gx],
@@ -1077,9 +1124,10 @@ def analyze_and_build_workbench(state: CalculusWorkbenchState) -> dict[str, Any]
             },
             "steps": [
                 {"title": "Superficie multivariable", "latex": rf"f(x,y) = {sp.latex(expr_raw)}", "explanation": "Superficie tridimensional z = f(x, y) evaluada sobre el dominio seleccionado."},
-                {"title": "Derivadas parciales y gradiente", "latex": rf"\nabla f(x,y) = \left({sp.latex(dfx)},\; {sp.latex(dfy)}\right)", "explanation": "El vector gradiente apunta en la dirección de máximo crecimiento de la superficie."},
+                {"title": "Derivadas parciales y gradiente", "latex": rf"\nabla f(x,y) = \left({sp.latex(dfx)},\; {sp.latex(dfy)}\right)", "explanation": f"En ({x0_m:g}, {y0_m:g}): ∇f = ({gx_m:.3g}, {gy_m:.3g})."},
+                {"title": "Plano tangente y Hessiano", "latex": rf"H(x,y) = {sp.latex(hess_mat)},\quad \det H = {sp.latex(det_h_sym)}", "explanation": f"Plano tangente: {tp_txt}. Clasificación: {mv_cls}."},
             ],
-            "verification_method": "SymPy symbolic partial derivatives + NumPy 3D grid",
+            "verification_method": "SymPy symbolic partials + Hessian + tangent plane + NumPy 3D grid",
             "compute_ms": round((time.perf_counter() - t0) * 1000, 2),
         }
 

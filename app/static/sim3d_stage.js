@@ -218,14 +218,14 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
 
   viewportWrap.append(canvasHost, hudTop, previewCard, hudBottom);
 
-  // --- Columna derecha: Panel FASE 4 de Control Gestual y Escena 3D ---
+  // --- Columna derecha: Espacio Unificado de Generación Científica 3D (Sección 8) ---
   const panel = el("aside", undefined, "sim3d-panel");
-  panel.setAttribute("aria-label", "Controles 3D y control gestual");
+  panel.setAttribute("aria-label", "Laboratorio científico 3D unificado");
 
   const panelHead = el("div", undefined, "sim3d-panel-head");
   panelHead.append(
-    el("h3", "CONTROL GESTUAL 3D"),
-    el("small", "MediaPipe Hand Landmarker local · flujo único compartido", "sim3d-panel-sub")
+    el("h3", "LABORATORIO CIENTÍFICO 3D"),
+    el("small", "Motor generativo unificado · herramientas contextuales · 360°", "sim3d-panel-sub")
   );
 
   // Botón principal opt-in Activar / Desactivar gestos
@@ -234,27 +234,62 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   toggleBtn.type = "button";
   toggleBtn.setAttribute("aria-pressed", "false");
 
-  // --- Motor Generativo 3D Dinámico (Fases 3 y 4 · sin límite de catálogo) ---
+  // 1. Entrada de instrucciones + ejemplos rápidos opcionales (ya sin división redundante Superficie/Pieza)
   const genSec = el("div", undefined, "sim3d-section sim3d-gen-sec");
-  genSec.append(el("span", "MOTOR GENERATIVO 3D (EXPRESIÓN / MODELO)", "sim3d-sec-lbl"));
+  genSec.append(el("span", "INSTRUCCIÓN O ECUACIÓN CIENTÍFICA", "sim3d-sec-lbl"));
   const genRow = el("div", undefined, "sim3d-cam-row");
   const dynPromptInp = document.createElement("input");
   dynPromptInp.type = "text";
   dynPromptInp.id = "sim3d-dynamic-prompt";
   dynPromptInp.className = "sim3d-select";
-  dynPromptInp.placeholder = "Ej: z = a*cos(k*r)*exp(-0.15*r^2), Enneper, Giroide, 3 cuerpos 3D…";
+  dynPromptInp.placeholder = "Ej: z = x^2 + y^2, esfera de radio 3, cinta de Möbius, elipsoide 3,2,1…";
   const dynBuildBtn = el("button", "Generar", "sim3d-seg active");
   dynBuildBtn.id = "sim3d-build-btn";
   dynBuildBtn.type = "button";
   genRow.append(dynPromptInp, dynBuildBtn);
 
-  const dynOpsRow = el("div", undefined, "sim3d-seg-row sim3d-ops-row");
+  const presetSel = document.createElement("select");
+  presetSel.id = "sim3d-surface-preset";
+  presetSel.className = "sim3d-select";
+  const QUICK_EXAMPLES = [
+    ["", "Ejemplos rápidos (opcional)…"],
+    ["z = x^2 + y^2", "Paraboloide z = x² + y² (cálculo multivariable)"],
+    ["Genera una esfera de radio 3", "Esfera paramétrica de radio R = 3"],
+    ["Construye un elipsoide con semiejes 3, 2 y 1", "Elipsoide (a=3, b=2, c=1)"],
+    ["Cinta de Möbius", "Cinta de Möbius (paramétrica no orientable)"],
+    ["Genera un toro con radio mayor 2.4 y radio menor 0.75", "Toro paramétrico"],
+    ["Helicoide minimal", "Helicoide paramétrico"],
+    ["Giroide", "Superficie implícita Giroide F(x,y,z) = 0"],
+    ["Campo vectorial (-y, x, 0.2*z)", "Campo vectorial 3D (div / rot / líneas)"],
+    ["Simula tres cuerpos gravitacionales en 3D", "Sistema dinámico de 3 cuerpos (DOP853)"],
+  ];
+  for (const [val, lbl] of QUICK_EXAMPLES) {
+    presetSel.append(new Option(lbl, val));
+  }
+
+  // 2. Herramientas contextuales (STRICTLY filtradas por `payload.compatible_tools`)
+  const ctxHeader = el("span", "HERRAMIENTAS CONTEXTUALES", "sim3d-sec-lbl");
+  const dynOpsRow = el("div", undefined, "sim3d-seg-row sim3d-ops-row sim3d-ctx-tools");
   const gradBtn = el("button", "∇ Gradiente", "sim3d-seg");
   gradBtn.id = "sim3d-grad-btn";
   gradBtn.type = "button";
+  gradBtn.dataset.toolKey = "gradient";
+  const levelBtn = el("button", "◎ Nivel", "sim3d-seg");
+  levelBtn.id = "sim3d-level-btn";
+  levelBtn.type = "button";
+  levelBtn.dataset.toolKey = "level_curves";
+  const normalsBtn = el("button", "↗ Normales", "sim3d-seg");
+  normalsBtn.id = "sim3d-normals-btn";
+  normalsBtn.type = "button";
+  normalsBtn.dataset.toolKey = "normal_vectors";
+  const fieldLinesBtn = el("button", "〰 Líneas", "sim3d-seg");
+  fieldLinesBtn.id = "sim3d-fieldlines-btn";
+  fieldLinesBtn.type = "button";
+  fieldLinesBtn.dataset.toolKey = "field_lines";
   const secBtn = el("button", "✂ Sección", "sim3d-seg");
   secBtn.id = "sim3d-section-btn";
   secBtn.type = "button";
+  secBtn.dataset.toolKey = "cross_section";
   const undoBtn = el("button", "↩ Anterior", "sim3d-seg");
   undoBtn.id = "sim3d-undo-btn";
   undoBtn.type = "button";
@@ -262,11 +297,36 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   holoBtn.id = "sim3d-holo-btn";
   holoBtn.type = "button";
   holoBtn.title = "Abrir ventana limpia sincronizada para salida holográfica";
-  dynOpsRow.append(gradBtn, secBtn, undoBtn, holoBtn);
+  dynOpsRow.append(gradBtn, levelBtn, normalsBtn, fieldLinesBtn, secBtn, undoBtn, holoBtn);
 
+  // Control puntual de Plano Tangente + Gradiente en (x₀, y₀) (solo visible en superficies escalares)
+  const tpRow = el("div", undefined, "sim3d-tp-row");
+  tpRow.id = "sim3d-tangent-plane-row";
+  tpRow.hidden = true;
+  const tpXInp = document.createElement("input");
+  tpXInp.type = "number";
+  tpXInp.id = "sim3d-tp-x0";
+  tpXInp.className = "sim3d-num-inp";
+  tpXInp.step = "0.25";
+  tpXInp.value = "1";
+  tpXInp.placeholder = "x₀";
+  const tpYInp = document.createElement("input");
+  tpYInp.type = "number";
+  tpYInp.id = "sim3d-tp-y0";
+  tpYInp.className = "sim3d-num-inp";
+  tpYInp.step = "0.25";
+  tpYInp.value = "2";
+  tpYInp.placeholder = "y₀";
+  const tpBtn = el("button", "Plano tangente (x₀,y₀)", "sim3d-seg");
+  tpBtn.id = "sim3d-tp-btn";
+  tpBtn.type = "button";
+  tpRow.append(el("span", "Punto:", "sim3d-tp-lbl"), tpXInp, tpYInp, tpBtn);
+
+  // 3. Parámetros dinámicos (regenerados estrictamente por modelo activo; nunca heredados)
   const dynParamsWrap = el("div", undefined, "sim3d-dyn-params");
   dynParamsWrap.id = "sim3d-dynamic-params";
 
+  // 4. Línea temporal continua (solo visible en modelos dependientes del tiempo / ODEs)
   const timelineWrap = el("div", undefined, "sim3d-timeline-wrap");
   timelineWrap.id = "sim3d-timeline-wrap";
   timelineWrap.hidden = true;
@@ -284,39 +344,25 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   const timelineLbl = el("span", "t = 0.00", "sim3d-timeline-lbl");
   timelineWrap.append(playBtn, timelineRange, timelineLbl);
 
-  const sciMetaBox = el("div", "Listo para generar cualquier superficie explícita, paramétrica, implícita o simulación ODE 3D.", "sim3d-sci-meta");
+  // 5. Panel de ecuaciones y diagnósticos matemáticos verificados
+  const eqPanel = el("div", undefined, "sim3d-eq-panel");
+  eqPanel.id = "sim3d-eq-panel";
+  eqPanel.hidden = true;
+
+  const sciMetaBox = el("div", "Listo para generar cualquier superficie explícita, paramétrica, implícita, campo vectorial o simulación ODE 3D.", "sim3d-sci-meta");
   sciMetaBox.id = "sim3d-sci-meta";
 
-  genSec.append(genRow, dynOpsRow, dynParamsWrap, timelineWrap, sciMetaBox);
+  genSec.append(genRow, presetSel, ctxHeader, dynOpsRow, tpRow, dynParamsWrap, timelineWrap, eqPanel, sciMetaBox);
 
-  // Selector opcional de ejemplos manuales (ya NO restringe la generación científica)
-  const sceneSec = el("div", undefined, "sim3d-section");
-  sceneSec.append(el("span", "BIBLIOTECA DE EJEMPLOS (MANUAL)", "sim3d-sec-lbl"));
-  const sceneRow = el("div", undefined, "sim3d-seg-row");
-  const btnSurface = el("button", "Superficie 3D", "sim3d-seg active");
-  btnSurface.type = "button";
-  btnSurface.id = "sim3d-scene-surface";
-  const btnPiece = el("button", "Pieza 3D", "sim3d-seg");
-  btnPiece.type = "button";
-  btnPiece.id = "sim3d-scene-piece";
-  sceneRow.append(btnSurface, btnPiece);
+  // Compatibilidad interna silenciosa para callers legacy (sin botones redundantes en el DOM)
+  const btnSurface = { classList: { add() {}, remove() {} }, click() { sceneKind = "surface"; rebuildActiveObject(); } };
+  const btnPiece = { classList: { add() {}, remove() {} }, click() { sceneKind = "piece"; rebuildActiveObject(); } };
 
-  const presetSel = document.createElement("select");
-  presetSel.id = "sim3d-surface-preset";
-  presetSel.className = "sim3d-select";
-  for (const [k, v] of Object.entries(SURFACE_PRESETS)) {
-    const o = document.createElement("option");
-    o.value = k;
-    o.textContent = v.label;
-    presetSel.append(o);
-  }
-  sceneSec.append(sceneRow, presetSel);
-
-  // Selector de modo de manipulación (Rotación 360° libre por cuaterniones / Órbita cámara)
+  // Selector compacto de modo de manipulación (360° libre / Órbita)
   const modeSec = el("div", undefined, "sim3d-section");
-  modeSec.append(el("span", "MODO DE ROTACIÓN (360° SIN LÍMITES)", "sim3d-sec-lbl"));
+  modeSec.append(el("span", "ROTACIÓN 360°", "sim3d-sec-lbl"));
   const modeRow = el("div", undefined, "sim3d-seg-row");
-  const btnObject = el("button", "Rotar 360° libre", "sim3d-seg active");
+  const btnObject = el("button", "Rotar objeto 360°", "sim3d-seg active");
   btnObject.type = "button";
   btnObject.id = "sim3d-mode-object";
   const btnOrbit = el("button", "Órbita cámara", "sim3d-seg");
@@ -325,7 +371,13 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   modeRow.append(btnObject, btnOrbit);
   modeSec.append(modeRow);
 
-  // Sliders de estabilidad (Sensibilidad, Suavizado, Zona muerta)
+  // 6. Panel secundario plegable: sensibilidad, suavizado, zona muerta, cámara y diagnósticos
+  const advDrawer = document.createElement("details");
+  advDrawer.className = "sim3d-advanced-drawer";
+  advDrawer.id = "sim3d-advanced-drawer";
+  const advSummary = el("summary", "⚙ Ajustes avanzados, gestos y cámara", "sim3d-adv-summary");
+  advDrawer.append(advSummary);
+
   const tuneSec = el("div", undefined, "sim3d-section");
   tuneSec.append(el("span", "ESTABILIDAD Y PRECISIÓN", "sim3d-sec-lbl"));
 
@@ -360,9 +412,8 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   });
   tuneSec.append(sensCtrl.wrap, smoothCtrl.wrap, deadCtrl.wrap);
 
-  // Cámara compartida y perfil ligero (FASE 4 & FASE 5)
   const camSec = el("div", undefined, "sim3d-section");
-  camSec.append(el("span", "CÁMARA Y PERFIL LIGERO", "sim3d-sec-lbl"));
+  camSec.append(el("span", "CÁMARA Y PERFIL COMPUTACIONAL", "sim3d-sec-lbl"));
   const camRow = el("div", undefined, "sim3d-cam-row");
   const camSel = document.createElement("select");
   camSel.id = "sim3d-camera-select";
@@ -406,17 +457,18 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
 
   camSec.append(camRow, perfRow, previewChkLabel, diagBtnRow, diagOut);
 
-  // Botón de restablecer orientación
   const actionRow = el("div", undefined, "sim3d-actions");
   const resetBtn = el("button", "↺ Restablecer orientación", "sim3d-reset-btn");
   resetBtn.id = "sim3d-reset-btn";
   resetBtn.type = "button";
   actionRow.append(resetBtn);
 
+  advDrawer.append(tuneSec, camSec, actionRow);
+
   const errBox = el("div", "", "sim3d-error");
   errBox.hidden = true;
 
-  panel.append(panelHead, toggleBtn, genSec, sceneSec, modeSec, tuneSec, camSec, actionRow, errBox);
+  panel.append(panelHead, toggleBtn, genSec, modeSec, advDrawer, errBox);
   root.append(viewportWrap, panel);
   container.append(root);
 
@@ -512,10 +564,35 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
 
   function renderDynamicControls(payload) {
     dynParamsWrap.replaceChildren();
+    eqPanel.replaceChildren();
     if (!payload) {
       timelineWrap.hidden = true;
+      eqPanel.hidden = true;
+      tpRow.hidden = true;
+      gradBtn.hidden = true;
+      levelBtn.hidden = true;
+      normalsBtn.hidden = true;
+      fieldLinesBtn.hidden = true;
+      secBtn.hidden = true;
       return;
     }
+
+    // Mostrar ÚNICAMENTE herramientas compatibles con el modelo activo (Sección 8)
+    const compat = new Set(Array.isArray(payload.compatible_tools) ? payload.compatible_tools : []);
+    gradBtn.hidden = !(compat.has("gradient") || compat.has("implicit_gradient"));
+    gradBtn.textContent = compat.has("implicit_gradient") ? "∇F Gradiente" : "∇ Gradiente";
+    levelBtn.hidden = !compat.has("level_curves");
+    normalsBtn.hidden = !(compat.has("normal_vectors") || compat.has("tangent_vectors"));
+    normalsBtn.textContent = compat.has("tangent_vectors") ? "↗ Tangentes/Normales" : "↗ Normales ∇F";
+    fieldLinesBtn.hidden = !compat.has("field_lines");
+    secBtn.hidden = !compat.has("cross_section");
+    tpRow.hidden = !compat.has("tangent_plane");
+
+    if (Array.isArray(payload.tangent_point) && payload.tangent_point.length >= 2) {
+      tpXInp.value = String(payload.tangent_point[0]);
+      tpYInp.value = String(payload.tangent_point[1]);
+    }
+
     const params = payload.parameters || {};
     for (const [key, spec] of Object.entries(params)) {
       const val = Number(spec?.value ?? 1);
@@ -542,26 +619,67 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     }
 
     gradBtn.classList.toggle("active", Boolean(payload.show_gradient));
+    levelBtn.classList.toggle("active", Boolean(payload.show_level_curves));
+    normalsBtn.classList.toggle("active", Boolean(payload.show_normals));
+    fieldLinesBtn.classList.toggle("active", payload.show_field_lines !== false);
+    tpBtn.classList.toggle("active", Boolean(payload.show_tangent_plane));
     secBtn.classList.toggle("active", Boolean(payload.cross_section?.enabled));
 
-    const d0 = payload.diagnostics?.objects?.[0] || {};
-    const epTag = payload.epistemic_status === "established_physics"
-      ? "Física establecida"
-      : (payload.epistemic_status === "provisional_model" ? "Modelo provisional" : "Matemática pura");
+    // Panel de ecuaciones y diagnósticos verificados
+    const diag = payload.diagnostics || {};
+    const d0 = diag.objects?.[0] || {};
+    const eqs = payload.equations || {};
+    const eqLines = [];
+    if (eqs.latex) eqLines.push(["Modelo", eqs.latex]);
+    if (eqs.gradient_latex && (compat.has("gradient") || compat.has("implicit_gradient"))) eqLines.push(["Gradiente", eqs.gradient_latex]);
+    if (diag.gradient_at_point) {
+      const gp = diag.gradient_at_point;
+      eqLines.push(["∇z puntual", `∇z(${gp.x0}, ${gp.y0}) = (${gp.gx}, ${gp.gy}) · ‖∇z‖ = ${gp.norm}`]);
+    }
+    if (diag.tangent_plane) {
+      eqLines.push(["Plano tangente", diag.tangent_plane.equation_text]);
+    }
+    if (diag.hessian_at_point) {
+      const hp = diag.hessian_at_point;
+      eqLines.push(["Hessiano", `det(H) = ${hp.det} · ${hp.classification}`]);
+    }
+    if (diag.surface_area !== undefined) {
+      eqLines.push(["Geometría", `Área ≈ ${diag.surface_area} u² · K ≈ ${diag.gaussian_curvature_median} · H ≈ ${diag.mean_curvature_median}`]);
+    }
+    if (eqs.divergence_latex) eqLines.push(["Divergencia", eqs.divergence_latex]);
+    if (eqs.curl_latex) eqLines.push(["Rotacional", eqs.curl_latex]);
+    if (eqs.hamiltonian_latex) eqLines.push(["Hamiltoniano", eqs.hamiltonian_latex]);
+
+    if (eqLines.length) {
+      eqPanel.hidden = false;
+      for (const [kLbl, valTxt] of eqLines) {
+        const line = el("div", undefined, "sim3d-eq-line");
+        line.append(el("span", kLbl, "sim3d-eq-key"), el("code", String(valTxt), "sim3d-eq-val"));
+        eqPanel.append(line);
+      }
+    } else {
+      eqPanel.hidden = true;
+    }
+
+    const clsLabels = {
+      geometric_representation: "Representación geométrica",
+      mathematical_evaluation: "Evaluación matemática",
+      numerical_solution: "Solución numérica",
+      physical_simulation: "Simulación física",
+      provisional_model: "Modelo provisional",
+    };
+    const clsTag = clsLabels[payload.classification] || "Modelo científico";
     const extraDiag = d0.relative_energy_drift !== undefined
       ? ` · |ΔE/E₀|=${d0.relative_energy_drift} · |ΔL|=${d0.angular_momentum_drift}`
       : (d0.triangle_count ? ` · ${d0.triangle_count} triángulos` : "");
     sciMetaBox.textContent =
-      `${payload.title} [${epTag}] · rev.${payload.revision || 1} ` +
-      `(${dynamicUpdatedInPlace ? "in-place" : "nueva malla"} · ${payload.diagnostics?.compute_ms ?? 0} ms${extraDiag})`;
+      `${payload.title} [${clsTag}] · rev.${payload.revision || 1} ` +
+      `(${dynamicUpdatedInPlace ? "in-place" : "nueva malla"} · ${diag.compute_ms ?? 0} ms${extraDiag})`;
   }
 
   function loadDynamicScene(payload, { preserveCamera = true } = {}) {
     if (!targetGroup || !payload || typeof payload !== "object") return false;
     sceneKind = "dynamic";
-    btnSurface.classList.remove("active");
-    btnPiece.classList.remove("active");
-    presetSel.hidden = true;
 
     const prevIsDynamic = Boolean(activeMeshGroup?.userData?.schema);
     const { group, updatedInPlace } = buildOrUpdateDynamicGroup(prevIsDynamic ? activeMeshGroup : null, payload);
@@ -664,12 +782,10 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       activeMeshGroup = null;
     }
     dynamicScenePayload = null;
-    dynParamsWrap.replaceChildren();
-    timelineWrap.hidden = true;
+    renderDynamicControls(null);
     targetGroup.quaternion.identity();
     activeMeshGroup = sceneKind === "piece" ? buildMechanicalPiece() : buildSurfaceMesh(surfacePreset);
     targetGroup.add(activeMeshGroup);
-    presetSel.hidden = sceneKind !== "surface";
     broadcastHologramSync("state");
   }
   rebuildActiveObject();
@@ -935,6 +1051,30 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     const enabled = !Boolean(dynamicScenePayload.cross_section?.enabled);
     void mutateDynamicScene({ cross_section: { enabled, axis: "y", value: 0.0 } });
   };
+  levelBtn.onclick = () => {
+    if (!dynamicScenePayload) return;
+    void mutateDynamicScene({ show_level_curves: !dynamicScenePayload.show_level_curves });
+  };
+  normalsBtn.onclick = () => {
+    if (!dynamicScenePayload) return;
+    void mutateDynamicScene({ show_normals: !dynamicScenePayload.show_normals });
+  };
+  fieldLinesBtn.onclick = () => {
+    if (!dynamicScenePayload) return;
+    void mutateDynamicScene({ show_field_lines: dynamicScenePayload.show_field_lines === false });
+  };
+  tpBtn.onclick = () => {
+    if (!dynamicScenePayload) return;
+    const x0 = Number(tpXInp.value);
+    const y0 = Number(tpYInp.value);
+    if (!Number.isFinite(x0) || !Number.isFinite(y0)) return;
+    void mutateDynamicScene({
+      show_tangent_plane: true,
+      tangent_point: [x0, y0],
+      show_gradient: true,
+      gradient_point: [x0, y0],
+    });
+  };
   undoBtn.onclick = () => void undoDynamicScene();
   holoBtn.onclick = () => {
     window.open("/hologram", "seraph_hologram_output", "width=1080,height=760,menubar=no,toolbar=no,location=no,status=no");
@@ -966,21 +1106,12 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   }
   controls?.addEventListener?.("change", () => broadcastHologramSync("state"));
 
-  btnSurface.onclick = () => {
-    sceneKind = "surface";
-    btnSurface.classList.add("active");
-    btnPiece.classList.remove("active");
-    rebuildActiveObject();
-  };
-  btnPiece.onclick = () => {
-    sceneKind = "piece";
-    btnPiece.classList.add("active");
-    btnSurface.classList.remove("active");
-    rebuildActiveObject();
-  };
   presetSel.onchange = () => {
-    surfacePreset = presetSel.value;
-    rebuildActiveObject();
+    const chosen = String(presetSel.value || "").trim();
+    if (!chosen) return;
+    dynPromptInp.value = chosen;
+    void buildDynamicFromPrompt(chosen);
+    presetSel.value = "";
   };
 
   btnObject.onclick = () => {
@@ -1247,6 +1378,37 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       playBtn.textContent = simPlaying ? "⏸" : "▶";
       broadcastHologramSync("state");
       return !simPlaying;
+    },
+    setSceneTime(tVal = 0, playing = null) {
+      if (!dynamicScenePayload?.timeline?.enabled || !activeMeshGroup) return false;
+      const tl = dynamicScenePayload.timeline;
+      const span = Math.max(1e-5, (tl.t_max || 1) - (tl.t_min || 0));
+      simTimelineNorm = Math.max(0, Math.min(1, (Number(tVal) - (tl.t_min || 0)) / span));
+      if (playing !== null && playing !== undefined) {
+        simPlaying = Boolean(playing);
+        playBtn.textContent = simPlaying ? "⏸" : "▶";
+      }
+      applyTemporalInterpolation(activeMeshGroup, simTimelineNorm);
+      timelineRange.value = simTimelineNorm.toFixed(3);
+      timelineLbl.textContent = `t = ${Number(tVal).toFixed(2)}`;
+      broadcastHologramSync("state");
+      return true;
+    },
+    configureGestures(cfg = {}) {
+      if (cfg.sensitivity !== undefined) {
+        sensCtrl.inp.value = String(cfg.sensitivity);
+        sensCtrl.out.textContent = Number(cfg.sensitivity).toFixed(2);
+      }
+      if (cfg.smoothing !== undefined) {
+        smoothCtrl.inp.value = String(cfg.smoothing);
+        smoothCtrl.out.textContent = Number(cfg.smoothing).toFixed(2);
+      }
+      if (cfg.deadzone !== undefined) {
+        deadCtrl.inp.value = String(cfg.deadzone);
+        deadCtrl.out.textContent = Number(cfg.deadzone).toFixed(3);
+      }
+      gestureCtrl.configure(cfg);
+      return gestureCtrl.getState();
     },
     broadcastHologramSync,
     setManipulationMode(m) {
