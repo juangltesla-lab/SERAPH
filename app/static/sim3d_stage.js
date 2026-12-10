@@ -24,6 +24,7 @@ import {
   buildOrUpdateDynamicGroup,
   disposeObject3D,
 } from "./sci3d_renderer.js";
+import { renderUniversalMath } from "./markdown_math.js";
 
 function el(tag, text, cls) {
   const n = document.createElement(tag);
@@ -654,7 +655,15 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       eqPanel.hidden = false;
       for (const [kLbl, valTxt] of eqLines) {
         const line = el("div", undefined, "sim3d-eq-line");
-        line.append(el("span", kLbl, "sim3d-eq-key"), el("code", String(valTxt), "sim3d-eq-val"));
+        line.append(el("span", kLbl, "sim3d-eq-key"));
+        const rawV = String(valTxt);
+        const valBox = el("div", undefined, "sim3d-eq-val");
+        if (/[\\^_{}]/.test(rawV)) {
+          void renderUniversalMath(valBox, rawV, { block: false, fallbackText: rawV });
+        } else {
+          valBox.textContent = rawV;
+        }
+        line.append(valBox);
         eqPanel.append(line);
       }
     } else {

@@ -505,6 +505,120 @@ def _strip_residual_artifacts_emergency(text: str) -> str:
     return s
 
 
+class SymbolContextRegistry:
+    r"""Registro contextual de significados físicos y matemáticos de símbolos para verbalización fiel (Sección 15).
+
+    Permite pronunciar un mismo símbolo según el modelo activo:
+    - En Relatividad General: `R` -> «el escalar de Ricci», `R_{\mu\nu}` -> «el tensor de Ricci».
+    - En Geometría 3D: `R` -> «el radio erre».
+    - En Mecánica / Rotaciones: `R` -> «la matriz de rotación».
+    """
+
+    DOMAIN_TABLES: dict[str, dict[str, str]] = {
+        "general_relativity": {
+            r"R_{\mu\nu}": "el tensor de Ricci",
+            r"R^{\mu\nu}": "el tensor de Ricci contravariante",
+            r"g_{\mu\nu}": "el tensor métrico",
+            r"g^{\mu\nu}": "la métrica inversa",
+            r"T_{\mu\nu}": "el tensor de energía-momento",
+            r"T^{\mu\nu}": "el tensor de energía-momento",
+            r"G_{\mu\nu}": "el tensor de Einstein",
+            r"\Lambda": "la constante cosmológica",
+            r"R": "el escalar de Ricci",
+        },
+        "geometry_3d": {
+            r"R": "el radio erre",
+            r"r": "el radio menor",
+            r"\nabla f": "el gradiente de efe",
+            r"\nabla z": "el gradiente de zeta",
+        },
+        "mechanics_rotation": {
+            r"R": "la matriz de rotación",
+            r"\omega": "la velocidad angular omega",
+            r"\tau": "el torque tau",
+        },
+        "field_theory": {
+            r"\mathcal{L}": "la densidad lagrangiana",
+            r"\phi": "el campo escalar fi",
+            r"\varphi": "el campo escalar fi",
+            r"H": "el hamiltoniano",
+            r"S": "la acción",
+        },
+    }
+
+    @classmethod
+    def infer_domain(cls, text: str, context_hint: str = "") -> str:
+        blob = f"{context_hint} {text}".lower()
+        if re.search(r"\b(ricci|einstein|relatividad\s+general|curvatura\s+escalar|tensor\s+m[eé]trico|schwarzschild|g_\{?\\?mu|r_\{?\\?mu)\b", blob):
+            return "general_relativity"
+        if re.search(r"\b(matriz\s+de\s+rotaci[oó]n|rotaci[oó]n\s+ortogonal|so\(3\)|cuaterni[oó]n|cuerpo\s+r[ií]gido|torque)\b", blob):
+            return "mechanics_rotation"
+        if re.search(r"\b(esfera|elipsoide|toro|toroide|cilindro|cono|radio\s+mayor|radio\s+menor|circunferencia|m[oö]bius)\b", blob):
+            return "geometry_3d"
+        if re.search(r"\b(lagrangian\w*|hamiltonian\w*|densidad\s+lagrangiana|acci[oó]n|campo\s+escalar)\b", blob):
+            return "field_theory"
+        return ""
+
+    @classmethod
+    def resolve_table(
+        cls,
+        *,
+        text: str = "",
+        symbol_context: dict[str, str] | None = None,
+        context_hint: str = "",
+    ) -> dict[str, str]:
+        table: dict[str, str] = {}
+        dom = cls.infer_domain(text, context_hint=context_hint)
+        if dom and dom in cls.DOMAIN_TABLES:
+            table.update(cls.DOMAIN_TABLES[dom])
+        if isinstance(symbol_context, dict):
+            for k, v in symbol_context.items():
+                if str(k).strip() and str(v).strip():
+                    table[str(k).strip()] = str(v).strip()
+        return table
+
+    @classmethod
+    def apply_to_speech(
+        cls,
+        text: str,
+        *,
+        symbol_context: dict[str, str] | None = None,
+        context_hint: str = "",
+        exact_math: bool = False,
+    ) -> str:
+        """Sustituye símbolos científicos aislados por su significado físico contextual (sin alterar texto común)."""
+        if exact_math or not text:
+            return text
+        table = cls.resolve_table(text=text, symbol_context=symbol_context, context_hint=context_hint)
+        if not table:
+            return text
+        out = text
+        # 1. Reemplazar expresiones LaTeX completas entre delimitadores inline ($R$, \(R_{\mu\nu}\), $\mathcal{L}$)
+        for sym, spoken in sorted(table.items(), key=lambda kv: -len(kv[0])):
+            esc = re.escape(sym)
+            # Evitar duplicar si la descripción contextual ya aparece justo antes (ej. "la matriz de rotación $R$")
+            sp_core = re.sub(r"^(?:el|la|los|las)\s+", "", spoken, flags=re.I).strip()
+            def _sub_delim(m: re.Match, _sp: str = spoken, _core: str = sp_core, _sym: str = sym) -> str:
+                prefix = out[max(0, m.start() - len(_core) - 18):m.start()].lower()
+                if _core and _core.lower() in prefix:
+                    return f" {_sym} " if len(_sym) == 1 else " "
+                return f" {_sp} "
+            out = re.sub(rf"(?<!\\)\$\s*{esc}\s*\$", _sub_delim, out)
+            out = re.sub(rf"\\\(\s*{esc}\s*\\\)", _sub_delim, out)
+        # 2. Reemplazar símbolos simples aislados (como "donde R mide...") sin lookbehind variable
+        for sym, spoken in sorted(table.items(), key=lambda kv: -len(kv[0])):
+            if re.fullmatch(r"[A-Za-z]", sym):
+                out = re.sub(
+                    rf"\b(donde|con|valor\s+de|par[aá]metro)\s+{re.escape(sym)}\b",
+                    lambda m, _sp=spoken: f"{m.group(1)} {_sp}",
+                    out,
+                )
+        return out
+
+
+symbol_context_registry = SymbolContextRegistry()
+
+
 class UniversalScientificSpeechEngine:
     """Motor Universal de Habla Científica (USSE) — compuerta única antes de cualquier TTS."""
 
@@ -518,6 +632,8 @@ class UniversalScientificSpeechEngine:
         context_mode: str = "general",
         mode: NarrationMode | str = NarrationMode.NATURAL,
         detailed: bool = False,
+        symbol_context: dict[str, str] | None = None,
+        context_hint: str = "",
         turn_id: str = "",
         segment_id: str = "",
         record_trace: bool = True,
@@ -574,7 +690,12 @@ class UniversalScientificSpeechEngine:
                 })
             return res
 
-        stage_raw = authorized
+        stage_raw = symbol_context_registry.apply_to_speech(
+            authorized,
+            symbol_context=symbol_context,
+            context_hint=context_hint or context_mode,
+            exact_math=exact_math,
+        )
         formulas_processed = 0
         sre_used = 0
 

@@ -757,6 +757,10 @@ class Session:
                 emitted_in_item = 0
                 with timing(self.turn, "sintesis"):
                     async with aclosing(
+                        _active_sym_ctx = (
+                            (getattr(getattr(self, "_sci3d_store", None), "active_payload", None) or {}).get("symbol_registry")
+                            or None
+                        )
                         self.orchestrator.speech.synthesize_stream(
                             clean_reading,
                             turn=self.turn,
@@ -764,6 +768,7 @@ class Session:
                             lang=item_lang,
                             context_mode=item_ctx,
                             detailed=item_detailed,
+                            symbol_context=_active_sym_ctx,
                             segment_prefix=response_id,
                             base_order=segment_order,
                             sync_meta=sync_meta,

@@ -4,6 +4,49 @@
  * en títulos, definiciones, símbolos, ecuaciones, tablas, demostraciones y tarjetas guardadas.
  */
 
+const _LATEX_UNICODE_MAP = [
+  [/\\alpha\b/g, "α"], [/\\beta\b/g, "β"], [/\\gamma\b/g, "γ"], [/\\Gamma\b/g, "Γ"],
+  [/\\delta\b/g, "δ"], [/\\Delta\b/g, "Δ"], [/\\varepsilon\b|\\epsilon\b/g, "ε"],
+  [/\\zeta\b/g, "ζ"], [/\\eta\b/g, "η"], [/\\vartheta\b|\\theta\b/g, "θ"], [/\\Theta\b/g, "Θ"],
+  [/\\kappa\b/g, "κ"], [/\\lambda\b/g, "λ"], [/\\Lambda\b/g, "Λ"], [/\\mu\b/g, "μ"],
+  [/\\nu\b/g, "ν"], [/\\xi\b/g, "ξ"], [/\\pi\b/g, "π"], [/\\Pi\b/g, "Π"],
+  [/\\rho\b/g, "ρ"], [/\\sigma\b/g, "σ"], [/\\Sigma\b/g, "Σ"], [/\\tau\b/g, "τ"],
+  [/\\varphi\b|\\phi\b/g, "φ"], [/\\Phi\b/g, "Φ"], [/\\chi\b/g, "χ"],
+  [/\\psi\b/g, "ψ"], [/\\Psi\b/g, "Ψ"], [/\\omega\b/g, "ω"], [/\\Omega\b/g, "Ω"],
+  [/\\partial\b/g, "∂"], [/\\nabla\b/g, "∇"], [/\\infty\b/g, "∞"], [/\\hbar\b/g, "ℏ"],
+  [/\\cdot\b/g, "·"], [/\\times\b/g, "×"], [/\\pm\b/g, "±"], [/\\mp\b/g, "∓"],
+  [/\\leq\b|\\le\b/g, "≤"], [/\\geq\b|\\ge\b/g, "≥"], [/\\neq\b|\\ne\b/g, "≠"],
+  [/\\approx\b/g, "≈"], [/\\equiv\b/g, "≡"], [/\\propto\b/g, "∝"],
+  [/\\to\b|\\rightarrow\b/g, "→"], [/\\Rightarrow\b/g, "⇒"], [/\\Leftrightarrow\b/g, "⇔"],
+  [/\\in\b/g, "∈"], [/\\forall\b/g, "∀"], [/\\exists\b/g, "∃"],
+  [/\\int\b/g, "∫"], [/\\iint\b/g, "∬"], [/\\iiint\b/g, "∭"], [/\\oint\b/g, "∮"],
+  [/\\sum\b/g, "∑"], [/\\prod\b/g, "∏"], [/\\sqrt\b/g, "√"],
+  [/\\quad\b|\\qquad\b|\\;|\\,|\\:/g, " "],
+];
+
+export function formatReadableMathFallback(rawLatex) {
+  let s = String(rawLatex || "").trim();
+  // Quitar delimitadores externos $$, $, \[, \], \(, \)
+  s = s.replace(/^(\$\$|\\\[|\\\()/, "").replace(/(\$\$|\\\]|\\\))$/, "").trim();
+  if (s.startsWith("$") && s.endsWith("$") && s.length >= 2) s = s.slice(1, -1).trim();
+  // Entornos multilínea / matrices legibles sin comandos crudos
+  s = s.replace(/\\begin\{(?:p|b|v|V)?matrix\}/g, "[ ").replace(/\\end\{(?:p|b|v|V)?matrix\}/g, " ]");
+  s = s.replace(/\\begin\{(?:aligned|align\*?|equation\*?|cases)\}/g, "").replace(/\\end\{(?:aligned|align\*?|equation\*?|cases)\}/g, "");
+  s = s.replace(/\\\\(?![a-zA-Z])/g, " ; ").replace(/&/g, " ");
+  // Envoltorios de fuente/texto/tamaño
+  s = s.replace(/\\(?:left|right|big|Big|bigg|Bigg)\b/g, "");
+  s = s.replace(/\\(?:mathcal|mathbf|mathrm|mathbb|text|operatorname|hat|bar|tilde|vec|dot|ddot)\{([^{}]+)\}/g, "$1");
+  // Fracciones simples y anidadas (hasta 3 pasadas)
+  for (let pass = 0; pass < 3; pass++) {
+    s = s.replace(/\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}/g, "($1)/($2)");
+  }
+  for (const [rx, uni] of _LATEX_UNICODE_MAP) s = s.replace(rx, uni);
+  // Limpiar llaves sobrantes y comandos residuales
+  s = s.replace(/\\([a-zA-Z]+)/g, "$1");
+  s = s.replace(/[{}]/g, "");
+  return s.replace(/\s{2,}/g, " ").trim();
+}
+
 export function appendSafeMathML(container, mathml, fallbackText = "") {
   if (mathml) {
     const xml = new DOMParser().parseFromString(mathml, "application/xml");
@@ -14,7 +57,23 @@ export function appendSafeMathML(container, mathml, fallbackText = "") {
     }
   }
   if (fallbackText) {
-    container.append(document.createTextNode(fallbackText));
+    const clean = formatReadableMathFallback(fallbackText);
+    const span = document.createElement("span");
+    span.className = "math-readable-fallback";
+    // Renderizar superíndices y subíndices en HTML real (sin ^ ni _ crudos)
+    const tokenRe = /(\^[A-Za-z0-9α-ωΑ-Ω+\-]+|_[A-Za-z0-9α-ωΑ-Ω+\-]+)/g;
+    let last = 0;
+    for (const m of clean.matchAll(tokenRe)) {
+      if (m.index > last) span.append(document.createTextNode(clean.slice(last, m.index)));
+      const tok = m[0];
+      const tag = tok.startsWith("^") ? "sup" : "sub";
+      const elSub = document.createElement(tag);
+      elSub.textContent = tok.slice(1);
+      span.append(elSub);
+      last = m.index + tok.length;
+    }
+    if (last < clean.length) span.append(document.createTextNode(clean.slice(last)));
+    container.append(span);
   }
   return false;
 }
@@ -275,6 +334,7 @@ export function renderRichMath(target, result, { onExpandEquation } = {}) {
 
   let currentInlineHost = null;
   let openItalic = false;
+  let openBold = false;
 
   const isBlockStart = (s) => /^(\s*[-•*]\s+|\s*#{1,6}\s+|\s*\d+[.)]\s+|\s*\|)/.test(s);
 
@@ -289,6 +349,32 @@ export function renderRichMath(target, result, { onExpandEquation } = {}) {
 
   const appendStyledInline = (host, rawStr) => {
     let s = rawStr;
+    // Manejar negrita (**...**) que cruza fórmulas matemáticas en línea (p. ej. "**El escalar \(R\)**")
+    if (!openBold) {
+      const idxB = s.indexOf("**");
+      if (idxB >= 0 && s.indexOf("**", idxB + 2) < 0) {
+        const before = s.slice(0, idxB);
+        if (before) appendInlineMarkdown(host, before);
+        s = s.slice(idxB + 2);
+        openBold = true;
+      }
+    }
+    if (openBold) {
+      const closeB = s.indexOf("**");
+      if (closeB >= 0) {
+        const strong = document.createElement("strong");
+        appendInlineMarkdown(strong, s.slice(0, closeB));
+        host.append(strong);
+        openBold = false;
+        const rest = s.slice(closeB + 2);
+        if (rest) appendInlineMarkdown(host, rest);
+      } else {
+        const strong = document.createElement("strong");
+        appendInlineMarkdown(strong, s);
+        host.append(strong);
+      }
+      return;
+    }
     // Manejar cursiva (*...*) que cruza fórmulas matemáticas en línea (p. ej. "*Aquí ... \(A\) ... \(t^2\).*")
     if (!openItalic && /^\*(?!\*)([^*\n]+)$/.test(s.trimStart())) {
       const idx = s.indexOf("*");
@@ -475,8 +561,8 @@ export async function renderUniversalContent(container, rawText, { contentType =
     container.append(wrap);
     return;
   }
-  // Detectar fórmulas LaTeX inline/bloque dentro de texto enriquecido (historial, memoria, notas)
-  const mathTokenRe = /(\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|\$(?![\s$])[^$\n]+?(?<![\s\\])\$)/g;
+  // Detectar fórmulas LaTeX inline/bloque y entornos multilínea (\begin{aligned}, \begin{pmatrix}, etc.)
+  const mathTokenRe = /(\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|\\begin\{(?:aligned|align\*?|pmatrix|bmatrix|vmatrix|matrix|cases|equation\*?)\}[\s\S]*?\\end\{(?:aligned|align\*?|pmatrix|bmatrix|vmatrix|matrix|cases|equation\*?)\}|\$(?![\s$])[^$\n]+?(?<![\s\\])\$)/g;
   if (!mathTokenRe.test(txt)) {
     renderMarkdownSegment(container, txt);
     return;
@@ -488,9 +574,9 @@ export async function renderUniversalContent(container, rawText, { contentType =
   for (const m of txt.matchAll(mathTokenRe)) {
     if (m.index > last) parts.push({ text: txt.slice(last, m.index) });
     const tok = m[0];
-    const block = tok.startsWith("\\[") || tok.startsWith("$$");
-    const trim = tok.startsWith("$") && !block ? 1 : 2;
-    const lx = tok.slice(trim, -trim);
+    const isEnv = tok.startsWith("\\begin{");
+    const block = isEnv || tok.startsWith("\\[") || tok.startsWith("$$");
+    const lx = isEnv ? tok : tok.slice(tok.startsWith("$") && !block ? 1 : 2, -(tok.startsWith("$") && !block ? 1 : 2));
     const item = { source: tok, latex: lx, block, mathml: _universalMathCache.get(lx) || "" };
     parts.push(item);
     if (!item.mathml) formulas.push(item);

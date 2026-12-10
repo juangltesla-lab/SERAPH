@@ -39,6 +39,7 @@ class SpeechEngine:
         lang: str = "es",
         context_mode: str = "general",
         detailed: bool = False,
+        symbol_context: dict | None = None,
         segment_prefix: str = "seg",
         base_order: int = 0,
         sync_meta: dict | None = None,
@@ -56,6 +57,7 @@ class SpeechEngine:
             context_mode=context_mode,
             mode=mode,
             detailed=detailed,
+            symbol_context=symbol_context,
             turn_id=turn,
             segment_id=f"{segment_prefix}-pre",
             record_trace=True,
@@ -66,6 +68,8 @@ class SpeechEngine:
 
         clauses = split_speech_clauses(top_res.speech_text, limit=240)
         total = len(clauses)
+        completed_clauses = 0
+        recovered_clauses = 0
         t0 = time.perf_counter()
         first_packet_recorded = False
         sync_extra = dict(sync_meta or {})
@@ -85,7 +89,8 @@ class SpeechEngine:
             est_dur = round(max(0.8, len(subtitle_sentence) / 14.0), 2)
             pkt_index = 0
 
-            try:
+            async def _stream_once():
+                nonlocal pkt_index, first_packet_recorded
                 async with aclosing(tts_manager.stream_sentence(self.providers, tts_input_sentence, lang=lang)) as stream:
                     async for packet in stream:
                         if not first_packet_recorded:
@@ -124,6 +129,11 @@ class SpeechEngine:
                             ),
                             "language": lang,
                         }
+
+            try:
+                async for out_pkt in _stream_once():
+                    yield out_pkt
+                completed_clauses += 1
                 yield {
                     "event": "segment_complete",
                     "intervention_id": turn or segment_prefix,
@@ -133,7 +143,25 @@ class SpeechEngine:
                 }
             except Fault as exc:
                 if getattr(exc, "mid_stream", False):
+                    recovered_clauses += 1
                     record(turn, "sintesis_recuperacion", 0.0, "warn", f"mid_stream_boundary:{seg_id} pkt={pkt_index}")
+                    # Si no se emitió ningún paquete antes del corte, reintentar UNA vez la MISMA frase en proveedor alterno
+                    if pkt_index == 0:
+                        try:
+                            async for out_pkt in _stream_once():
+                                yield out_pkt
+                            completed_clauses += 1
+                            yield {
+                                "event": "segment_complete",
+                                "intervention_id": turn or segment_prefix,
+                                "segment_id": seg_id,
+                                "packet_count": pkt_index,
+                                "recovered": True,
+                                "language": lang,
+                            }
+                            continue
+                        except Fault:
+                            pass
                     yield {
                         "event": "segment_complete",
                         "intervention_id": turn or segment_prefix,
@@ -144,6 +172,9 @@ class SpeechEngine:
                     }
                     if idx + 1 < total:
                         continue
+                    record(turn, "speech_stream_summary", (time.perf_counter() - t0) * 1000, "warn", f"queued={total} completed={completed_clauses} recovered={recovered_clauses}")
                     return
                 exc.remaining_clauses = clauses[idx:]  # type: ignore[attr-defined]
                 raise
+
+        record(turn, "speech_stream_summary", (time.perf_counter() - t0) * 1000, "ok", f"queued={total} completed={completed_clauses} recovered={recovered_clauses}")

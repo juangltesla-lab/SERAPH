@@ -450,7 +450,7 @@ class HybridCognitiveRouter:
         cfg_kwargs: dict[str, Any] = {
             "system_instruction": system_prompt,
             "temperature": 0.62 if fast_mode else 0.6,
-            "max_output_tokens": 360 if fast_mode else 6144,
+            "max_output_tokens": 960 if fast_mode else 6144,
         }
         # Optimización empírica verificada: thinking_budget=0 en conversación cotidiana reduce TTFT de 3.5-9 s a ~0.51 s
         # SIN reducir jamás el presupuesto de razonamiento en tareas científicas profundas.
@@ -488,6 +488,7 @@ class HybridCognitiveRouter:
         got_any = False
         accumulated_text = ""
         last_chunk_text = ""
+        finish_reason = "UNKNOWN"
         while True:
             try:
                 chunk = await asyncio.wait_for(
@@ -500,6 +501,11 @@ class HybridCognitiveRouter:
             if usage:
                 tokens_in = getattr(usage, "prompt_token_count", 0) or tokens_in
                 tokens_out = getattr(usage, "candidates_token_count", 0) or tokens_out
+            cands = getattr(chunk, "candidates", None) or []
+            if cands:
+                fr = getattr(cands[0], "finish_reason", None)
+                if fr:
+                    finish_reason = str(getattr(fr, "name", fr))
 
             # Extraer function calls si el modelo decidió ejecutar herramientas
             fcs = getattr(chunk, "function_calls", None)
@@ -530,16 +536,56 @@ class HybridCognitiveRouter:
                 seen_text = True
                 yield StreamChunk(kind="token", text=delta)
 
+        # Protección anti-corte abrupto (Sección 16): si Gemini terminó por MAX_TOKENS a mitad de frase,
+        # ejecutar UNA continuación acotada para cerrar la idea limpiamente sin repetir lo anterior.
+        tail_stripped = accumulated_text.rstrip()
+        cut_mid_sentence = (
+            "MAX_TOKENS" in finish_reason.upper()
+            and seen_text
+            and not seen_tools
+            and bool(tail_stripped)
+            and not tail_stripped.endswith((".", "!", "?", ":", "]", ")", ">>>"))
+        )
+        if cut_mid_sentence:
+            try:
+                cont_contents = self._build_gemini_contents(
+                    question, context, history, images=images, continuation_prefix=accumulated_text[-700:]
+                )
+                cont_cfg_kw: dict[str, Any] = {
+                    "system_instruction": system_prompt,
+                    "temperature": 0.45,
+                    "max_output_tokens": 512,
+                }
+                if "2.5" in model_name:
+                    cont_cfg_kw["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+                cont_stream = await client.aio.models.generate_content_stream(
+                    model=model_name,
+                    contents=cont_contents,
+                    config=types.GenerateContentConfig(**cont_cfg_kw),
+                )
+                async for c_chunk in cont_stream:
+                    c_txt = getattr(c_chunk, "text", None)
+                    if c_txt:
+                        accumulated_text += c_txt
+                        yield StreamChunk(kind="token", text=c_txt)
+                    c_cands = getattr(c_chunk, "candidates", None) or []
+                    if c_cands and getattr(c_cands[0], "finish_reason", None):
+                        fr2 = getattr(c_cands[0], "finish_reason", None)
+                        finish_reason = f"MAX_TOKENS->CONTINUED:{getattr(fr2, 'name', fr2)}"
+                record(turn, "modelo_gemini_continuacion", (time.perf_counter() - t0) * 1000, "ok", finish_reason)
+            except Exception as cont_exc:
+                record(turn, "modelo_gemini_continuacion", 0.0, "warn", str(cont_exc)[:80])
+
         if not seen_text and not seen_tools:
             raise Fault("Gemini devolvió una respuesta vacía.")
 
         cost = estimate_cost_usd(model_name, tokens_in, tokens_out)
         if profile is not None and (tokens_in or tokens_out):
             await asyncio.to_thread(profile.record_usage, "gemini", model_name, tokens_in, tokens_out, cost)
-        record(turn, "modelo_gemini", (time.perf_counter() - t0) * 1000, "ok", f"{model_name} in={tokens_in} out={tokens_out}")
+        record(turn, "modelo_gemini", (time.perf_counter() - t0) * 1000, "ok", f"{model_name} in={tokens_in} out={tokens_out} finish={finish_reason}")
         yield StreamChunk(
             kind="meta",
-            meta={"provider": "gemini", "model": model_name, "tokens_in": tokens_in, "tokens_out": tokens_out, "cost_usd": cost},
+            meta={"provider": "gemini", "model": model_name, "tokens_in": tokens_in, "tokens_out": tokens_out, "cost_usd": cost, "finish_reason": finish_reason},
         )
 
     async def _stream_local(
