@@ -44,6 +44,7 @@ class AudioClassification:
     modulation_cv: float
     crest_factor: float
     reason: str = ""
+    sound_type: str = ""  # mouse_click | keyboard_tap | chair_squeak | yawn_or_breath | stationary_noise | human_speech | silence
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -113,6 +114,18 @@ def classify_audio_segment(
     voiced_frames = int(np.sum(active_mask))
     voiced_s = voiced_frames * (FRAME_SAMPLES / SAMPLE_RATE)
 
+    # Duración máxima de racha continua activa (clics de ratón / teclas producen micro-pulsos < 140 ms aislados)
+    max_run = 0
+    cur_run = 0
+    for flag in active_mask:
+        if flag:
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+        else:
+            cur_run = 0
+    max_run_s = max_run * (FRAME_SAMPLES / SAMPLE_RATE)
+
     # Analizar espectro sobre las tramas activas (o todas si ninguna supera el umbral)
     active_frames = framed[active_mask] if voiced_frames >= 2 else framed
     active_rms = float(np.sqrt(np.mean(active_frames * active_frames)))
@@ -135,11 +148,16 @@ def classify_audio_segment(
 
     total_pow = float(np.sum(mean_pow[1:]))  # excluir DC
     speech_mask = (freqs >= 240.0) & (freqs <= 3400.0)
+    f0_f1_mask = (freqs >= 110.0) & (freqs <= 1100.0)
+    squeak_hi_mask = (freqs >= 1600.0) & (freqs <= 5200.0)
     low_rumble_mask = (freqs >= 30.0) & (freqs < 200.0)
     high_hiss_mask = freqs > 3800.0
     speech_ratio = float(np.sum(mean_pow[speech_mask])) / max(total_pow, 1e-12)
+    f0_f1_ratio = float(np.sum(mean_pow[f0_f1_mask])) / max(total_pow, 1e-12)
+    squeak_hi_ratio = float(np.sum(mean_pow[squeak_hi_mask])) / max(total_pow, 1e-12)
     low_ratio = float(np.sum(mean_pow[low_rumble_mask])) / max(total_pow, 1e-12)
     high_ratio = float(np.sum(mean_pow[high_hiss_mask])) / max(total_pow, 1e-12)
+    peak_bin_ratio = float(np.max(mean_pow[1:])) / max(total_pow, 1e-12)
 
     # Planitud espectral (Wiener entropy): 1.0 = ruido blanco, < 0.25 = voz armónica con formantes
     speech_pow = mean_pow[speech_mask]
@@ -159,6 +177,23 @@ def classify_audio_segment(
     else:
         syl_ratio = 0.5
 
+    # 0.8 Clics de ratón y tecleo impulsivo (evaluar ANTES de ruido estacionario porque un clic es banda ancha plana)
+    is_click_or_key = (
+        (max_run_s < 0.14 and (crest > 5.0 or high_ratio > 0.22 or flatness > 0.26))
+        or (crest > 7.5 and max_run_s < 0.20)
+    )
+    if is_click_or_key:
+        s_type = "mouse_click" if (max_run_s <= 0.096 and voiced_frames <= 3) else "keyboard_tap"
+        return AudioClassification(
+            category="NONVERBAL_SOUND", is_speech=False, confidence=0.14,
+            duration_s=round(duration_s, 3), voiced_s=round(voiced_s, 3),
+            rms=round(rms, 5), peak=round(peak, 4), snr_db=round(snr_db, 1),
+            speech_band_ratio=round(speech_ratio, 3), spectral_flatness=round(flatness, 3),
+            zcr=round(zcr, 3), modulation_cv=round(mod_cv, 3), crest_factor=round(crest, 2),
+            reason="clic de ratón, tecleo o sonido impulsivo breve",
+            sound_type=s_type,
+        )
+
     # Reglas compuestas (nunca basadas solo en amplitud):
     # 1. Ruido estacionario ambiental (lavadora, ventilador, motor, AC): baja modulación + espectro plano o retumbo grave
     is_stationary_noise = (
@@ -175,23 +210,47 @@ def classify_audio_segment(
             speech_band_ratio=round(speech_ratio, 3), spectral_flatness=round(flatness, 3),
             zcr=round(zcr, 3), modulation_cv=round(mod_cv, 3), crest_factor=round(crest, 2),
             reason="ruido estacionario o retumbo ambiental (ventilador/lavadora)",
+            sound_type="stationary_noise",
         )
 
-    # 2. Sonidos impulsivos / golpes / clics / tos seca breve
+    # 1.5 Rechinido de silla / chillido tonal agudo de banda estrecha sin energía vocal fundamental F0/F1
+    is_chair_squeak = (
+        (squeak_hi_ratio > 0.62 and f0_f1_ratio < 0.14)
+        or (peak_bin_ratio > 0.42 and f0_f1_ratio < 0.18 and squeak_hi_ratio > 0.45)
+    )
+    if is_chair_squeak:
+        return AudioClassification(
+            category="NONVERBAL_SOUND", is_speech=False, confidence=0.14,
+            duration_s=round(duration_s, 3), voiced_s=round(voiced_s, 3),
+            rms=round(rms, 5), peak=round(peak, 4), snr_db=round(snr_db, 1),
+            speech_band_ratio=round(speech_ratio, 3), spectral_flatness=round(flatness, 3),
+            zcr=round(zcr, 3), modulation_cv=round(mod_cv, 3), crest_factor=round(crest, 2),
+            reason="rechinido de silla o tono agudo estrecho sin formantes vocales",
+            sound_type="chair_squeak",
+        )
+
+    # 2. Clics de ratón, ráfagas breves de teclado, golpes o tos seca
+    is_click_or_key = (
+        (max_run_s < 0.14 and (crest > 5.2 or high_ratio > 0.25 or flatness > 0.26))
+        or (crest > 7.5 and max_run_s < 0.20)
+    )
     is_impulsive_or_cough = (
-        (voiced_s < min_voiced_s)
+        is_click_or_key
+        or (voiced_s < min_voiced_s)
         or (crest > 9.0 and voiced_s < 0.42)
         or (zcr > 0.28 and flatness > 0.32 and voiced_s < 0.70)
         or (high_ratio > 0.42 and speech_ratio < 0.48)
     )
     if is_impulsive_or_cough:
+        s_type = "mouse_click" if (max_run_s <= 0.096 and crest > 5.5) else ("keyboard_tap" if is_click_or_key else "impulsive_cough")
         return AudioClassification(
-            category="NONVERBAL_SOUND", is_speech=False, confidence=0.18,
+            category="NONVERBAL_SOUND", is_speech=False, confidence=0.16,
             duration_s=round(duration_s, 3), voiced_s=round(voiced_s, 3),
             rms=round(rms, 5), peak=round(peak, 4), snr_db=round(snr_db, 1),
             speech_band_ratio=round(speech_ratio, 3), spectral_flatness=round(flatness, 3),
             zcr=round(zcr, 3), modulation_cv=round(mod_cv, 3), crest_factor=round(crest, 2),
-            reason="sonido breve, golpe, tos o respiración",
+            reason="clic de ratón, tecleo, golpe o sonido impulsivo no verbal" if is_click_or_key else "sonido breve, golpe, tos o respiración",
+            sound_type=s_type,
         )
 
     # 3. Bostezo / suspiro prolongado monótono (sin modulación silábica clara y espectro muy plano o ultra-grave)
@@ -208,6 +267,7 @@ def classify_audio_segment(
             speech_band_ratio=round(speech_ratio, 3), spectral_flatness=round(flatness, 3),
             zcr=round(zcr, 3), modulation_cv=round(mod_cv, 3), crest_factor=round(crest, 2),
             reason="bostezo, respiración o sonido no verbal sin articulación silábica",
+            sound_type="yawn_or_breath",
         )
 
     # Combinar puntuación espectral + modulación + confianza de Silero VAD (si disponible)
@@ -236,6 +296,7 @@ def classify_audio_segment(
         modulation_cv=round(mod_cv, 3),
         crest_factor=round(crest, 2),
         reason="habla humana articulada" if is_human else "baja confianza vocal compuesta",
+        sound_type="human_speech" if is_human else "nonverbal_low_conf",
     )
 
 

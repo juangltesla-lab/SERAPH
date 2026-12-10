@@ -2548,7 +2548,11 @@ class Session:
                         await self.task_manager.cancel_all(reason="cancelación global por voz")
                         await self.send("done")
                         return
-                    if v_dec.intent == "CANCEL_TASK":
+                    if v_dec.intent == "REPLACE_TASK":
+                        await self._stop_speech_only()
+                        await self.task_manager.cancel_task(reason="reemplazada explícitamente por voz")
+                        # Continuar ejecutando la nueva solicitud en este mismo turno
+                    elif v_dec.intent == "CANCEL_TASK":
                         await self._stop_speech_only()
                         await self.task_manager.cancel_task(reason="cancelada por voz")
                         await self.send("done")
@@ -4236,7 +4240,13 @@ class Session:
                     await self.send("subtitle", text="Todas las tareas activas han sido canceladas.")
                     await self.send("done")
                     return
-                if dec.intent == "CANCEL_TASK":
+                if dec.ignore:
+                    await self.send("done")
+                    return
+                if dec.intent == "REPLACE_TASK":
+                    await self._stop_speech_only()
+                    await self.task_manager.cancel_task(reason="reemplazada explícitamente por solicitud del usuario")
+                elif dec.intent == "CANCEL_TASK":
                     await self._stop_speech_only()
                     await self.task_manager.cancel_task(reason="cancelada por solicitud del usuario")
                     await self.send("subtitle", text="Tarea científica cancelada.")
