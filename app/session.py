@@ -755,12 +755,12 @@ class Session:
 
             try:
                 emitted_in_item = 0
+                _active_sym_ctx = (
+                    (getattr(getattr(self, "_sci3d_store", None), "active_payload", None) or {}).get("symbol_registry")
+                    or None
+                )
                 with timing(self.turn, "sintesis"):
                     async with aclosing(
-                        _active_sym_ctx = (
-                            (getattr(getattr(self, "_sci3d_store", None), "active_payload", None) or {}).get("symbol_registry")
-                            or None
-                        )
                         self.orchestrator.speech.synthesize_stream(
                             clean_reading,
                             turn=self.turn,
