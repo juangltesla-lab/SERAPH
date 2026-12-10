@@ -265,6 +265,10 @@ class CognitiveTask:
     verified_results: dict[str, Any] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     added_conditions: list[str] = field(default_factory=list)
+    version: int = 1
+    hypotheses: list[str] = field(default_factory=list)
+    parameters: dict[str, Any] = field(default_factory=dict)
+    revisions: list[dict[str, Any]] = field(default_factory=list)
     cancellation_policy: str = "explicit_only"
     strict_requirements: bool = False
     resume_checkpoint: str = ""
@@ -541,6 +545,11 @@ class CognitiveTaskManager:
             count += 1
         return count
 
+    def is_version_current(self, task_id: str, expected_version: int) -> bool:
+        """Comprueba si una versión de tarea sigue vigente (protege contra escrituras obsoletas)."""
+        t = self._tasks.get(task_id)
+        return bool(t is not None and t.version == int(expected_version) and t.state != "CANCELLED")
+
     async def inject_condition(
         self,
         addition: str,
@@ -548,22 +557,41 @@ class CognitiveTaskManager:
         task_id: str | None = None,
         mode: str = "add",
     ) -> dict[str, Any]:
-        """Prueba G: añade/modifica una condición en la tarea activa invalidando SOLO subtareas dependientes."""
+        """Añade o modifica una condición/parámetro versionando la tarea e invalidando SOLO subtareas dependientes."""
         task = self.get_task(task_id)
         if not task:
             return {"ok": False, "error": "No hay una tarea activa para modificar."}
         clean = str(addition or "").strip()
         if not clean:
             return {"ok": False, "error": "Condición vacía."}
+
+        prev_version = int(task.version)
+        task.version = prev_version + 1
+        task.updated_mono = time.monotonic()
         task.added_conditions.append(clean)
         ql = clean.lower()
 
+        # Extraer modificaciones de parámetros explícitos (ej. "cambia alpha a 0.2", "radio = 4")
+        for m_p in re.finditer(r"\b([a-zA-Z]\w{0,12})\s*(?:=|a|por|en)\s*([+-]?\d+(?:[.,]\d+)?)\b", clean):
+            pname = m_p.group(1)
+            if pname.lower() not in {"el", "la", "un", "una", "en", "de", "con", "por", "para", "sin"}:
+                task.parameters[pname] = float(m_p.group(2).replace(",", "."))
+        if mode == "add" or re.search(r"\b(hip[oó]tesis|supuesto|condici[oó]n|l[ií]mite)\b", ql):
+            task.hypotheses.append(clean)
+
         invalidated: list[str] = []
-        # Determinar si ya existe una subtarea relacionada o hay que añadirla al DAG
+        # Conservar TODOS los requisitos originales y añadir el nuevo si corresponde
         if re.search(r"\b(l[ií]mite\s+newtoniano|newton|cl[aá]sico)\b", ql):
+            if task.get_requirement("newtonian_limit") is None:
+                task.requirements.append(
+                    RequirementRecord(
+                        req_id=f"REQ-{len(task.requirements) + 1}-NEWTON",
+                        kind="newtonian_limit",
+                        description=f"Condición añadida (v{task.version}): {clean[:160]}",
+                    )
+                )
             existing = next((s for s in task.subtasks if s.subtask_id == "st_newton"), None)
             if existing is None:
-                # Insertar antes del reporte final conservando todas las subtareas previas completadas
                 report_node = next((s for s in task.subtasks if s.subtask_id == "st_report"), None)
                 deps = [s.subtask_id for s in task.subtasks if s.subtask_id != "st_report"][-1:]
                 new_node = SubtaskNode(
@@ -590,13 +618,35 @@ class CognitiveTaskManager:
                 existing.invalidated_by = clean
                 invalidated.append(existing.subtask_id)
         else:
-            # Invalidar selectivamente solo subtareas afectadas (p. ej. simulación o síntesis) sin borrar teoría previa
+            if mode == "add":
+                task.requirements.append(
+                    RequirementRecord(
+                        req_id=f"REQ-{len(task.requirements) + 1}-ADD",
+                        kind=f"added_v{task.version}",
+                        description=f"Requisito añadido (v{task.version}): {clean[:160]}",
+                    )
+                )
+            # Invalidar selectivamente SOLO subtareas afectadas y sus descendientes en el DAG
             target_kinds = {"simulation", "visualization", "synthesis"} if mode == "modify" else {"verification", "synthesis"}
+            seed_ids: set[str] = set()
             for st in task.subtasks:
-                if st.kind in target_kinds and st.status in {"COMPLETED", "FAILED"}:
+                if st.kind in target_kinds and st.status in {"COMPLETED", "FAILED", "RUNNING"}:
                     st.status = "PENDING"
                     st.invalidated_by = clean
+                    seed_ids.add(st.subtask_id)
                     invalidated.append(st.subtask_id)
+            # Propagar invalidación SOLO hacia descendientes que dependan de una subtarea invalidada
+            changed = True
+            while changed:
+                changed = False
+                for st in task.subtasks:
+                    if st.subtask_id not in seed_ids and any(d in seed_ids for d in st.depends_on):
+                        if st.status in {"COMPLETED", "FAILED", "RUNNING"}:
+                            st.status = "PENDING"
+                            st.invalidated_by = f"dep:{clean[:60]}"
+                            seed_ids.add(st.subtask_id)
+                            invalidated.append(st.subtask_id)
+                            changed = True
             if not any(s.status == "PENDING" for s in task.subtasks):
                 task.subtasks.append(
                     SubtaskNode(
@@ -609,17 +659,29 @@ class CognitiveTaskManager:
                     )
                 )
 
-        # Renumerar orden
         for i, st in enumerate(task.subtasks, start=1):
             st.order = i
+        preserved = [s.subtask_id for s in task.subtasks if s.status == "COMPLETED"]
+        task.revisions.append({
+            "version": task.version,
+            "previous_version": prev_version,
+            "mode": mode,
+            "change": clean,
+            "invalidated_subtasks": list(invalidated),
+            "preserved_completed": list(preserved),
+            "ts": round(time.time(), 3),
+        })
         task.resume_checkpoint = next((s.subtask_id for s in task.subtasks if s.status == "PENDING"), "")
         await self._emit(task)
         return {
             "ok": True,
             "task_id": task.task_id,
+            "version": task.version,
+            "previous_version": prev_version,
             "added_condition": clean,
             "invalidated_subtasks": invalidated,
-            "preserved_completed": [s.subtask_id for s in task.subtasks if s.status == "COMPLETED"],
+            "preserved_completed": preserved,
+            "requirements_count": len(task.requirements),
             "task": task.to_public_dict(),
         }
 
@@ -667,6 +729,7 @@ class CognitiveTaskManager:
                             break
 
                     node = ready[0]
+                    node_version = int(task.version)
                     task.resume_checkpoint = node.subtask_id
                     node.status = "VERIFYING" if node.kind == "verification" else "RUNNING"
                     task.state = "VERIFYING" if node.kind == "verification" else "RUNNING"
@@ -678,6 +741,9 @@ class CognitiveTaskManager:
                         await pause_ev.wait()
                         if task.state == "CANCELLED":
                             return
+                        # Protección contra escrituras obsoletas: si la tarea fue revisada e invalidó este nodo mientras corría
+                        if int(task.version) != node_version and node.status == "PENDING":
+                            continue
                         node.finished_mono = time.monotonic()
                         node.duration_ms = round((node.finished_mono - node.started_mono) * 1000.0, 1)
                         if isinstance(res, dict) and res.get("ok") is False:

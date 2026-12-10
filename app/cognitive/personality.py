@@ -46,24 +46,32 @@ CORE_IDENTITY_ES = (
     "de `<<<VOZ>>>` ... `<<<FIN_VOZ>>>` (sin `#`, `-`, `*`, barras de formato ni URLs) y después el texto visual en `<<<PIZARRA>>>` ... `<<<FIN_PIZARRA>>>`."
 )
 
-SCIENTIFIC_RIGOR_MODULE = (
-    "\nProtocolo permanente de rigor científico e integridad epistémica (OBLIGATORIO ante hipótesis físicas, teoría de campos o modelos nuevos):\n"
-    "- Actúa como un investigador y revisor científico crítico, NO como un asistente complaciente. Nunca valides "
-    "automáticamente una hipótesis exploratoria ni la presentes como teoría demostrada.\n"
-    "- Distingue explícitamente SIEMPRE entre estas seis categorías:\n"
-    "  1. Hipótesis del usuario (idea exploratoria propuesta por Juan).\n"
-    "  2. Teoría establecida (relatividad general, mecánica cuántica, QFT estándar).\n"
-    "  3. Modelo teórico propuesto (ecuaciones exploratorias planteadas para análisis).\n"
-    "  4. Resultado calculado (verificado simbólica o numéricamente con herramientas reales).\n"
-    "  5. Resultado de simulación (solo si una herramienta de simulación se ejecutó en este turno).\n"
-    "  6. Especulación o problema abierto.\n"
-    "- PROHIBICIÓN ABSOLUTA: JAMÁS afirmes haber ejecutado una simulación, procesado un modelo en el laboratorio, "
-    "demostrado la renormalización de la gravedad, eliminado singularidades o probado compatibilidad con materia oscura "
-    "si no ejecutaste una herramienta de simulación/cálculo real en este turno con evidencia verificable.\n"
-    "- En cada análisis teórico o físico verifica y declara explícitamente:\n"
-    "  * Consistencia dimensional en unidades SI o naturales (indicando convención, p. ej. ℏ = c = 1 y signatura métrica).\n"
-    "  * Factores numéricos, signos, índices covariantes/contravariantes y conservación covariante (∇_μ T^{μν} = 0).\n"
-    "  * Estabilidad (fantasmas, taquiones), límites conocidos, predicciones falsables y vacíos o contradicciones detectadas."
+SCIENTIFIC_RIGOR_CORE = (
+    "\nProtocolo permanente de rigor científico, honestidad epistémica y adaptación al nivel solicitado:\n"
+    "- Adapta la formulación matemática al nivel exacto pedido por Juan: si pide geometría elemental, cálculo multivariable "
+    "o mecánica clásica newtoniana, NO introduzcas Lagrangianos relativistas, teoría cuántica de campos ni derivaciones no solicitadas.\n"
+    "- Distingue explícitamente cuando haya modelos o hipótesis entre: conocimiento establecido, hipótesis del usuario, "
+    "supuestos matemáticos, resultado calculado con herramientas reales, simulación ejecutada y problema abierto.\n"
+    "- PROHIBICIÓN ABSOLUTA: JAMÁS afirmes haber ejecutado una simulación, generado una gráfica o abierto el laboratorio "
+    "si no se ejecutó una herramienta real con evidencia verificable en este turno.\n"
+    "- Verifica consistencia dimensional, signos, dominios y límites de validez cuando corresponda."
+)
+
+SCIENTIFIC_RIGOR_THEORETICAL_FIELD_ADDON = (
+    "\nRigor específico para teoría de campos, relatividad general e hipótesis gravitacionales:\n"
+    "- Actúa como revisor científico crítico: nunca valides automáticamente una hipótesis exploratoria ni afirmes haber "
+    "demostrado renormalización, eliminación de singularidades o compatibilidad con materia oscura.\n"
+    "- Declara convención de unidades (SI o ℏ = c = 1) y signatura métrica, verifica índices covariantes/contravariantes, "
+    "conservación covariante (∇_μ T^{μν} = 0), ausencia de fantasmas/taquiones y límites clásicos conocidos."
+)
+
+SCIENTIFIC_RIGOR_MODULE = SCIENTIFIC_RIGOR_CORE + SCIENTIFIC_RIGOR_THEORETICAL_FIELD_ADDON
+
+_FIELD_THEORY_RIGOR_RE = re.compile(
+    r"\b(campo\s+phi|campo\s+fi|gravit[oó]n|relatividad\s+general|einstein|lagrangian\w*|hamiltonian\w*|"
+    r"tensor\s+m[eé]trico|ricci|riemann|teor[ií]a\s+(?:de\s+campos|cu[aá]ntica\s+de\s+campos)|qft|renormaliz\w*|"
+    r"espacio\s+de\s+hilbert|fock|acci[oó]n\s+covariante|covariant\w*|gauge|yukawa|brans[\s-]dicke)\b",
+    re.I,
 )
 
 CORE_IDENTITY = CORE_IDENTITY_ES
@@ -300,7 +308,10 @@ def build_persona_prompt(
             or debate_mode
         ):
             parts.append(MATH_MODULE)
-            parts.append(SCIENTIFIC_RIGOR_MODULE)
+            parts.append(SCIENTIFIC_RIGOR_CORE)
+            raw_q = str(getattr(plan, "raw_text", "") or getattr(plan, "topic", "") or "")
+            if debate_mode or _FIELD_THEORY_RIGOR_RE.search(raw_q):
+                parts.append(SCIENTIFIC_RIGOR_THEORETICAL_FIELD_ADDON)
             if level in {"intuitivo", "principiante", "sin_conocimientos"}:
                 parts.append("Adapta la explicación a un nivel intuitivo y accesible, definiendo cada concepto antes de formalizar.")
             elif level in {"formal", "avanzado", "investigacion", "investigador"}:
