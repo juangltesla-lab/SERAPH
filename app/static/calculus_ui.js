@@ -2202,6 +2202,22 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
 
   function updateLegend() {
     legendBar.replaceChildren();
+    if (state.lab_mode === "multivariable" || payload?.mode === "multivariable_3d" || activeDomain === "multivariable") {
+      const mvItems = [
+        ["#67e8f9", "z(x, y)"],
+        ["#e7bf7c", "∇f(x, y)"],
+        ["#34d399", "Plano tangente"],
+        ["#c084fc", "Hessiano H"],
+      ];
+      for (const [col, lbl] of mvItems) {
+        const chip = el("span", undefined, "calc-chip");
+        const dot = el("i"); dot.style.background = col;
+        chip.append(dot, el("span", lbl));
+        legendBar.append(chip);
+      }
+      legendBar.append(readoutBadge);
+      return;
+    }
     const isTr = Boolean(state.transform_enabled || state.lab_mode === "transformations");
     const items = [[isTr ? "rgba(103,232,249,0.7)" : "#67e8f9", "f(x)"]];
     if (isTr) items.push(["#facc15", "g(x) transformada"]);

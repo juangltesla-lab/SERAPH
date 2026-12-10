@@ -271,12 +271,21 @@ def sympy_metadata_for_explicit(expr: str, param_names: list[str]) -> dict[str, 
         if "r" in [str(s) for s in parsed.free_symbols]:
             parsed = parsed.subs(local_syms["r"], sp.sqrt(local_syms["x"] ** 2 + local_syms["y"] ** 2))
         sx, sy = local_syms["x"], local_syms["y"]
-        dfx = sp.simplify(sp.diff(parsed, sx))
-        dfy = sp.simplify(sp.diff(parsed, sy))
-        fxx = sp.simplify(sp.diff(dfx, sx))
-        fxy = sp.simplify(sp.diff(dfx, sy))
-        fyy = sp.simplify(sp.diff(dfy, sy))
-        det_h = sp.simplify(fxx * fyy - fxy ** 2)
+        dfx = sp.diff(parsed, sx)
+        dfy = sp.diff(parsed, sy)
+        fxx = sp.diff(dfx, sx)
+        fxy = sp.diff(dfx, sy)
+        fyy = sp.diff(dfy, sy)
+        # Evitar sp.simplify() costoso sobre derivadas con sqrt/exp/cos anidadas; solo simplificar expresiones cortas
+        if len(clean) <= 40 and not re.search(r"\b(cos|sin|exp|sqrt|hypot)\b", clean):
+            dfx = sp.simplify(dfx)
+            dfy = sp.simplify(dfy)
+            fxx = sp.simplify(fxx)
+            fxy = sp.simplify(fxy)
+            fyy = sp.simplify(fyy)
+            det_h = sp.simplify(fxx * fyy - fxy ** 2)
+        else:
+            det_h = fxx * fyy - fxy ** 2
         hess_mat = sp.Matrix([[fxx, fxy], [fxy, fyy]])
         return {
             "latex": f"z(x,y) = {sp.latex(parsed)}",

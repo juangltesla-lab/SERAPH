@@ -760,7 +760,7 @@ def infer_simulation_kind(topic_text: str) -> str | None:
         return "fluid_navier_stokes_2d"
     if any(k in q for k in ("deposito", "tuberia", "bomba", "valvula", "npsh", "bernoulli", "darcy", "weisbach", "hidraulic", "fluido", "caudal", "cavitacion", "piezometric")):
         return "fluid_circuit_1d"
-    if any(k in q for k in ("cuantic", "schrodinger", "oscilador armonico cuantico", "funcion de onda", "pozo de potencial", "hermite")):
+    if any(k in q for k in ("schrodinger", "oscilador armonico cuantico", "oscilador cuantico", "funcion de onda", "pozo de potencial", "hermite")):
         return "quantum_harmonic_oscillator"
     if any(k in q for k in ("relatividad", "minkowski", "lorentz", "dilatacion temporal", "cono de luz")):
         return "minkowski_lorentz"
