@@ -1010,26 +1010,32 @@ function renderConferenceState(conf) {
     conferenceState = { ...conferenceState, ...conf };
   }
   const on = Boolean(conferenceState.enabled);
+  const silentListen = Boolean(conferenceState.silent_listening);
   const silent = Boolean(conferenceState.silent_work);
   const ptt = Boolean(conferenceState.ptt_active);
   document.body.dataset.conference = on ? "true" : "false";
+  document.body.dataset.silentListening = silentListen ? "true" : "false";
   const pill = el("pill-conference");
   const pillTxt = el("pill-conference-text");
   if (pill && pillTxt) {
-    pill.dataset.status = on ? (silent ? "piper" : "gemini") : "off";
-    pill.setAttribute("aria-pressed", String(on));
-    pillTxt.textContent = on ? (silent ? "Conferencia · Silencio" : "Conferencia · ACTIVA") : "Conferencia";
+    pill.dataset.status = on ? (silent ? "piper" : "gemini") : (silentListen ? "piper" : "off");
+    pill.setAttribute("aria-pressed", String(on || silentListen));
+    pillTxt.textContent = on
+      ? (silent ? "Conferencia · Silencio" : "Conferencia · ACTIVA")
+      : (silentListen ? "Silencio · Escuchando" : "Conferencia");
   }
   const bar = el("conference-bar");
-  if (bar) bar.hidden = !on;
+  if (bar) bar.hidden = !(on || silentListen);
   const stEl = el("conf-status-text");
   if (stEl) {
     const notesN = Number(conferenceState.passive_notes_count || 0);
-    stEl.textContent = ptt
-      ? "CONFERENCE · Push-to-Talk activo (escuchando orden directa)"
-      : silent
-        ? `CONFERENCE · Trabajo silencioso (${notesN} notas de sala · di «SERAPH, intervén»)`
-        : `CONFERENCE · Escucha pasiva (${notesN} notas de sala · di «SERAPH, intervén»)`;
+    stEl.textContent = !on && silentListen
+      ? `SILENT LISTENING · Callado hasta nueva invocación (${notesN} notas pasivas · di «SERAPH, vuelve a hablar»)`
+      : ptt
+        ? "CONFERENCE · Push-to-Talk activo (escuchando orden directa)"
+        : silent
+          ? `CONFERENCE · Trabajo silencioso (${notesN} notas de sala · di «SERAPH, intervén»)`
+          : `CONFERENCE · Escucha pasiva (${notesN} notas de sala · di «SERAPH, intervén»)`;
   }
   el("btn-conf-ptt")?.setAttribute("aria-pressed", String(ptt));
   el("btn-conf-silent")?.setAttribute("aria-pressed", String(silent));
@@ -1248,6 +1254,79 @@ async function handleUiCommand(cmd) {
     const res = lab.openModule?.(mod);
     ackOk = Boolean(res);
     ackDetail = `module:${mod}`;
+    return;
+  }
+  if (action === "settings_apply") {
+    const setting = String(cmd.setting || "");
+    if (setting === "camera") {
+      const wantOn = Boolean(cmd.value);
+      try {
+        if (wantOn) {
+          const started = await cameraControl.start?.();
+          ackOk = Boolean(started !== false && cameraControl.isActive());
+          ackDetail = ackOk ? "camera_on" : "camera_permission_or_device_denied";
+        } else {
+          cameraControl.stop?.();
+          ackOk = !cameraControl.isActive();
+          ackDetail = "camera_off";
+        }
+      } catch (err) {
+        ackOk = false;
+        ackDetail = String(err?.message || "camera_error");
+      }
+      return;
+    }
+    if (setting === "gestures") {
+      const wantOn = Boolean(cmd.value);
+      if (gestureManager) {
+        const res = await gestureManager.setUniversalEnabled(wantOn, { openCameraIfNeeded: wantOn });
+        ackOk = wantOn ? Boolean(res !== false) : true;
+        ackDetail = wantOn ? "gestures_on" : "gestures_off";
+      } else {
+        ackOk = false;
+        ackDetail = "gesture_manager_unavailable";
+      }
+      return;
+    }
+    if (setting === "gesture_params" && cmd.value && typeof cmd.value === "object") {
+      const cfg = { ...cmd.value };
+      if (cfg.sensitivity_delta !== undefined) {
+        const cur = Number(globalGestureController?.getState?.()?.sensitivity ?? 1.0);
+        cfg.sensitivity = Math.max(0.3, Math.min(2.5, Number((cur + Number(cfg.sensitivity_delta)).toFixed(2))));
+        delete cfg.sensitivity_delta;
+      }
+      if (window.__SERAPH_SIM3D__?.configureGestures) {
+        window.__SERAPH_SIM3D__.configureGestures(cfg);
+      } else {
+        globalGestureController?.configure?.(cfg);
+      }
+      ackOk = true;
+      ackDetail = JSON.stringify(cfg);
+      return;
+    }
+    if (setting === "volume") {
+      const v = Math.max(0, Math.min(1, Number(cmd.value ?? 0.8)));
+      player.setVolume?.(v);
+      const volSlider = el("set-volume");
+      if (volSlider) volSlider.value = String(v);
+      ackOk = true;
+      ackDetail = `volume:${Math.round(v * 100)}%`;
+      return;
+    }
+    if (setting === "silent_listening" || setting === "conference_mode") {
+      if (cmd.conference && typeof cmd.conference === "object") {
+        renderConferenceState(cmd.conference);
+      } else if (setting === "silent_listening") {
+        renderConferenceState({ silent_listening: Boolean(cmd.value) });
+      } else if (cmd.value && typeof cmd.value === "object") {
+        renderConferenceState(cmd.value);
+      }
+      ackOk = true;
+      ackDetail = `${setting}:${Boolean(cmd.value)}`;
+      return;
+    }
+    ackOk = false;
+    ackDetail = `unknown_setting:${setting}`;
     return;
   }
   if (action === "hologram_open") {

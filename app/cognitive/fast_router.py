@@ -19,6 +19,7 @@ from typing import Any
 from .. import config
 from .chronos import parse_chronos_command
 from .conference_mode import parse_conference_command
+from .settings_controller import parse_settings_fast_command
 from .math_scene_dsl import (
     compose_dsl_from_prompt,
     is_silent_only_request,
@@ -497,6 +498,11 @@ class FastCommandRouter:
                     "silent": silent_only,
                     "reply": "" if silent_only else str(mut.get("reply") or "Listo."),
                 }
+
+        # A5. SettingsController determinista (cámara, gestos 3D, sensibilidad, volumen, módulos, sensores)
+        set_cmd = parse_settings_fast_command(text)
+        if set_cmd is not None:
+            return set_cmd
 
         # B. Pausa / Continúa / Navegación / Velocidad / Reinicio
         if re.fullmatch(r"pausa(?:r)?(?:\s+la\s+(?:animacion|explicacion|demostracion))?", q):

@@ -1571,6 +1571,45 @@ class Session:
             await self.emit_subsystem_states()
             ui_payload = {"action": "conference_mode", "conference": conf_snap}
 
+        elif action == "silent_listening_mode":
+            enabled = bool(cmd.get("enabled", True))
+            conf_snap = self.conference.configure(silent_listening=enabled)
+            await self.send("conference_status", conference=conf_snap)
+            await self.emit_subsystem_states()
+            ui_payload = {"action": "settings_apply", "setting": "silent_listening", "value": enabled, "conference": conf_snap}
+
+        elif action == "settings_denied":
+            ui_payload = None
+
+        elif action == "settings_query_status":
+            from .cognitive.settings_controller import settings_controller
+            st = settings_controller.runtime_status({"session": self})
+            s, t, m = st["sensors"], st["tasks"], st["modes"]
+            cam_s = "activa" if s["camera_active"] else "apagada"
+            ges_s = "activos" if s["gestures_enabled"] else "inactivos"
+            sil_s = " · escucha silenciosa activa" if m["silent_listening"] else ""
+            reply = f"Cámara {cam_s}, gestos 3D {ges_s}, tareas activas: {t['active_count']}{sil_s}."
+            ui_payload = None
+
+        elif action == "settings_apply":
+            setting = str(cmd.get("setting") or "")
+            val = cmd.get("value")
+            if setting == "volume" and isinstance(val, (int, float)):
+                self._audio_output_muted = float(val) <= 0.0
+            ui_payload = {
+                "action": "settings_apply",
+                "setting": setting,
+                "value": val,
+                "muted": bool(cmd.get("muted", False)),
+            }
+
+        elif action == "open_lab_module":
+            ui_payload = {
+                "action": "open_lab_module",
+                "module": str(cmd.get("module") or "sim3d"),
+                "open_lab": True,
+            }
+
         elif action == "show_active_simulation":
             # Prueba 8: apertura instantánea del laboratorio recuperando simulación activa o ejecutando la pertinente
             sim_to_show = self.active_simulation
@@ -2505,9 +2544,9 @@ class Session:
                 unc = detect_equation_uncertainty(text)
                 await self.send("transcript", text=text, uncertainty=unc)
 
-                # Compuerta estricta de MODO CONFERENCE (Sección 7): jamás responder ni hablar en sala sin invocación explícita
+                # Compuerta estricta de MODO CONFERENCE / SILENT_LISTENING (Secciones 7 y 12)
                 conf_cmd_voice = parse_conference_command(text)
-                if self.conference.enabled and conf_cmd_voice is None:
+                if self.conference.is_gated and conf_cmd_voice is None:
                     gate = self.conference.evaluate_input(
                         text,
                         source=input_source,
@@ -4281,7 +4320,7 @@ class Session:
             await self.reset()
             req_speak = msg.get("speak") is True and not self._audio_output_muted
             in_src = "ptt" if msg.get("from_ptt") is True else "text"
-            if self.conference.enabled and parse_conference_command(clean_txt) is None:
+            if self.conference.is_gated and parse_conference_command(clean_txt) is None:
                 gate_t = self.conference.evaluate_input(clean_txt, source=in_src, audio_muted=self._audio_output_muted)
                 req_speak = bool(req_speak and gate_t["allow_speech"])
                 clean_txt = gate_t["effective_text"] or clean_txt

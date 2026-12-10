@@ -79,11 +79,59 @@ def _fold(text: str) -> str:
     ).lower()
 
 
-def parse_conference_command(text: str) -> dict[str, Any] | None:
-    """Detecta comandos explícitos para activar/desactivar el modo CONFERENCE por voz o texto."""
+_ENTER_SILENT_LISTENING_RE = re.compile(
+    r"\b(?:qu[eé]date\s+callado(?:\s+hasta\s+(?:que\s+)?(?:vuelva\s+a\s+dirigirme\s+a\s+ti|te\s+llame|te\s+hable|te\s+diga|nueva\s+orden))?|"
+    r"guarda\s+silencio\s+hasta\s+(?:que\s+)?(?:te\s+llame|vuelva\s+a\s+(?:hablarte|dirigirme)|te\s+diga|nueva\s+orden)|"
+    r"no\s+hables\s+hasta\s+(?:que\s+)?(?:te\s+llame|te\s+diga|vuelva\s+a\s+(?:hablarte|dirigirme)|nueva\s+orden)|"
+    r"silencio\s+hasta\s+(?:que\s+)?(?:te\s+llame|vuelva\s+a\s+(?:hablarte|dirigirme)|nueva\s+orden)|"
+    r"activa(?:r)?\s+(?:el\s+)?modo\s+(?:de\s+)?escucha\s+silenciosa|"
+    r"stay\s+quiet\s+until\s+i\s+(?:call|talk\s+to|address)\s+you|silent\s+listening\s+mode)\b",
+    re.I,
+)
+
+_RESTORE_SPEECH_FROM_SILENT_RE = re.compile(
+    r"\b(?:vuelve\s+a\s+hablar|ya\s+puedes\s+hablar|puedes\s+volver\s+a\s+hablar|"
+    r"sal(?:ir)?\s+del\s+(?:modo\s+)?silencio|desactiva(?:r)?\s+(?:el\s+)?(?:modo\s+)?(?:silencio|escucha\s+silenciosa)|"
+    r"necesito\s+que\s+me\s+ayudes|hablemos\s+normal|vuelve\s+al\s+modo\s+normal|"
+    r"you\s+can\s+talk\s+again|resume\s+speaking|exit\s+silent\s+mode)\b",
+    re.I,
+)
+
+_SINGLE_TURN_SILENT_WAKE_RE = re.compile(
+    r"\b(?:mu[eé]strame\s+el\s+resultado|dime\s+solo|responde\s+(?:solo|esta\s+pregunta)|"
+    r"solo\s+dime|una\s+sola\s+cosa|mu[eé]strame\s+solo)\b",
+    re.I,
+)
+
+
+def parse_silent_listening_command(text: str) -> dict[str, Any] | None:
+    """Detecta órdenes naturales para activar o desactivar el modo persistente SILENT_LISTENING (Sección 12)."""
     raw = str(text or "").strip()
     if not raw:
         return None
+    if _ENTER_SILENT_LISTENING_RE.search(raw):
+        return {
+            "action": "silent_listening_mode",
+            "enabled": True,
+            "reply": "Entendido, permaneceré en escucha silenciosa hasta que vuelvas a dirigirte a mí.",
+        }
+    if _EXPLICIT_WAKE_PREFIX_RE.search(raw) and _RESTORE_SPEECH_FROM_SILENT_RE.search(raw):
+        return {
+            "action": "silent_listening_mode",
+            "enabled": False,
+            "reply": "Listo, volvemos a conversación normal. ¿En qué trabajamos?",
+        }
+    return None
+
+
+def parse_conference_command(text: str) -> dict[str, Any] | None:
+    """Detecta comandos explícitos para activar/desactivar el modo CONFERENCE o SILENT_LISTENING por voz o texto."""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    sl = parse_silent_listening_command(raw)
+    if sl is not None:
+        return sl
     if _DEACTIVATE_CONF_RE.search(raw):
         return {
             "action": "conference_mode",
@@ -134,6 +182,7 @@ class ConferenceModeController:
 
     def __init__(self) -> None:
         self.enabled: bool = False
+        self.silent_listening: bool = False
         self.silent_work: bool = False
         self.ptt_active: bool = False
         self.topic: str = "Exposición científica"
@@ -144,10 +193,15 @@ class ConferenceModeController:
         self.ready_results: list[ReadyResultNotice] = []
         self._note_seq: int = 0
 
+    @property
+    def is_gated(self) -> bool:
+        return bool(self.enabled or self.silent_listening)
+
     def configure(
         self,
         *,
         enabled: bool | None = None,
+        silent_listening: bool | None = None,
         silent_work: bool | None = None,
         topic: str | None = None,
         ptt_active: bool | None = None,
@@ -158,6 +212,10 @@ class ConferenceModeController:
                 self.activated_at = time.time()
             elif not self.enabled:
                 self.ptt_active = False
+        if silent_listening is not None:
+            self.silent_listening = bool(silent_listening)
+            if self.silent_listening and not self.activated_at:
+                self.activated_at = time.time()
         if silent_work is not None:
             self.silent_work = bool(silent_work)
         if topic is not None and str(topic).strip():
@@ -216,14 +274,75 @@ class ConferenceModeController:
         source: str = "voice",  # voice | ptt | button | text
         audio_muted: bool = False,
     ) -> dict[str, Any]:
-        """Decide si SERAPH puede responder y si puede hablar en voz alta."""
+        """Decide si SERAPH puede responder y si puede hablar en voz alta (CONFERENCE y SILENT_LISTENING)."""
         raw = str(text or "").strip()
+
+        # Compuerta persistente SILENT_LISTENING independiente (Sección 12)
+        if self.silent_listening and not self.enabled:
+            wants_silent = bool(_SILENT_WORK_REQ_RE.search(raw))
+            if source in {"ptt", "button"} or self.ptt_active:
+                self.interventions_count += 1
+                return {
+                    "allow_response": True,
+                    "allow_speech": (not audio_muted) and (not wants_silent),
+                    "effective_text": raw,
+                    "stored_passive": False,
+                    "restored_normal": False,
+                    "single_turn_wake": True,
+                    "reason": "silent_listening_ptt_wake",
+                }
+            if source == "text":
+                # Entrada escrita explícita del usuario responde en pantalla sin violar silencio vocal salvo que pida restaurar
+                restores = bool(_RESTORE_SPEECH_FROM_SILENT_RE.search(raw))
+                if restores:
+                    self.silent_listening = False
+                self.interventions_count += 1
+                return {
+                    "allow_response": True,
+                    "allow_speech": (not audio_muted) and restores,
+                    "effective_text": raw,
+                    "stored_passive": False,
+                    "restored_normal": restores,
+                    "single_turn_wake": not restores,
+                    "reason": "silent_listening_text_restored" if restores else "silent_listening_text_silent",
+                }
+            has_wake = bool(_EXPLICIT_WAKE_PREFIX_RE.search(raw) or _EXPLICIT_INTERVENE_ANYWHERE_RE.search(raw))
+            if not has_wake:
+                self.ignored_count += 1
+                self.record_passive_context(raw)
+                return {
+                    "allow_response": False,
+                    "allow_speech": False,
+                    "effective_text": "",
+                    "stored_passive": True,
+                    "restored_normal": False,
+                    "single_turn_wake": False,
+                    "reason": "silent_listening_ignored",
+                }
+            self.interventions_count += 1
+            stripped = _EXPLICIT_WAKE_PREFIX_RE.sub("", raw).strip(" ,.:;!?")
+            is_single_turn = bool(_SINGLE_TURN_SILENT_WAKE_RE.search(raw)) and not bool(_RESTORE_SPEECH_FROM_SILENT_RE.search(raw))
+            restores = bool(_RESTORE_SPEECH_FROM_SILENT_RE.search(raw))
+            if restores:
+                self.silent_listening = False
+            return {
+                "allow_response": True,
+                "allow_speech": (not audio_muted) and (not wants_silent),
+                "effective_text": stripped or raw,
+                "stored_passive": False,
+                "restored_normal": restores,
+                "single_turn_wake": is_single_turn or (not restores),
+                "reason": "silent_listening_restored_normal" if restores else "silent_listening_single_turn_wake",
+            }
+
         if not self.enabled:
             return {
                 "allow_response": True,
                 "allow_speech": (not audio_muted),
                 "effective_text": raw,
                 "stored_passive": False,
+                "restored_normal": False,
+                "single_turn_wake": False,
                 "reason": "conference_disabled",
             }
 
@@ -290,9 +409,11 @@ class ConferenceModeController:
 
     def snapshot(self) -> dict[str, Any]:
         unseen = sum(1 for r in self.ready_results if not r.seen)
+        mode_str = "CONFERENCE" if self.enabled else ("SILENT_LISTENING" if self.silent_listening else "NORMAL")
         return {
             "enabled": self.enabled,
-            "mode": "CONFERENCE" if self.enabled else "NORMAL",
+            "silent_listening": self.silent_listening,
+            "mode": mode_str,
             "silent_work": self.silent_work,
             "ptt_active": self.ptt_active,
             "topic": self.topic,

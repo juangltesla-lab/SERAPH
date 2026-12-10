@@ -96,6 +96,7 @@ def _infer_family(name: str) -> str:
         "memory": "workspace",
         "personality": "workspace",
         "system": "system",
+        "settings": "settings",
         "camera": "perception",
         "gesture": "perception",
     }
@@ -131,12 +132,14 @@ class ToolRegistry:
         from .cognitive.perception_tools import register_perception_tools
         from .cognitive.observatory_tools import register_observatory_tools
         from .cognitive.sci3d_tools import register_sci3d_tools
+        from .cognitive.settings_controller import register_settings_tools
         register_calculus_tools(self, ToolSpec)
         register_chronos_tools(self, ToolSpec)
         register_math_studio_tools(self, ToolSpec)
         register_perception_tools(self, ToolSpec)
         register_observatory_tools(self, ToolSpec)
         register_sci3d_tools(self, ToolSpec)
+        register_settings_tools(self, ToolSpec)
 
     def register(self, spec: ToolSpec):
         if spec.name.startswith("astro.kronox_"):
@@ -298,6 +301,13 @@ class ToolRegistry:
             q,
         ):
             fams.add("workspace")
+        if re.search(
+            r"\b(camara|gestos?(?:\s+3d)?|sensibilidad|suavizado|zona\s+muerta|volumen|silencio|callado|"
+            r"escucha\s+silenciosa|modo\s+(?:conferencia|docente|silencio)|sensores|tareas\s+activas|"
+            r"modulo\s+de|abre\s+(?:el\s+)?(?:laboratorio|cad|simulacion\s+3d|multivariable|math\s+studio))\b",
+            q,
+        ):
+            fams.add("settings")
         if re.search(
             r"\b(estado\s+(?:del\s+sistema|de\s+seraph|de\s+los\s+motores|tecnico|actual\s+del\s+sistema)|"
             r"diagnostico(?:\s+tecnico)?|modo\s+(?:local|gemini|automatico|cientifico|conferencia)|"
