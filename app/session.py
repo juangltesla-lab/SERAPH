@@ -1860,7 +1860,10 @@ class Session:
                 reply = f"No se pudo construir el modelo CAD: {exc}"
                 ui_payload = None
 
-        elif action in {"sci3d_build", "sci3d_mutate", "sci3d_mutate_param", "sci3d_undo"}:
+        elif action in {
+            "sci3d_build", "sci3d_mutate", "sci3d_mutate_param", "sci3d_undo", "sci3d_redo",
+            "sci3d_add_particle", "sci3d_adjust_width", "sci3d_representation", "adjust_speed",
+        }:
             from .cognitive.scientific_scene import (
                 ScientificSceneSessionStore,
                 build_scene_from_prompt_async,
@@ -1880,7 +1883,46 @@ class Session:
                     store = ScientificSceneSessionStore()
                 self._sci3d_store = store
 
-            if action == "sci3d_mutate_param" and store.active_payload is None and self.math_studio_scene is not None:
+            if action == "adjust_speed":
+                if store.active_payload is not None and (
+                    "particle_speed" in (store.active_payload.get("parameters") or {})
+                    or any(g.get("kind") == "particles" for g in (store.active_payload.get("geometries") or []))
+                ):
+                    cur_s = float(((store.active_payload.get("parameters") or {}).get("particle_speed") or {}).get("value", 1.0))
+                    next_s = 1.0 if cmd.get("reset") else round(max(0.2, min(6.0, cur_s * float(cmd.get("factor", 1.5)))), 2)
+                    compiled = await asyncio.to_thread(store.update_parameter, {"particle_speed": next_s})
+                    req_id = f"sci3d-{uuid4().hex[:10]}"
+                    compiled = dict(compiled, request_id=req_id)
+                    ui_payload = {
+                        "action": "sci3d_load",
+                        "scene": compiled,
+                        "request_id": req_id,
+                        "revision": int(compiled.get("revision") or 1),
+                        "scene_id": compiled.get("scene_id"),
+                        "preserve_camera": True,
+                        "open_lab": True,
+                    }
+                    reply = f"Velocidad de la partícula ajustada a {next_s:g}x."
+                else:
+                    ui_payload = {
+                        "action": "math_studio_timeline",
+                        "command": "set_speed",
+                        "speed": float(cmd.get("speed", 1.0)),
+                    }
+            elif action == "sci3d_representation":
+                try:
+                    compiled = await asyncio.to_thread(store.change_representation, str(cmd.get("mode") or "solid"))
+                    ui_payload = {
+                        "action": "sci3d_representation",
+                        "mode": compiled.get("representation_mode", "solid"),
+                        "open_lab": True,
+                        "require_ack": True,
+                    }
+                    reply = f"Modo visual cambiado a {compiled.get('representation_mode', 'solid')}."
+                except ValueError as exc:
+                    reply = str(exc)
+                    ui_payload = None
+            elif action == "sci3d_mutate_param" and store.active_payload is None and self.math_studio_scene is not None:
                 # Si no hay escena 3D activa pero sí Math Studio, delegar limpiamente a MathSceneDSL
                 from .cognitive.math_scene_dsl import mutate_dsl_scene
                 mut = mutate_dsl_scene(self.math_studio_scene, cmd.get("raw_text") or f"cambia {cmd.get('param_name')} por {cmd.get('param_value')}")
@@ -1933,8 +1975,38 @@ class Session:
                     elif action == "sci3d_mutate_param":
                         pname = str(cmd.get("param_name") or "")
                         pval = float(cmd.get("param_value") or 0.0)
-                        compiled = await asyncio.to_thread(store.mutate, param_updates={pname: pval})
+                        has_rt = bool(
+                            store.active_payload
+                            and ((store.active_payload.get("runtime_meta") or {}).get("code") or (store.active_payload.get("spec") or {}).get("runtime_code"))
+                        )
+                        if has_rt:
+                            from .cognitive.scientific_runtime import scientific_runtime
+                            compiled = await scientific_runtime.recompute_scene_with_params(store.active_payload, {pname: pval})
+                            store.set_scene(compiled)
+                        else:
+                            compiled = await asyncio.to_thread(store.update_parameter, {pname: pval})
                         reply = f"Parámetro {pname} actualizado a {pval:g} sin reiniciar la escena."
+                    elif action == "sci3d_add_particle":
+                        v_off = float(cmd.get("v_offset", 0.0))
+                        compiled = await asyncio.to_thread(
+                            store.add_particle,
+                            {"motion_regime": "surface_constrained", "v_offset": v_off, "speed": 1.0, "name": "Partícula sobre superficie"},
+                        )
+                        pdiag = next((d for d in reversed((compiled.get("diagnostics") or {}).get("objects") or []) if d.get("kind") == "particle_motion"), {})
+                        per = pdiag.get("closed_period") or ""
+                        reply = f"Partícula añadida sobre la superficie ({per})." if per else "Partícula añadida sobre la superficie."
+                    elif action == "sci3d_adjust_width":
+                        if store.active_payload is None:
+                            raise ValueError("No hay una escena 3D activa cuyo ancho modificar.")
+                        params_cur = store.active_payload.get("parameters") or {}
+                        w_key = next((k for k in ("w", "width", "ancho", "r") if k in params_cur), "w")
+                        cur_w = float((params_cur.get(w_key) or {}).get("value", 1.4))
+                        next_w = round(max(0.3, min(4.5, cur_w * float(cmd.get("delta_factor", 1.5)))), 2)
+                        compiled = await asyncio.to_thread(store.update_parameter, {w_key: next_w})
+                        reply = f"Ancho ({w_key}) actualizado a {next_w:g}; trayectorias dependientes recalculadas."
+                    elif action == "sci3d_redo":
+                        compiled = await asyncio.to_thread(store.redo)
+                        reply = "Cambio rehecho en la escena 3D."
                     else:
                         compiled = await asyncio.to_thread(store.undo)
                         reply = "Estado anterior de la escena 3D restaurado."

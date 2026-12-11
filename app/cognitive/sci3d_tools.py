@@ -341,7 +341,16 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
         if not updates:
             return {"ok": False, "summary": "Indica el nombre y el nuevo valor del parámetro a actualizar.", "ui_events": []}
         try:
-            compiled = await asyncio.to_thread(store.mutate, param_updates=updates)
+            has_rt = bool(
+                (store.active_payload.get("runtime_meta") or {}).get("code")
+                or (store.active_payload.get("spec") or {}).get("runtime_code")
+            )
+            if has_rt:
+                from .scientific_runtime import scientific_runtime
+                compiled = await scientific_runtime.recompute_scene_with_params(store.active_payload, updates)
+                store.set_scene(compiled)
+            else:
+                compiled = await asyncio.to_thread(store.update_parameter, updates)
             desc = ", ".join(f"{k}={v:g}" for k, v in updates.items())
             return _wrap_scene_result(compiled, summary=f"Parámetros actualizados ({desc}) en {compiled['title']}.", preserve_camera=True)
         except Exception as exc:
@@ -350,30 +359,12 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
     async def h_add_scene_object(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         store = get_shared_sci3d_store(ctx)
         obj_spec = args.get("specification") or args.get("object")
-        if not isinstance(obj_spec, dict) or not obj_spec.get("type"):
+        if not isinstance(obj_spec, dict) or not (obj_spec.get("type") or obj_spec.get("kind")):
             return {"ok": False, "summary": "Se requiere un objeto con `type` válido para añadir a la escena 3D.", "ui_events": []}
-        if store.active_payload is None:
-            spec = {
-                "title": str(obj_spec.get("name") or "Escena 3D compuesta"),
-                "epistemic_status": "pure_math",
-                "objects": [copy.deepcopy(obj_spec)],
-            }
-            compiled = await asyncio.to_thread(compile_scientific_scene, spec)
-            store.set_scene(compiled)
-            return _wrap_scene_result(compiled, summary=f"Objeto añadido en nueva escena: {compiled['title']}.")
         try:
-            next_spec = copy.deepcopy(store.active_payload["spec"])
-            objs = list(next_spec.get("objects") or [])
-            new_obj = copy.deepcopy(obj_spec)
-            if not new_obj.get("id"):
-                new_obj["id"] = f"obj_{len(objs)}"
-            objs.append(new_obj)
-            next_spec["objects"] = objs
-            next_spec["scene_id"] = store.active_payload["scene_id"]
-            next_spec["revision"] = int(store.active_payload.get("revision") or 1) + 1
-            compiled = await asyncio.to_thread(compile_scientific_scene, next_spec)
-            store.set_scene(compiled)
-            return _wrap_scene_result(compiled, summary=f"Objeto '{new_obj['id']}' añadido a {compiled['title']}.", preserve_camera=True)
+            compiled = await asyncio.to_thread(store.add_object, obj_spec)
+            oid = (compiled.get("spec") or {}).get("objects", [{}])[-1].get("id", "objeto")
+            return _wrap_scene_result(compiled, summary=f"Objeto '{oid}' añadido a {compiled['title']} sin perder la geometría existente.", preserve_camera=True)
         except Exception as exc:
             return {"ok": False, "summary": f"No se pudo añadir el objeto a la escena: {exc}", "data": {"error": str(exc)}, "ui_events": []}
 
@@ -382,18 +373,11 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
         if store.active_payload is None:
             return {"ok": False, "summary": "No hay una escena 3D activa.", "ui_events": []}
         oid = str(args.get("object_id") or args.get("id") or "").strip()
-        next_spec = copy.deepcopy(store.active_payload["spec"])
-        objs = [o for o in (next_spec.get("objects") or []) if str(o.get("id") or "") != oid]
-        if len(objs) == len(next_spec.get("objects") or []):
-            return {"ok": False, "summary": f"No se encontró el objeto '{oid}' en la escena activa.", "ui_events": []}
-        if not objs:
-            return {"ok": False, "summary": "No se puede dejar la escena vacía sin al menos un objeto.", "ui_events": []}
-        next_spec["objects"] = objs
-        next_spec["scene_id"] = store.active_payload["scene_id"]
-        next_spec["revision"] = int(store.active_payload.get("revision") or 1) + 1
-        compiled = await asyncio.to_thread(compile_scientific_scene, next_spec)
-        store.set_scene(compiled)
-        return _wrap_scene_result(compiled, summary=f"Objeto '{oid}' eliminado de la escena.", preserve_camera=True)
+        try:
+            compiled = await asyncio.to_thread(store.remove_object, oid)
+            return _wrap_scene_result(compiled, summary=f"Objeto '{oid}' eliminado de la escena.", preserve_camera=True)
+        except Exception as exc:
+            return {"ok": False, "summary": str(exc), "ui_events": []}
 
     async def h_show_gradient(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         store = get_shared_sci3d_store(ctx)
@@ -996,6 +980,168 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
             h_runtime_manim_generate,
             family="sci3d",
         ),
+    ])
+
+    # --- Operaciones incrementales completas sobre la escena 3D unificada (Secciones 8 y 9) ---
+    async def h_scene_inspect(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        store = get_shared_sci3d_store(ctx)
+        info = store.inspect_scene()
+        if not info.get("active"):
+            return {"ok": True, "summary": "No hay ninguna escena 3D activa para inspeccionar.", "data": info, "ui_events": []}
+        obj_ids = [o.get("id") for o in (info.get("objects") or [])]
+        return {
+            "ok": True,
+            "summary": f"Escena «{info['title']}» (rev.{info['revision']}, modo={info['representation_mode']}, objetos={obj_ids}, parámetros={list((info.get('parameters') or {}).keys())}).",
+            "data": info,
+            "ui_events": [],
+        }
+
+    async def h_scene_update(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        store = get_shared_sci3d_store(ctx)
+        patch = args.get("patch") if isinstance(args.get("patch"), dict) else args
+        try:
+            compiled = await asyncio.to_thread(store.update_scene, patch)
+            return _wrap_scene_result(compiled, summary=f"Escena actualizada (rev.{compiled.get('revision', 1)}): {compiled.get('title')}.", preserve_camera=True)
+        except Exception as exc:
+            return {"ok": False, "summary": f"No se pudo actualizar la escena: {exc}", "ui_events": []}
+
+    async def h_scene_modify_object(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        store = get_shared_sci3d_store(ctx)
+        oid = str(args.get("object_id") or args.get("id") or "").strip()
+        patch = args.get("patch") if isinstance(args.get("patch"), dict) else {k: v for k, v in args.items() if k not in {"object_id", "id"}}
+        try:
+            compiled = await asyncio.to_thread(store.modify_object, oid, patch)
+            return _wrap_scene_result(compiled, summary=f"Objeto '{oid}' modificado (rev.{compiled.get('revision', 1)}).", preserve_camera=True)
+        except Exception as exc:
+            return {"ok": False, "summary": f"No se pudo modificar el objeto '{oid}': {exc}", "ui_events": []}
+
+    async def h_scene_add_particle(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        store = get_shared_sci3d_store(ctx)
+        pspec = copy.deepcopy(args.get("particle") if isinstance(args.get("particle"), dict) else args)
+        try:
+            compiled = await asyncio.to_thread(store.add_particle, pspec)
+            pdiag = next((d for d in reversed((compiled.get("diagnostics") or {}).get("objects") or []) if d.get("kind") == "particle_motion"), {})
+            regime = pdiag.get("motion_regime", pspec.get("motion_regime", "surface_constrained"))
+            extra = f" · periodo={pdiag['closed_period']}" if pdiag.get("closed_period") else ""
+            return _wrap_scene_result(
+                compiled,
+                summary=f"Partícula y trayectoria añadidas ({regime}{extra}) conservando la geometría existente (rev.{compiled.get('revision', 1)}).",
+                preserve_camera=True,
+            )
+        except Exception as exc:
+            return {"ok": False, "summary": f"No se pudo añadir la partícula: {exc}", "ui_events": []}
+
+    async def h_scene_add_trajectory(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        store = get_shared_sci3d_store(ctx)
+        tspec = copy.deepcopy(args.get("trajectory") if isinstance(args.get("trajectory"), dict) else args)
+        try:
+            compiled = await asyncio.to_thread(store.add_trajectory, tspec)
+            return _wrap_scene_result(compiled, summary=f"Trayectoria añadida a {compiled.get('title')} (rev.{compiled.get('revision', 1)}).", preserve_camera=True)
+        except Exception as exc:
+            return {"ok": False, "summary": f"No se pudo añadir la trayectoria: {exc}", "ui_events": []}
+
+    async def h_scene_change_representation(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        store = get_shared_sci3d_store(ctx)
+        mode = str(args.get("mode") or args.get("representation_mode") or "solid").strip()
+        try:
+            compiled = await asyncio.to_thread(store.change_representation, mode)
+            applied = compiled.get("representation_mode", mode)
+            return {
+                "ok": True,
+                "summary": f"Representación visual cambiada a «{applied}» (rev.{compiled.get('revision', 1)}).",
+                "data": {"scene_id": compiled.get("scene_id"), "revision": compiled.get("revision"), "representation_mode": applied},
+                "ui_events": [{"action": "sci3d_representation", "mode": applied, "open_lab": True, "require_ack": True}],
+            }
+        except Exception as exc:
+            return {"ok": False, "summary": f"No se pudo cambiar la representación: {exc}", "ui_events": []}
+
+    async def h_scene_set_camera(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        store = get_shared_sci3d_store(ctx)
+        cam = args.get("camera") if isinstance(args.get("camera"), dict) else args
+        try:
+            saved = store.set_camera(cam)
+            return {
+                "ok": True,
+                "summary": "Cámara 3D actualizada.",
+                "data": {"camera": saved},
+                "ui_events": [{"action": "sci3d_camera", "camera": saved, "open_lab": True, "require_ack": True}],
+            }
+        except Exception as exc:
+            return {"ok": False, "summary": f"No se pudo actualizar la cámara: {exc}", "ui_events": []}
+
+    async def h_scene_undo(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        store = get_shared_sci3d_store(ctx)
+        try:
+            compiled = await asyncio.to_thread(store.undo)
+            return _wrap_scene_result(compiled, summary=f"Deshacer aplicado: restaurada rev.{compiled.get('revision', 1)} de {compiled.get('title')}.", preserve_camera=True)
+        except Exception as exc:
+            return {"ok": False, "summary": str(exc), "ui_events": []}
+
+    async def h_scene_redo(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        store = get_shared_sci3d_store(ctx)
+        try:
+            compiled = await asyncio.to_thread(store.redo)
+            return _wrap_scene_result(compiled, summary=f"Rehacer aplicado: restaurada rev.{compiled.get('revision', 1)} de {compiled.get('title')}.", preserve_camera=True)
+        except Exception as exc:
+            return {"ok": False, "summary": str(exc), "ui_events": []}
+
+    specs.extend([
+        ToolSpec("scene.create_scene", "Crea una nueva escena científica 3D declarativa o a partir de descripción.", "reversible", {
+            "type": "object", "properties": {"prompt": {"type": "string"}, "specification": {"type": "object"}, "title": {"type": "string"}},
+        }, h_generate_scientific_scene, family="sci3d"),
+        ToolSpec("scene.get_active_scene", "Devuelve la escena 3D activa actual.", "reversible", {"type": "object", "properties": {}}, h_get_active_scene, family="sci3d"),
+        ToolSpec("scene.inspect_scene", "Inspecciona detalladamente todos los objetos, IDs, parámetros, regímenes de partículas, modo de representación, cámara e historial undo/redo de la escena 3D activa.", "reversible", {"type": "object", "properties": {}}, h_scene_inspect, family="sci3d"),
+        ToolSpec("scene.update_scene", "Actualiza propiedades globales o parámetros de la escena 3D activa sin perder objetos.", "reversible", {
+            "type": "object", "properties": {"patch": {"type": "object"}, "parameters": {"type": "object"}, "representation_mode": {"type": "string"}, "title": {"type": "string"}},
+        }, h_scene_update, family="sci3d"),
+        ToolSpec("scene.add_object", "Añade un nuevo objeto matemático a la escena 3D activa preservando los existentes.", "reversible", {
+            "type": "object", "properties": {"specification": {"type": "object"}, "object": {"type": "object"}},
+        }, h_add_scene_object, family="sci3d"),
+        ToolSpec("scene.modify_object", "Modifica un objeto concreto por su `object_id` y recalcula trayectorias dependientes.", "reversible", {
+            "type": "object", "properties": {"object_id": {"type": "string"}, "patch": {"type": "object"}}, "required": ["object_id", "patch"],
+        }, h_scene_modify_object, family="sci3d"),
+        ToolSpec("scene.remove_object", "Elimina un objeto concreto por `object_id` de la escena 3D activa.", "reversible", {
+            "type": "object", "properties": {"object_id": {"type": "string"}}, "required": ["object_id"],
+        }, h_remove_scene_object, family="sci3d"),
+        ToolSpec("scene.add_particle", "Añade una partícula y su trayectoria a la escena 3D activa diferenciando régimen: prescribed_parametric, surface_constrained, ode_integration, force_field o geodesic.", "reversible", {
+            "type": "object", "properties": {
+                "motion_regime": {"type": "string", "enum": ["prescribed_parametric", "surface_constrained", "ode_integration", "force_field", "geodesic"]},
+                "parent_object_id": {"type": "string"},
+                "v_offset": {"type": "number"},
+                "speed": {"type": "number"},
+                "mass": {"type": "number"},
+                "initial_position": {"type": "array", "items": {"type": "number"}},
+                "initial_velocity": {"type": "array", "items": {"type": "number"}},
+                "force_expr": {"type": "array", "items": {"type": "string"}},
+                "ode_expr": {"type": "array", "items": {"type": "string"}},
+                "x_expr": {"type": "string"}, "y_expr": {"type": "string"}, "z_expr": {"type": "string"},
+                "name": {"type": "string"}, "color": {"type": "string"},
+            },
+        }, h_scene_add_particle, family="sci3d"),
+        ToolSpec("scene.add_trajectory", "Añade una trayectoria 3D (curva paramétrica, restringida a superficie, EDO o geodésica) sin perder objetos existentes.", "reversible", {
+            "type": "object", "properties": {
+                "motion_regime": {"type": "string"}, "parent_object_id": {"type": "string"}, "v_offset": {"type": "number"},
+                "x_expr": {"type": "string"}, "y_expr": {"type": "string"}, "z_expr": {"type": "string"}, "t_range": {"type": "array", "items": {"type": "number"}}, "color": {"type": "string"},
+            },
+        }, h_scene_add_trajectory, family="sci3d"),
+        ToolSpec("scene.update_parameter", "Actualiza uno o más parámetros de la escena 3D activa (recalcula también geometrías de runtime Python y trayectorias dependientes).", "reversible", {
+            "type": "object", "properties": {"name": {"type": "string"}, "value": {"type": "number"}, "parameters": {"type": "object"}},
+        }, h_update_scene_parameter, family="sci3d"),
+        ToolSpec("scene.change_representation", "Cambia la representación visual 3D entre solid, wireframe, points, lines y transparent sin reconstruir la geometría.", "reversible", {
+            "type": "object", "properties": {"mode": {"type": "string", "enum": ["solid", "wireframe", "points", "lines", "transparent"]}}, "required": ["mode"],
+        }, h_scene_change_representation, family="sci3d"),
+        ToolSpec("scene.set_camera", "Ajusta la posición, objetivo o cuaternión de la cámara 3D unificada.", "reversible", {
+            "type": "object", "properties": {
+                "position": {"type": "array", "items": {"type": "number"}},
+                "target": {"type": "array", "items": {"type": "number"}},
+                "quaternion": {"type": "array", "items": {"type": "number"}},
+            },
+        }, h_scene_set_camera, family="sci3d"),
+        ToolSpec("scene.set_simulation_time", "Controla el tiempo t y reproducción de la simulación 3D activa.", "reversible", {
+            "type": "object", "properties": {"t": {"type": "number"}, "playing": {"type": "boolean"}}, "required": ["t"],
+        }, h_set_scene_time, family="sci3d"),
+        ToolSpec("scene.undo", "Deshace la última edición de la escena 3D activa.", "reversible", {"type": "object", "properties": {}}, h_scene_undo, family="sci3d"),
+        ToolSpec("scene.redo", "Rehace una edición deshecha de la escena 3D activa.", "reversible", {"type": "object", "properties": {}}, h_scene_redo, family="sci3d"),
     ])
     for s in specs:
         registry.register(s)

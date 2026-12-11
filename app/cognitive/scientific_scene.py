@@ -785,6 +785,10 @@ def _build_explicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
         "z_min": round(float(np.min(Z0)), 5),
         "z_max": round(float(np.max(Z0)), 5),
         "z_mean": round(float(np.mean(Z0)), 5),
+        "vis_scale": round(vis_scale, 6),
+        "z_scale": round(z_scale, 6),
+        "cx": round(cx, 6),
+        "cy": round(cy, 6),
         "vertex_count": int(nx * ny),
         "triangle_count": int(2 * (nx - 1) * (ny - 1)),
         "finite_ok": bool(np.all(np.isfinite(Z0))),
@@ -1493,6 +1497,406 @@ def _build_lorenz_3d_geom(obj: dict[str, Any], params: dict[str, float]) -> tupl
     return [geom], {"kind": "ode_trajectory", "samples": len(t_eval), "finite_ok": bool(np.all(np.isfinite(Y)))}
 
 
+VALID_MOTION_REGIMES = {
+    "prescribed_parametric",
+    "surface_constrained",
+    "ode_integration",
+    "force_field",
+    "geodesic",
+}
+
+VALID_REPRESENTATION_MODES = {"solid", "wireframe", "points", "lines", "transparent"}
+
+
+def _build_particle_motion_geom(
+    obj: dict[str, Any],
+    params: dict[str, float],
+    *,
+    parent_meta: dict[str, dict[str, Any]],
+    resolution: str = "standard",
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Construye una partícula + trayectoria 3D diferenciando estrictamente 5 regímenes físicos/cinemáticos:
+
+    1. `prescribed_parametric`: curva paramétrica prescrita r(t) (NO simulación física).
+    2. `surface_constrained`: movimiento restringido a una superficie padre (recalculado automáticamente
+       cuando cambian los parámetros de la superficie, p.ej. ancho `w` o radio `R` de una cinta de Möbius;
+       respeta cierre en 2π para v=0 vs 4π para v≠0 en superficies no orientables).
+    3. `ode_integration`: integración numérica RK45/RK4 de un sistema EDO 3D dr/dt = f(r, t).
+    4. `force_field`: integración dinámica m·d²r/dt² = F(r, v, t) con masa, velocidad inicial y energía.
+    5. `geodesic`: integración real RK45/RK4 de geodésica ecuatorial de Schwarzschild
+       (nula d²u/dφ² + u = 3Mu² o temporal d²u/dφ² + u = M/L² + 3Mu²) con hipótesis explícitas.
+    """
+    oid = str(obj.get("id") or "particle_0")
+    name = str(obj.get("name") or "Partícula 3D")
+    regime = str(obj.get("motion_regime") or "prescribed_parametric").lower().strip()
+    if regime not in VALID_MOTION_REGIMES:
+        regime = "prescribed_parametric"
+    color = str(obj.get("color") or "#fbbf24")
+    traj_color = str(obj.get("trajectory_color") or "#38bdf8")
+    radius = max(0.06, min(0.38, float(obj.get("radius") or 0.14)))
+    mass = max(1e-4, float(params.get(str(obj.get("mass_param") or "mass"), obj.get("mass", 1.0))))
+    speed_param = str(obj.get("speed_param") or "particle_speed")
+    speed = max(0.05, float(params.get(speed_param, params.get("speed", obj.get("speed", 1.0)))))
+    samples = max(48, min(600, int(obj.get("samples") or (140 if resolution == "preview" else 220))))
+    emit_particle = bool(obj.get("emit_particle", True))
+
+    pts_math: np.ndarray  # shape (N, 3) in mathematical (x, y, z)
+    ts: np.ndarray        # shape (N,)
+    vis_scale = 1.0
+    offset_xy = (0.0, 0.0)
+    z_scale_override: float | None = None
+    extra_diag: dict[str, Any] = {
+        "kind": "particle_motion",
+        "object_id": oid,
+        "motion_regime": regime,
+        "speed": round(speed, 4),
+    }
+
+    if regime == "surface_constrained":
+        parent_id = str(obj.get("parent_object_id") or "")
+        pinfo = parent_meta.get(parent_id)
+        if pinfo is None and parent_meta:
+            parent_id, pinfo = next(iter(parent_meta.items()))
+        if pinfo is None:
+            raise ValueError("El movimiento restringido a superficie requiere una superficie padre activa en la escena.")
+        pobj = pinfo["obj"]
+        ptype = str(pobj.get("type") or pobj.get("kind") or "")
+        vis_scale = float(pinfo.get("vis_scale", 1.0))
+
+        if ptype == "parametric_surface":
+            px_e = str(pobj.get("x_expr") or "cos(u)")
+            py_e = str(pobj.get("y_expr") or "sin(u)")
+            pz_e = str(pobj.get("z_expr") or "0")
+            u_dom = pobj.get("u_range") or [0.0, 2.0 * math.pi]
+            v_dom = pobj.get("v_range") or [-0.5, 0.5]
+            v_offset = float(params.get(str(obj.get("v_param") or "particle_v"), obj.get("v_offset", 0.0)))
+            v_offset = max(float(v_dom[0]), min(float(v_dom[1]), v_offset))
+            is_mobius_like = bool(re.search(r"\bu\s*/\s*2\b|\b0\.5\s*\*\s*u\b", f"{px_e} {py_e} {pz_e}"))
+            u0 = float(obj.get("u_start", u_dom[0]))
+            if obj.get("u_span") is not None:
+                u_span = float(obj["u_span"])
+                closed_note = f"recorrido paramétrico Δu = {u_span:.3f}"
+            elif is_mobius_like:
+                if abs(v_offset) < 1e-6:
+                    u_span = 2.0 * math.pi
+                    closed_note = "2π (curva central v = 0 en banda de Möbius; cierra en una vuelta)"
+                else:
+                    u_span = 4.0 * math.pi
+                    closed_note = "4π (trayectoria con v ≠ 0 en superficie no orientable de Möbius; requiere dos vueltas para cerrar)"
+            else:
+                u_span = float(u_dom[1]) - float(u_dom[0])
+                closed_note = f"dominio paramétrico Δu = {u_span:.3f}"
+
+            us = np.linspace(u0, u0 + u_span, samples)
+            vs = np.full_like(us, v_offset)
+            ts = np.linspace(0.0, abs(u_span) / max(0.05, speed), samples)
+            allowed = {"u", "v", "t", *params.keys()}
+            fx = compile_safe_numpy_expr(px_e, allowed)
+            fy = compile_safe_numpy_expr(py_e, allowed)
+            fz = compile_safe_numpy_expr(pz_e, allowed)
+            X = np.broadcast_to(fx(u=us, v=vs, t=0.0, **params), us.shape).astype(np.float64)
+            Y = np.broadcast_to(fy(u=us, v=vs, t=0.0, **params), us.shape).astype(np.float64)
+            Z = np.broadcast_to(fz(u=us, v=vs, t=0.0, **params), us.shape).astype(np.float64)
+            pts_math = np.stack([X, Y, Z], axis=-1)
+            extra_diag.update({
+                "parent_object_id": parent_id,
+                "v_offset": round(v_offset, 5),
+                "u_span_rad": round(u_span, 5),
+                "closed_period": closed_note,
+                "is_physical_simulation": False,
+                "epistemic_note": "Movimiento cinemático restringido geométricamente a la superficie padre (no deriva de fuerzas físicas).",
+            })
+        elif ptype == "explicit_surface":
+            z_e = str(pobj.get("expr") or "0")
+            dom_x = pobj.get("domain_x") or [-3.0, 3.0]
+            dom_y = pobj.get("domain_y") or [-3.0, 3.0]
+            r_path = float(obj.get("path_radius") or min(abs(dom_x[1] - dom_x[0]), abs(dom_y[1] - dom_y[0])) * 0.28)
+            cx = float(pinfo.get("cx", 0.5 * (dom_x[0] + dom_x[1])))
+            cy = float(pinfo.get("cy", 0.5 * (dom_y[0] + dom_y[1])))
+            offset_xy = (cx, cy)
+            z_scale_override = float(pinfo.get("z_scale", vis_scale))
+            ang = np.linspace(0.0, 2.0 * math.pi, samples)
+            ts = np.linspace(0.0, 2.0 * math.pi / max(0.05, speed), samples)
+            X = cx + r_path * np.cos(ang)
+            Y = cy + r_path * np.sin(ang)
+            R = np.sqrt(X * X + Y * Y)
+            fz = compile_safe_numpy_expr(z_e, {"x", "y", "r", "t", *params.keys()})
+            Z = np.broadcast_to(fz(x=X, y=Y, r=R, t=0.0, **params), X.shape).astype(np.float64)
+            pts_math = np.stack([X, Y, Z], axis=-1)
+            extra_diag.update({
+                "parent_object_id": parent_id,
+                "path_radius": round(r_path, 4),
+                "is_physical_simulation": False,
+                "epistemic_note": "Trayectoria cinemática restringida sobre la superficie z = f(x, y).",
+            })
+        else:
+            raise ValueError(f"La superficie padre '{parent_id}' de tipo '{ptype}' no soporta restricción paramétrica directa.")
+
+    elif regime == "force_field":
+        force_expr = obj.get("force_expr") or ["-x", "-y", "-z"]
+        if not isinstance(force_expr, (list, tuple)) or len(force_expr) < 3:
+            raise ValueError("`force_field` requiere `force_expr = [Fx, Fy, Fz]`.")
+        pos0 = [float(c) for c in (obj.get("initial_position") or [2.0, 0.0, 0.4])[:3]]
+        vel0 = [float(c) for c in (obj.get("initial_velocity") or [0.0, 1.1, 0.2])[:3]]
+        t_end = max(0.2, float(params.get("t_end", obj.get("t_end", 10.0))))
+        allowed = {"x", "y", "z", "vx", "vy", "vz", "r", "t", "m", *params.keys()}
+        fFx = compile_safe_numpy_expr(str(force_expr[0]), allowed)
+        fFy = compile_safe_numpy_expr(str(force_expr[1]), allowed)
+        fFz = compile_safe_numpy_expr(str(force_expr[2]), allowed)
+        pot_fn = None
+        if obj.get("potential_expr"):
+            pot_fn = compile_safe_numpy_expr(str(obj["potential_expr"]), {"x", "y", "z", "r", *params.keys()})
+
+        y0 = np.array(pos0 + vel0, dtype=np.float64)
+        ts = np.linspace(0.0, t_end, samples)
+
+        def rhs_force(tv: float, s: np.ndarray) -> np.ndarray:
+            x, y, z, vx, vy, vz = s
+            rv = math.sqrt(x * x + y * y + z * z)
+            kw = {"x": x, "y": y, "z": z, "vx": vx, "vy": vy, "vz": vz, "r": rv, "t": tv, "m": mass, **params}
+            ax = float(fFx(**kw)) / mass
+            ay = float(fFy(**kw)) / mass
+            az = float(fFz(**kw)) / mass
+            return np.array([vx, vy, vz, ax, ay, az], dtype=np.float64)
+
+        if solve_ivp is not None:
+            sol = solve_ivp(rhs_force, (0.0, t_end), y0, method="DOP853", t_eval=ts, rtol=1e-8, atol=1e-10)
+            Y = sol.y.T
+            solver_name = "scipy.solve_ivp(DOP853)"
+        else:
+            solver_name = "numpy_rk4"
+            Y = np.zeros((samples, 6), dtype=np.float64)
+            Y[0] = y0
+            for i in range(samples - 1):
+                dt = ts[i + 1] - ts[i]
+                k1 = rhs_force(ts[i], Y[i])
+                k2 = rhs_force(ts[i] + 0.5 * dt, Y[i] + 0.5 * dt * k1)
+                k3 = rhs_force(ts[i] + 0.5 * dt, Y[i] + 0.5 * dt * k2)
+                k4 = rhs_force(ts[i] + dt, Y[i] + dt * k3)
+                Y[i + 1] = Y[i] + (dt / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
+
+        pts_math = Y[:, :3]
+        vels = Y[:, 3:6]
+        speeds = np.linalg.norm(vels, axis=1)
+        ke = 0.5 * mass * (speeds ** 2)
+        extra_diag.update({
+            "is_physical_simulation": True,
+            "solver": solver_name,
+            "mass": round(mass, 4),
+            "initial_position": pos0,
+            "initial_velocity": vel0,
+            "kinetic_energy_initial": round(float(ke[0]), 6),
+            "kinetic_energy_final": round(float(ke[-1]), 6),
+            "max_speed": round(float(np.max(speeds)), 5),
+            "mean_speed": round(float(np.mean(speeds)), 5),
+        })
+        if pot_fn is not None:
+            r_arr = np.linalg.norm(pts_math, axis=1)
+            V_arr = np.broadcast_to(
+                pot_fn(x=pts_math[:, 0], y=pts_math[:, 1], z=pts_math[:, 2], r=r_arr, **params),
+                r_arr.shape,
+            ).astype(np.float64)
+            E_arr = ke + V_arr
+            e0 = float(E_arr[0])
+            extra_diag["total_energy_initial"] = round(e0, 6)
+            extra_diag["relative_energy_drift"] = float(f"{np.max(np.abs(E_arr - e0)) / max(1e-12, abs(e0)):.3e}")
+        max_abs = float(max(np.max(np.abs(pts_math)), 1e-4))
+        vis_scale = min(1.0, 2.8 / max_abs) if max_abs > 3.4 else 1.0
+
+    elif regime == "ode_integration":
+        ode_expr = obj.get("ode_expr") or ["-y", "x", "-0.1*z"]
+        if not isinstance(ode_expr, (list, tuple)) or len(ode_expr) < 3:
+            raise ValueError("`ode_integration` requiere `ode_expr = [dx_dt, dy_dt, dz_dt]`.")
+        pos0 = [float(c) for c in (obj.get("initial_position") or [1.5, 0.2, 0.8])[:3]]
+        t_end = max(0.2, float(params.get("t_end", obj.get("t_end", 12.0))))
+        allowed = {"x", "y", "z", "r", "t", *params.keys()}
+        fdx = compile_safe_numpy_expr(str(ode_expr[0]), allowed)
+        fdy = compile_safe_numpy_expr(str(ode_expr[1]), allowed)
+        fdz = compile_safe_numpy_expr(str(ode_expr[2]), allowed)
+        ts = np.linspace(0.0, t_end, samples)
+        y0 = np.array(pos0, dtype=np.float64)
+
+        def rhs_ode(tv: float, s: np.ndarray) -> np.ndarray:
+            x, y, z = s
+            rv = math.sqrt(x * x + y * y + z * z)
+            kw = {"x": x, "y": y, "z": z, "r": rv, "t": tv, **params}
+            return np.array([float(fdx(**kw)), float(fdy(**kw)), float(fdz(**kw))], dtype=np.float64)
+
+        if solve_ivp is not None:
+            sol = solve_ivp(rhs_ode, (0.0, t_end), y0, method="RK45", t_eval=ts, rtol=1e-7, atol=1e-9)
+            pts_math = sol.y.T
+            solver_name = "scipy.solve_ivp(RK45)"
+        else:
+            solver_name = "numpy_rk4"
+            pts_math = np.zeros((samples, 3), dtype=np.float64)
+            pts_math[0] = y0
+            for i in range(samples - 1):
+                dt = ts[i + 1] - ts[i]
+                k1 = rhs_ode(ts[i], pts_math[i])
+                k2 = rhs_ode(ts[i] + 0.5 * dt, pts_math[i] + 0.5 * dt * k1)
+                k3 = rhs_ode(ts[i] + 0.5 * dt, pts_math[i] + 0.5 * dt * k2)
+                k4 = rhs_ode(ts[i] + dt, pts_math[i] + dt * k3)
+                pts_math[i + 1] = pts_math[i] + (dt / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
+
+        max_abs = float(max(np.max(np.abs(pts_math)), 1e-4))
+        vis_scale = min(1.0, 2.8 / max_abs) if max_abs > 3.4 else 1.0
+        extra_diag.update({
+            "is_physical_simulation": True,
+            "solver": solver_name,
+            "initial_position": pos0,
+        })
+
+    elif regime == "geodesic":
+        # Integración real RK4 de la geodésica ecuatorial de Schwarzschild (G = c = 1):
+        #   nula (fotón):   d²u/dφ² + u = 3 M u²
+        #   temporal (masa): d²u/dφ² + u = M / L² + 3 M u²
+        M = max(0.05, float(params.get("M", obj.get("M", 1.0))))
+        b = max(0.5, float(params.get("b", obj.get("b", 5.6 * M))))
+        geo_type = str(obj.get("geodesic_type") or "null").lower()
+        r_start = max(4.0 * M, float(obj.get("r_start", 16.0 * M)))
+        L_ang = max(0.5, float(params.get("L", obj.get("L", 4.2 * M))))
+        u0 = 1.0 / r_start
+        du_sq = max(1e-9, 1.0 / (b * b) - u0 * u0 * (1.0 - 2.0 * M * u0))
+        du0 = math.sqrt(du_sq)
+        dphi = 0.015
+        phi = 0.0
+        u_cur, du_cur = u0, du0
+        xs_g, ys_g, zs_g, phis_g = [], [], [], []
+        captured = False
+        r_min = r_start
+
+        def _acc_u(uv: float) -> float:
+            return (3.0 * M * uv * uv - uv) + (M / (L_ang * L_ang) if geo_type == "timelike" else 0.0)
+
+        for _ in range(1800):
+            if u_cur <= 1e-5 or phi > 4.0 * math.pi:
+                break
+            r_cur = 1.0 / u_cur
+            if r_cur < r_min:
+                r_min = r_cur
+            if r_cur <= 2.02 * M:
+                captured = True
+                break
+            if r_cur > r_start * 1.15 and len(xs_g) > 25:
+                break
+            xs_g.append(r_cur * math.cos(phi))
+            ys_g.append(r_cur * math.sin(phi))
+            zs_g.append(0.0)
+            phis_g.append(phi)
+            k1_u, k1_du = du_cur, _acc_u(u_cur)
+            k2_u, k2_du = du_cur + 0.5 * dphi * k1_du, _acc_u(u_cur + 0.5 * dphi * k1_u)
+            k3_u, k3_du = du_cur + 0.5 * dphi * k2_du, _acc_u(u_cur + 0.5 * dphi * k2_u)
+            k4_u, k4_du = du_cur + dphi * k3_du, _acc_u(u_cur + dphi * k3_u)
+            u_cur += (dphi / 6.0) * (k1_u + 2 * k2_u + 2 * k3_u + k4_u)
+            du_cur += (dphi / 6.0) * (k1_du + 2 * k2_du + 2 * k3_du + k4_du)
+            phi += dphi
+
+        if len(xs_g) < 4:
+            raise ValueError("La integración de la geodésica de Schwarzschild no produjo suficientes puntos válidos.")
+        pts_math = np.stack([np.array(xs_g), np.array(ys_g), np.array(zs_g)], axis=-1)
+        ts = np.linspace(0.0, float(phis_g[-1]) / max(0.05, speed), len(xs_g))
+        max_abs = float(max(np.max(np.abs(pts_math)), 1e-4))
+        vis_scale = min(1.0, 3.0 / max_abs) if max_abs > 3.2 else 1.0
+        extra_diag.update({
+            "is_physical_simulation": True,
+            "solver": "rk4_schwarzschild_geodesic",
+            "geodesic_type": geo_type,
+            "M": round(M, 4),
+            "b": round(b, 4),
+            "event_horizon_rs": round(2.0 * M, 4),
+            "photon_sphere_rph": round(3.0 * M, 4),
+            "r_min": round(r_min, 5),
+            "captured_by_horizon": captured,
+            "deflection_rad": round(max(0.0, float(phis_g[-1]) - math.pi), 5) if not captured else None,
+            "assumptions": "Métrica de Schwarzschild estática y esféricamente simétrica en plano ecuatorial θ = π/2 (G = c = 1).",
+        })
+
+    else:
+        # prescribed_parametric
+        x_e = str(obj.get("x_expr") or "2.0*cos(t)")
+        y_e = str(obj.get("y_expr") or "2.0*sin(t)")
+        z_e = str(obj.get("z_expr") or "0.4*sin(2*t)")
+        t_dom = obj.get("t_range") or [0.0, 2.0 * math.pi]
+        ts_raw = np.linspace(float(t_dom[0]), float(t_dom[1]), samples)
+        ts = ts_raw / max(0.05, speed)
+        allowed = {"t", *params.keys()}
+        fx = compile_safe_numpy_expr(x_e, allowed)
+        fy = compile_safe_numpy_expr(y_e, allowed)
+        fz = compile_safe_numpy_expr(z_e, allowed)
+        X = np.broadcast_to(fx(t=ts_raw, **params), ts_raw.shape).astype(np.float64)
+        Y = np.broadcast_to(fy(t=ts_raw, **params), ts_raw.shape).astype(np.float64)
+        Z = np.broadcast_to(fz(t=ts_raw, **params), ts_raw.shape).astype(np.float64)
+        pts_math = np.stack([X, Y, Z], axis=-1)
+        if parent_meta:
+            vis_scale = float(next(iter(parent_meta.values())).get("vis_scale", 1.0))
+        else:
+            max_abs = float(max(np.max(np.abs(pts_math)), 1e-4))
+            vis_scale = min(1.0, 2.8 / max_abs) if max_abs > 3.4 else 1.0
+        extra_diag.update({
+            "is_physical_simulation": False,
+            "epistemic_note": "Movimiento paramétrico prescrito r(t) (cinemática programada; no es integración dinámica de fuerzas).",
+        })
+
+    if not bool(np.all(np.isfinite(pts_math))):
+        raise ValueError(f"La trayectoria de '{oid}' produjo valores no finitos (NaN/Inf).")
+
+    # Velocidad instantánea y energía cinética numérica si no fue calculada por force_field
+    if "max_speed" not in extra_diag and len(pts_math) >= 2:
+        dt_arr = np.maximum(1e-6, np.diff(ts))
+        dr = np.linalg.norm(np.diff(pts_math, axis=0), axis=1)
+        sp_arr = dr / dt_arr
+        extra_diag["max_speed"] = round(float(np.max(sp_arr)), 5)
+        extra_diag["mean_speed"] = round(float(np.mean(sp_arr)), 5)
+        extra_diag["kinetic_energy_mean"] = round(float(0.5 * mass * np.mean(sp_arr ** 2)), 5)
+    extra_diag["samples"] = int(len(pts_math))
+    extra_diag["finite_ok"] = True
+
+    # Mapear coordenadas matemáticas (x, y, z) -> Three.js (x, z, y) respetando escala de superficie padre
+    cx_off, cy_off = offset_xy
+    zs = z_scale_override if z_scale_override is not None else vis_scale
+    tx = (pts_math[:, 0] - cx_off) * vis_scale
+    ty = pts_math[:, 2] * zs
+    tz = (pts_math[:, 1] - cy_off) * vis_scale
+    verts = np.stack([tx, ty, tz], axis=-1).reshape(-1)
+
+    geoms: list[dict[str, Any]] = [{
+        "id": f"{oid}_trajectory",
+        "kind": "line",
+        "name": f"Trayectoria · {name}",
+        "vertices": np.round(verts, 4).tolist(),
+        "color": traj_color,
+        "line_width": 2.6,
+        "metadata": {"motion_regime": regime, "parent_object_id": extra_diag.get("parent_object_id"), "samples": len(pts_math)},
+    }]
+
+    if emit_particle:
+        n_frames = min(len(pts_math), 180)
+        f_idx = np.linspace(0, len(pts_math) - 1, n_frames).astype(int)
+        frames = [
+            {
+                "t": round(float(ts[k]), 4),
+                "positions": [[round(float(tx[k]), 4), round(float(ty[k]), 4), round(float(tz[k]), 4)]],
+            }
+            for k in f_idx
+        ]
+        geoms.append({
+            "id": f"{oid}_particle",
+            "kind": "particles",
+            "name": name,
+            "bodies": [{
+                "name": name,
+                "mass": round(mass, 4),
+                "color": color,
+                "radius": round(radius, 3),
+                "motion_regime": regime,
+            }],
+            "frames": frames,
+            "metadata": {"motion_regime": regime, "speed": round(speed, 4), "parent_object_id": extra_diag.get("parent_object_id")},
+        })
+
+    return geoms, extra_diag
+
+
 def compile_scientific_scene(spec: dict[str, Any], *, resolution: str = "standard") -> dict[str, Any]:
     """Valida, ejecuta numéricamente y compila un `ScientificSceneSpec` al formato `seraph.sci3d.v1`."""
     t_start = time.perf_counter()
@@ -1542,18 +1946,28 @@ def compile_scientific_scene(spec: dict[str, Any], *, resolution: str = "standar
 
     geometries: list[dict[str, Any]] = []
     diagnostics_list: list[dict[str, Any]] = []
+    parent_meta: dict[str, dict[str, Any]] = {}
+    deferred_particles: list[tuple[int, dict[str, Any]]] = []
     max_frames = 0
     t_min, t_max = 0.0, 0.0
 
     for idx, obj in enumerate(objects):
         otype = str(obj.get("type") or obj.get("kind") or "explicit_surface").lower()
         obj_copy = dict(obj)
+        if not obj_copy.get("id"):
+            obj_copy["id"] = f"{otype}_{idx}"
         for passthrough in (
             "show_gradient", "gradient_point", "show_tangent_plane", "tangent_point",
             "show_normals", "normal_point", "show_level_curves", "show_field_lines", "cross_section",
         ):
             if spec.get(passthrough) is not None and passthrough not in obj_copy:
                 obj_copy[passthrough] = spec[passthrough]
+
+        if otype in {"particle_motion", "particle", "trajectory"}:
+            if otype == "trajectory" and "emit_particle" not in obj_copy:
+                obj_copy["emit_particle"] = False
+            deferred_particles.append((idx, obj_copy))
+            continue
 
         if otype == "explicit_surface":
             gs, d = _build_explicit_surface_geom(obj_copy, param_vals, resolution=resolution)
@@ -1569,13 +1983,33 @@ def compile_scientific_scene(spec: dict[str, Any], *, resolution: str = "standar
             gs, d = _build_nbody_3d_geom(obj_copy, param_vals, resolution=resolution)
         elif otype == "lorenz_3d":
             gs, d = _build_lorenz_3d_geom(obj_copy, param_vals)
-        elif otype in {"mesh", "line", "points", "vectors"}:
+        elif otype in {"mesh", "line", "line_segments", "points", "vectors", "particles"}:
             # Geometría ya evaluada (p. ej. desde sandbox Python aislado o CAD worker)
             gs = [obj_copy]
             d = {"kind": otype, "finite_ok": True, "vertex_count": len(obj_copy.get("vertices") or []) // 3}
         else:
             raise ValueError(f"Tipo de primitiva científica no soportado: '{otype}'")
 
+        parent_meta[str(obj_copy["id"])] = {
+            "obj": obj_copy,
+            "vis_scale": float(d.get("vis_scale", 1.0)),
+            "z_scale": float(d.get("z_scale", d.get("vis_scale", 1.0))),
+            "cx": float(d.get("cx", 0.0)),
+            "cy": float(d.get("cy", 0.0)),
+        }
+
+        for g in gs:
+            if isinstance(g.get("frames"), list) and len(g["frames"]) > max_frames:
+                max_frames = len(g["frames"])
+                t_min = float(g["frames"][0].get("t", 0.0))
+                t_max = float(g["frames"][-1].get("t", 1.0))
+        geometries.extend(gs)
+        diagnostics_list.append(d)
+
+    # Compilar partículas y trayectorias dependientes DESPUÉS de las superficies padre
+    # para que hereden la escala exacta y se recalculen automáticamente al modificar parámetros de geometría.
+    for _idx, pobj in deferred_particles:
+        gs, d = _build_particle_motion_geom(pobj, param_vals, parent_meta=parent_meta, resolution=resolution)
         for g in gs:
             if isinstance(g.get("frames"), list) and len(g["frames"]) > max_frames:
                 max_frames = len(g["frames"])
@@ -1635,6 +2069,13 @@ def compile_scientific_scene(spec: dict[str, Any], *, resolution: str = "standar
         if promo in d0:
             top_diag[promo] = d0[promo]
 
+    rep_mode = str(spec.get("representation_mode") or "solid").lower().strip()
+    if rep_mode not in VALID_REPRESENTATION_MODES:
+        rep_mode = "solid"
+    p_speed = max(0.15, float(param_vals.get("particle_speed", param_vals.get("speed", 1.0))))
+    base_dur = max(4.0, min(14.0, max_frames / 30.0 * 1.5)) if max_frames > 1 else 0.0
+    eff_dur = round(max(1.2, min(20.0, base_dur / p_speed)), 2) if base_dur > 0 else 0.0
+
     return {
         "schema_version": SCHEMA_VERSION,
         "scene_id": scene_id,
@@ -1642,6 +2083,8 @@ def compile_scientific_scene(spec: dict[str, Any], *, resolution: str = "standar
         "title": title,
         "description": str(spec.get("description") or ""),
         "representation_type": primary_type,
+        "representation_mode": rep_mode,
+        "camera_state": copy.deepcopy(spec.get("camera_state")) if isinstance(spec.get("camera_state"), dict) else None,
         "classification": str(spec.get("classification") or classification),
         "epistemic_status": epistemic_status,
         "compatible_tools": compatible_tools,
@@ -1665,7 +2108,7 @@ def compile_scientific_scene(spec: dict[str, Any], *, resolution: str = "standar
             "t_min": round(t_min, 4),
             "t_max": round(t_max, 4),
             "frame_count": max_frames,
-            "duration_s": round(max(4.0, min(14.0, max_frames / 30.0 * 1.5)), 2) if max_frames > 1 else 0.0,
+            "duration_s": eff_dur,
         },
         "diagnostics": top_diag,
         "spec": copy.deepcopy(spec),
@@ -1945,13 +2388,18 @@ def build_scene_from_prompt(prompt: str) -> dict[str, Any]:
     if re.search(r"\b(mobius|moebius)\b", low):
         spec = {
             "title": "Cinta de Möbius (superficie paramétrica no orientable)",
+            "representation_type": "parametric_surface",
             "epistemic_status": "pure_math",
-            "equations": {"latex": r"\mathbf{r}(u,v)=\left((R + v\cos\frac{u}{2})\cos u,\;(R + v\cos\frac{u}{2})\sin u,\;v\sin\frac{u}{2}\right)"},
-            "parameters": {"R": {"value": 2.0, "min": 1.0, "max": 4.0, "step": 0.1, "label": "Radio R"}},
+            "symbol_registry": {"R": "el radio R", "w": "el ancho w"},
+            "equations": {"latex": r"\mathbf{r}(u,v)=\left((R + w v\cos\frac{u}{2})\cos u,\;(R + w v\cos\frac{u}{2})\sin u,\;w v\sin\frac{u}{2}\right)"},
+            "parameters": {
+                "R": {"value": 2.0, "min": 1.0, "max": 4.0, "step": 0.1, "label": "Radio R"},
+                "w": {"value": 1.4, "min": 0.3, "max": 4.0, "step": 0.1, "label": "Ancho w"},
+            },
             "objects": [{
                 "id": "mobius_0", "type": "parametric_surface",
-                "x_expr": "(R + v*cos(u/2))*cos(u)", "y_expr": "(R + v*cos(u/2))*sin(u)", "z_expr": "v*sin(u/2)",
-                "u_range": [0.0, 2.0 * math.pi], "v_range": [-0.7, 0.7],
+                "x_expr": "(R + w*v*cos(u/2))*cos(u)", "y_expr": "(R + w*v*cos(u/2))*sin(u)", "z_expr": "w*v*sin(u/2)",
+                "u_range": [0.0, 2.0 * math.pi], "v_range": [-0.5, 0.5],
             }],
         }
         return compile_scientific_scene(spec)
@@ -2237,18 +2685,334 @@ def _legacy_fallback_removed_marker():
 
 @dataclass
 class ScientificSceneSessionStore:
-    """Mantiene la escena 3D dinámica activa con pila de historial para mutaciones incrementales."""
+    """Almacén unificado y versionado para edición incremental de escenas científicas 3D (Secciones 7, 8 y 9).
+
+    Soporta las 15 operaciones obligatorias:
+      create_scene, get_active_scene, inspect_scene, update_scene, add_object, modify_object,
+      remove_object, add_particle, add_trajectory, update_parameter, change_representation,
+      set_camera, set_simulation_time, undo y redo.
+    """
 
     active_payload: dict[str, Any] | None = None
     history: list[dict[str, Any]] = field(default_factory=list)
+    redo_stack: list[dict[str, Any]] = field(default_factory=list)
+    camera_state: dict[str, Any] | None = None
+    sim_time: float = 0.0
+    sim_playing: bool = True
+
+    def _push_history(self) -> None:
+        if self.active_payload is not None:
+            self.history.append(copy.deepcopy(self.active_payload))
+            if len(self.history) > 25:
+                self.history.pop(0)
+        self.redo_stack.clear()
+
+    def _next_spec_base(self) -> dict[str, Any]:
+        if not self.active_payload or not isinstance(self.active_payload.get("spec"), dict):
+            raise ValueError("No hay una escena científica dinámica activa para modificar.")
+        next_spec = copy.deepcopy(self.active_payload["spec"])
+        next_spec["scene_id"] = self.active_payload["scene_id"]
+        next_spec["revision"] = int(self.active_payload.get("revision") or 1) + 1
+        if self.active_payload.get("representation_mode"):
+            next_spec["representation_mode"] = self.active_payload["representation_mode"]
+        if self.camera_state:
+            next_spec["camera_state"] = copy.deepcopy(self.camera_state)
+        return next_spec
+
+    def _compile_or_preserve_runtime(self, next_spec: dict[str, Any], *, resolution: str = "standard") -> dict[str, Any]:
+        """Compila `next_spec` o preserva geometrías precomputadas si provienen de runtime Python."""
+        objs = next_spec.get("objects") or []
+        if objs:
+            compiled = compile_scientific_scene(next_spec, resolution=resolution)
+            if self.active_payload and isinstance(self.active_payload.get("runtime_meta"), dict):
+                compiled["runtime_meta"] = copy.deepcopy(self.active_payload["runtime_meta"])
+            return compiled
+        # Escena puramente de runtime sin `spec.objects`: actualizar metadatos conservando geometrías
+        updated = copy.deepcopy(self.active_payload)
+        updated["revision"] = int(next_spec.get("revision") or (int(updated.get("revision") or 1) + 1))
+        if next_spec.get("title"):
+            updated["title"] = str(next_spec["title"])
+        if next_spec.get("representation_mode"):
+            updated["representation_mode"] = str(next_spec["representation_mode"])
+        if next_spec.get("camera_state"):
+            updated["camera_state"] = copy.deepcopy(next_spec["camera_state"])
+        updated["spec"] = next_spec
+        return updated
 
     def set_scene(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if self.active_payload is not None:
-            self.history.append(copy.deepcopy(self.active_payload["spec"]))
-            if len(self.history) > 15:
-                self.history.pop(0)
+        self._push_history()
+        if self.camera_state and not payload.get("camera_state"):
+            payload = dict(payload, camera_state=copy.deepcopy(self.camera_state))
         self.active_payload = payload
         return payload
+
+    # --- 1. create_scene ---
+    def create_scene(self, spec_or_payload: dict[str, Any], *, resolution: str = "standard") -> dict[str, Any]:
+        if isinstance(spec_or_payload, dict) and spec_or_payload.get("schema_version") == SCHEMA_VERSION and spec_or_payload.get("geometries"):
+            return self.set_scene(spec_or_payload)
+        compiled = compile_scientific_scene(spec_or_payload, resolution=resolution)
+        return self.set_scene(compiled)
+
+    # --- 2. get_active_scene ---
+    def get_active_scene(self) -> dict[str, Any] | None:
+        return self.active_payload
+
+    # --- 3. inspect_scene ---
+    def inspect_scene(self) -> dict[str, Any]:
+        if self.active_payload is None:
+            return {
+                "active": False,
+                "scene_id": None,
+                "revision": 0,
+                "history_depth": len(self.history),
+                "redo_depth": len(self.redo_stack),
+            }
+        p = self.active_payload
+        spec = p.get("spec") or {}
+        spec_objs = spec.get("objects") or []
+        geom_summary = [
+            {
+                "id": g.get("id"),
+                "kind": g.get("kind"),
+                "name": g.get("name"),
+                "vertex_count": len(g.get("vertices") or []) // 3,
+                "frame_count": len(g.get("frames") or []),
+                "metadata": g.get("metadata") or {},
+            }
+            for g in (p.get("geometries") or [])
+        ]
+        return {
+            "active": True,
+            "scene_id": p.get("scene_id"),
+            "revision": int(p.get("revision") or 1),
+            "title": p.get("title"),
+            "description": p.get("description") or "",
+            "representation_type": p.get("representation_type"),
+            "representation_mode": p.get("representation_mode") or "solid",
+            "classification": p.get("classification"),
+            "epistemic_status": p.get("epistemic_status"),
+            "parameters": p.get("parameters") or {},
+            "objects": [
+                {
+                    "id": o.get("id"),
+                    "type": o.get("type") or o.get("kind"),
+                    "name": o.get("name"),
+                    "motion_regime": o.get("motion_regime"),
+                    "parent_object_id": o.get("parent_object_id"),
+                }
+                for o in spec_objs
+            ],
+            "geometries": geom_summary,
+            "equations": p.get("equations") or {},
+            "diagnostics": p.get("diagnostics") or {},
+            "compatible_tools": p.get("compatible_tools") or [],
+            "timeline": p.get("timeline") or {},
+            "camera_state": self.camera_state or p.get("camera_state"),
+            "sim_time": self.sim_time,
+            "sim_playing": self.sim_playing,
+            "has_runtime_code": bool((p.get("runtime_meta") or {}).get("code") or spec.get("runtime_code")),
+            "history_depth": len(self.history),
+            "redo_depth": len(self.redo_stack),
+        }
+
+    # --- 4. update_scene ---
+    def update_scene(self, patch: dict[str, Any], *, resolution: str = "standard") -> dict[str, Any]:
+        if not isinstance(patch, dict):
+            raise ValueError("`patch` debe ser un diccionario.")
+        return self.mutate(
+            param_updates=patch.get("parameters") or patch.get("param_updates"),
+            show_gradient=patch.get("show_gradient"),
+            gradient_point=patch.get("gradient_point"),
+            show_tangent_plane=patch.get("show_tangent_plane"),
+            tangent_point=patch.get("tangent_point"),
+            show_normals=patch.get("show_normals"),
+            show_level_curves=patch.get("show_level_curves"),
+            show_field_lines=patch.get("show_field_lines"),
+            cross_section=patch.get("cross_section"),
+            representation_mode=patch.get("representation_mode"),
+            title=patch.get("title"),
+            description=patch.get("description"),
+            resolution=resolution,
+        )
+
+    # --- 5. add_object ---
+    def add_object(self, obj_spec: dict[str, Any], *, extra_params: dict[str, Any] | None = None, resolution: str = "standard") -> dict[str, Any]:
+        if not isinstance(obj_spec, dict) or not (obj_spec.get("type") or obj_spec.get("kind")):
+            raise ValueError("Se requiere un objeto con `type` o `kind` válido.")
+        new_obj = copy.deepcopy(obj_spec)
+        if self.active_payload is None:
+            if not new_obj.get("id"):
+                new_obj["id"] = f"{new_obj.get('type') or new_obj.get('kind')}_0"
+            spec = {
+                "title": str(new_obj.get("name") or "Escena científica 3D"),
+                "epistemic_status": "pure_math",
+                "parameters": copy.deepcopy(extra_params or {}),
+                "objects": [new_obj],
+            }
+            return self.create_scene(spec, resolution=resolution)
+
+        next_spec = self._next_spec_base()
+        objs = list(next_spec.get("objects") or [])
+        # Si la escena activa provenía de código runtime sin `spec.objects`, conservar sus geometrías existentes como objetos
+        if not objs and self.active_payload.get("geometries"):
+            for gi, g in enumerate(self.active_payload["geometries"]):
+                gcopy = copy.deepcopy(g)
+                gcopy["type"] = gcopy.get("kind") or "mesh"
+                if not gcopy.get("id"):
+                    gcopy["id"] = f"runtime_geom_{gi}"
+                objs.append(gcopy)
+        existing_ids = {str(o.get("id") or "") for o in objs}
+        if not new_obj.get("id") or str(new_obj["id"]) in existing_ids:
+            base = str(new_obj.get("id") or new_obj.get("type") or "obj")
+            k = len(objs)
+            while f"{base}_{k}" in existing_ids:
+                k += 1
+            new_obj["id"] = f"{base}_{k}"
+        objs.append(new_obj)
+        next_spec["objects"] = objs
+        if isinstance(extra_params, dict):
+            params = dict(next_spec.get("parameters") or {})
+            for pk, pv in extra_params.items():
+                if pk not in params:
+                    params[pk] = pv
+            next_spec["parameters"] = params
+        compiled = self._compile_or_preserve_runtime(next_spec, resolution=resolution)
+        return self.set_scene(compiled)
+
+    # --- 6. modify_object ---
+    def modify_object(self, object_id: str, patch: dict[str, Any], *, resolution: str = "standard") -> dict[str, Any]:
+        oid = str(object_id or "").strip()
+        if not oid or not isinstance(patch, dict):
+            raise ValueError("Se requiere `object_id` y `patch` válido para modificar un objeto.")
+        next_spec = self._next_spec_base()
+        objs = list(next_spec.get("objects") or [])
+        found = False
+        for i, o in enumerate(objs):
+            if str(o.get("id") or "") == oid:
+                merged = dict(o)
+                for k, v in patch.items():
+                    if k != "id":
+                        merged[k] = copy.deepcopy(v)
+                objs[i] = merged
+                found = True
+                break
+        if not found:
+            raise ValueError(f"No se encontró el objeto '{oid}' en la escena activa.")
+        next_spec["objects"] = objs
+        compiled = self._compile_or_preserve_runtime(next_spec, resolution=resolution)
+        return self.set_scene(compiled)
+
+    # --- 7. remove_object ---
+    def remove_object(self, object_id: str, *, remove_dependents: bool = True, resolution: str = "standard") -> dict[str, Any]:
+        oid = str(object_id or "").strip()
+        next_spec = self._next_spec_base()
+        orig_objs = list(next_spec.get("objects") or [])
+        kept = [
+            o for o in orig_objs
+            if str(o.get("id") or "") != oid
+            and not (remove_dependents and str(o.get("parent_object_id") or "") == oid)
+        ]
+        if len(kept) == len(orig_objs):
+            raise ValueError(f"No se encontró el objeto '{oid}' en la escena activa.")
+        if not kept:
+            raise ValueError("No se puede dejar la escena vacía sin al menos un objeto.")
+        next_spec["objects"] = kept
+        compiled = self._compile_or_preserve_runtime(next_spec, resolution=resolution)
+        return self.set_scene(compiled)
+
+    # --- 8. add_particle ---
+    def add_particle(self, particle_spec: dict[str, Any], *, resolution: str = "standard") -> dict[str, Any]:
+        ps = copy.deepcopy(particle_spec or {})
+        ps["type"] = "particle_motion"
+        ps["emit_particle"] = True
+        regime = str(ps.get("motion_regime") or "").lower().strip()
+        if not regime:
+            # Inferir régimen si hay superficie activa y no se dieron fuerzas/EDO/geodésica
+            if ps.get("force_expr"):
+                regime = "force_field"
+            elif ps.get("ode_expr"):
+                regime = "ode_integration"
+            elif ps.get("geodesic_type") or ps.get("b") is not None:
+                regime = "geodesic"
+            elif self.active_payload and any(
+                (o.get("type") in {"parametric_surface", "explicit_surface"})
+                for o in ((self.active_payload.get("spec") or {}).get("objects") or [])
+            ) and not ps.get("x_expr"):
+                regime = "surface_constrained"
+            else:
+                regime = "prescribed_parametric"
+        ps["motion_regime"] = regime
+        if regime == "surface_constrained" and not ps.get("parent_object_id") and self.active_payload:
+            for o in (self.active_payload.get("spec") or {}).get("objects") or []:
+                if o.get("type") in {"parametric_surface", "explicit_surface"}:
+                    ps["parent_object_id"] = o.get("id")
+                    break
+        speed_val = float(ps.get("speed", 1.0))
+        extra_params = {
+            "particle_speed": {
+                "value": speed_val,
+                "min": 0.15,
+                "max": max(5.0, round(speed_val * 3.0, 2)),
+                "step": 0.1,
+                "label": "Velocidad partícula",
+            }
+        }
+        return self.add_object(ps, extra_params=extra_params, resolution=resolution)
+
+    # --- 9. add_trajectory ---
+    def add_trajectory(self, trajectory_spec: dict[str, Any], *, resolution: str = "standard") -> dict[str, Any]:
+        ts = copy.deepcopy(trajectory_spec or {})
+        if ts.get("motion_regime") or ts.get("parent_object_id") or ts.get("force_expr") or ts.get("ode_expr") or ts.get("geodesic_type"):
+            ts["type"] = "particle_motion"
+            ts.setdefault("emit_particle", bool(ts.get("with_particle", False)))
+        else:
+            ts.setdefault("type", "parametric_curve")
+        return self.add_object(ts, resolution=resolution)
+
+    # --- 10. update_parameter ---
+    def update_parameter(self, param_updates: dict[str, float], *, resolution: str = "standard") -> dict[str, Any]:
+        return self.mutate(param_updates=param_updates, resolution=resolution)
+
+    # --- 11. change_representation ---
+    def change_representation(self, mode: str) -> dict[str, Any]:
+        m = str(mode or "solid").lower().strip()
+        aliases = {"solido": "solid", "sólido": "solid", "malla": "wireframe", "alambre": "wireframe", "puntos": "points", "lineas": "lines", "líneas": "lines", "transparente": "transparent", "cristal": "transparent"}
+        m = aliases.get(m, m)
+        if m not in VALID_REPRESENTATION_MODES:
+            raise ValueError(f"Modo de representación no válido: '{mode}'. Usa solid, wireframe, points, lines o transparent.")
+        if self.active_payload is None:
+            raise ValueError("No hay una escena 3D activa.")
+        self._push_history()
+        updated = copy.deepcopy(self.active_payload)
+        updated["representation_mode"] = m
+        updated["revision"] = int(updated.get("revision") or 1) + 1
+        if isinstance(updated.get("spec"), dict):
+            updated["spec"]["representation_mode"] = m
+            updated["spec"]["revision"] = updated["revision"]
+        self.active_payload = updated
+        return updated
+
+    # --- 12. set_camera ---
+    def set_camera(self, camera_state: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(camera_state, dict):
+            raise ValueError("`camera_state` debe ser un diccionario.")
+        merged = dict(self.camera_state or {})
+        for k in ("position", "target", "quaternion"):
+            if isinstance(camera_state.get(k), (list, tuple)):
+                merged[k] = [float(v) for v in camera_state[k]]
+        self.camera_state = merged
+        if self.active_payload is not None:
+            self.active_payload["camera_state"] = copy.deepcopy(merged)
+            if isinstance(self.active_payload.get("spec"), dict):
+                self.active_payload["spec"]["camera_state"] = copy.deepcopy(merged)
+        return copy.deepcopy(merged)
+
+    # --- 13. set_simulation_time ---
+    def set_simulation_time(self, t: float, *, playing: bool | None = None) -> dict[str, Any]:
+        self.sim_time = float(t)
+        if playing is not None:
+            self.sim_playing = bool(playing)
+        return {"t": self.sim_time, "playing": self.sim_playing, "scene_id": (self.active_payload or {}).get("scene_id")}
 
     def mutate(
         self,
@@ -2262,25 +3026,24 @@ class ScientificSceneSessionStore:
         show_level_curves: bool | None = None,
         show_field_lines: bool | None = None,
         cross_section: dict[str, Any] | None = None,
+        representation_mode: str | None = None,
+        title: str | None = None,
+        description: str | None = None,
         resolution: str = "standard",
     ) -> dict[str, Any]:
         if not self.active_payload or not isinstance(self.active_payload.get("spec"), dict):
             raise ValueError("No hay una escena científica dinámica activa para modificar.")
-        prev_spec = copy.deepcopy(self.active_payload["spec"])
-        self.history.append(prev_spec)
-        if len(self.history) > 15:
-            self.history.pop(0)
-
-        next_spec = copy.deepcopy(prev_spec)
-        next_spec["scene_id"] = self.active_payload["scene_id"]
-        next_spec["revision"] = int(self.active_payload.get("revision") or 1) + 1
+        next_spec = self._next_spec_base()
         params = dict(next_spec.get("parameters") or {})
         if param_updates:
             for k, val in param_updates.items():
+                fval = float(val)
                 if k in params and isinstance(params[k], dict):
-                    params[k] = {**params[k], "value": float(val)}
+                    pmin = min(float(params[k].get("min", fval - 2.0)), fval)
+                    pmax = max(float(params[k].get("max", fval + 2.0)), fval)
+                    params[k] = {**params[k], "value": fval, "min": pmin, "max": pmax}
                 else:
-                    params[k] = {"value": float(val), "min": float(val) - 3.0, "max": float(val) + 3.0, "step": 0.05, "label": k}
+                    params[k] = {"value": fval, "min": round(fval - max(2.0, abs(fval)), 2), "max": round(fval + max(2.0, abs(fval)), 2), "step": 0.05, "label": k}
             next_spec["parameters"] = params
         if show_gradient is not None:
             next_spec["show_gradient"] = bool(show_gradient)
@@ -2305,14 +3068,44 @@ class ScientificSceneSessionStore:
                 "axis": str(cross_section.get("axis") or "y"),
                 "value": float(cross_section.get("value") or 0.0),
             }
-        compiled = compile_scientific_scene(next_spec, resolution=resolution)
-        self.active_payload = compiled
-        return compiled
+        if representation_mode is not None:
+            m = str(representation_mode).lower().strip()
+            if m in VALID_REPRESENTATION_MODES:
+                next_spec["representation_mode"] = m
+        if title is not None:
+            next_spec["title"] = str(title)
+        if description is not None:
+            next_spec["description"] = str(description)
 
+        compiled = self._compile_or_preserve_runtime(next_spec, resolution=resolution)
+        return self.set_scene(compiled)
+
+    # --- 14. undo ---
     def undo(self) -> dict[str, Any]:
         if not self.history:
             raise ValueError("No hay un estado previo registrado para restaurar.")
-        prev_spec = self.history.pop()
-        compiled = compile_scientific_scene(prev_spec, resolution="standard")
-        self.active_payload = compiled
-        return compiled
+        if self.active_payload is not None:
+            self.redo_stack.append(copy.deepcopy(self.active_payload))
+            if len(self.redo_stack) > 25:
+                self.redo_stack.pop(0)
+        prev = self.history.pop()
+        if isinstance(prev, dict) and prev.get("schema_version") == SCHEMA_VERSION and prev.get("geometries"):
+            self.active_payload = prev
+        else:
+            self.active_payload = compile_scientific_scene(prev, resolution="standard")
+        return self.active_payload
+
+    # --- 15. redo ---
+    def redo(self) -> dict[str, Any]:
+        if not self.redo_stack:
+            raise ValueError("No hay un estado posterior registrado para rehacer.")
+        if self.active_payload is not None:
+            self.history.append(copy.deepcopy(self.active_payload))
+            if len(self.history) > 25:
+                self.history.pop(0)
+        nxt = self.redo_stack.pop()
+        if isinstance(nxt, dict) and nxt.get("schema_version") == SCHEMA_VERSION and nxt.get("geometries"):
+            self.active_payload = nxt
+        else:
+            self.active_payload = compile_scientific_scene(nxt, resolution="standard")
+        return self.active_payload

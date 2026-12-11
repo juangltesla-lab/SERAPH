@@ -1612,7 +1612,10 @@ def get_sci3d_state_endpoint(request: Request):
     return {
         "ok": True,
         "active": store.active_payload if store else None,
+        "scene": store.active_payload if store else None,
+        "inspect": store.inspect_scene() if store else {"active": False},
         "history_depth": len(store.history) if store else 0,
+        "redo_depth": len(store.redo_stack) if store else 0,
     }
 
 
@@ -1663,6 +1666,7 @@ async def mutate_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
             show_level_curves=body.get("show_level_curves"),
             show_field_lines=body.get("show_field_lines"),
             cross_section=body.get("cross_section"),
+            representation_mode=body.get("representation_mode"),
             resolution=str(body.get("resolution") or "standard"),
         )
         return {"ok": True, "scene": payload}
@@ -1680,6 +1684,78 @@ def undo_sci3d_scene_endpoint(request: Request):
         return {"ok": True, "scene": payload}
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
+
+
+@app.post("/api/sci3d/redo")
+def redo_sci3d_scene_endpoint(request: Request):
+    store = getattr(request.app.state, "sci3d_store", None)
+    if store is None:
+        raise HTTPException(404, "No hay historial 3D disponible.")
+    try:
+        payload = store.redo()
+        return {"ok": True, "scene": payload}
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.post("/api/sci3d/edit")
+async def edit_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
+    """Endpoint unificado de edición incremental (paridad total manual / texto / voz)."""
+    store = getattr(request.app.state, "sci3d_store", None)
+    if store is None:
+        store = request.app.state.sci3d_store = ScientificSceneSessionStore()
+    op = str((body or {}).get("op") or "").strip().lower()
+    args = (body or {}).get("args") if isinstance((body or {}).get("args"), dict) else (body or {})
+    try:
+        if op == "inspect_scene":
+            return {"ok": True, "inspect": store.inspect_scene()}
+        if op == "get_active_scene":
+            return {"ok": True, "scene": store.get_active_scene()}
+        if op == "create_scene":
+            from .cognitive.scientific_scene import build_scene_from_prompt_async
+            if isinstance(args.get("specification"), dict):
+                payload = await asyncio.to_thread(store.create_scene, args["specification"])
+            else:
+                payload = await build_scene_from_prompt_async(str(args.get("prompt") or ""))
+                store.set_scene(payload)
+            return {"ok": True, "scene": payload}
+        if op == "update_scene":
+            return {"ok": True, "scene": await asyncio.to_thread(store.update_scene, args.get("patch") or args)}
+        if op == "add_object":
+            return {"ok": True, "scene": await asyncio.to_thread(store.add_object, args.get("specification") or args.get("object") or args)}
+        if op == "modify_object":
+            return {"ok": True, "scene": await asyncio.to_thread(store.modify_object, str(args.get("object_id") or ""), args.get("patch") or {})}
+        if op == "remove_object":
+            return {"ok": True, "scene": await asyncio.to_thread(store.remove_object, str(args.get("object_id") or ""))}
+        if op == "add_particle":
+            return {"ok": True, "scene": await asyncio.to_thread(store.add_particle, args.get("particle") or args)}
+        if op == "add_trajectory":
+            return {"ok": True, "scene": await asyncio.to_thread(store.add_trajectory, args.get("trajectory") or args)}
+        if op == "update_parameter":
+            updates = args.get("parameters") if isinstance(args.get("parameters"), dict) else {str(args.get("name")): float(args.get("value"))}
+            has_rt = bool(
+                store.active_payload
+                and ((store.active_payload.get("runtime_meta") or {}).get("code") or (store.active_payload.get("spec") or {}).get("runtime_code"))
+            )
+            if has_rt:
+                from .cognitive.scientific_runtime import scientific_runtime
+                payload = await scientific_runtime.recompute_scene_with_params(store.active_payload, updates)
+                store.set_scene(payload)
+                return {"ok": True, "scene": payload}
+            return {"ok": True, "scene": await asyncio.to_thread(store.update_parameter, updates)}
+        if op == "change_representation":
+            return {"ok": True, "scene": await asyncio.to_thread(store.change_representation, str(args.get("mode") or "solid"))}
+        if op == "set_camera":
+            return {"ok": True, "camera": store.set_camera(args.get("camera") or args)}
+        if op == "set_simulation_time":
+            return {"ok": True, "time": store.set_simulation_time(float(args.get("t", 0.0)), playing=args.get("playing"))}
+        if op == "undo":
+            return {"ok": True, "scene": await asyncio.to_thread(store.undo)}
+        if op == "redo":
+            return {"ok": True, "scene": await asyncio.to_thread(store.redo)}
+        raise ValueError(f"Operación incremental desconocida: '{op}'")
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @app.get("/api/sci3d/backends")

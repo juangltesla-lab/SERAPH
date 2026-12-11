@@ -468,12 +468,12 @@ class FastCommandRouter:
             return {"action": "studio_or_card_step", "delta": -1, "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Anterior."}
         if re.fullmatch(r"(?:reinicia|reiniciar|empieza\s+de\s+nuevo|vuelve\s+al\s+inicio\s+de\s+la\s+animacion)(?:\s+(?:la\s+(?:animacion|escena|demostracion)))?", q):
             return {"action": "studio_restart", "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Reiniciado."}
-        if re.search(r"\b(?:reduce\s+la\s+velocidad|mas\s+lento|mas\s+despacio|baja\s+la\s+velocidad)\b", q):
-            return {"action": "math_studio_timeline", "command": "set_speed", "speed": 0.5, "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Velocidad a la mitad."}
-        if re.search(r"\b(?:aumenta\s+la\s+velocidad|mas\s+rapido|acelera\s+la\s+animacion)\b", q):
-            return {"action": "math_studio_timeline", "command": "set_speed", "speed": 1.5, "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Velocidad aumentada."}
+        if re.search(r"\b(?:reduce\s+(?:la|su)\s+velocidad|mas\s+lento|mas\s+despacio|baja\s+(?:la|su)\s+velocidad)\b", q):
+            return {"action": "adjust_speed", "factor": 0.55, "speed": 0.5, "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Velocidad reducida."}
+        if re.search(r"\b(?:aumenta\s+(?:la|su)\s+velocidad|mas\s+rapido|acelera\s+(?:la\s+animacion|la\s+particula)?)\b", q):
+            return {"action": "adjust_speed", "factor": 1.75, "speed": 1.5, "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Velocidad aumentada."}
         if re.search(r"\bvelocidad\s+normal\b", q):
-            return {"action": "math_studio_timeline", "command": "set_speed", "speed": 1.0, "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Velocidad normal."}
+            return {"action": "adjust_speed", "factor": 1.0, "speed": 1.0, "reset": True, "intent_class": "ACTION", "requires_ack": True, "reply": "" if silent_only else "Velocidad normal."}
 
         # C. Controles directos de cálculo (derivada, segunda derivada, tangente, secante, zoom, vista)
         if re.fullmatch(r"(?:activa|activar|muestra|mostrar|enciende|pon)\s+(?:la\s+)?(?:primera\s+)?derivada", q):
@@ -536,12 +536,61 @@ class FastCommandRouter:
                 "requires_ack": True,
                 "reply": "Salida holográfica independiente sincronizada.",
             }
-        if re.fullmatch(r"(?:vuelve|regresa|volver|regresar)\s+al\s+estado\s+anterior", q):
+        if re.fullmatch(r"(?:vuelve|regresa|volver|regresar)\s+al\s+estado\s+anterior|deshacer|deshaz(?:\s+el\s+ultimo\s+cambio)?", q):
             return {
                 "action": "sci3d_undo",
                 "intent_class": "ACTION",
                 "requires_ack": True,
                 "reply": "Estado anterior restaurado.",
+            }
+        if re.fullmatch(r"rehacer|rehaz(?:\s+el\s+ultimo\s+cambio)?", q):
+            return {
+                "action": "sci3d_redo",
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": "Cambio rehecho en la escena 3D.",
+            }
+        if re.search(r"\b(?:anade|agrega|pon|coloca)\s+(?:una\s+)?particula\b", q) and re.search(r"\b(?:recorra|sobre|superficie|cinta|mobius|toro|esfera|curva|trayectoria)\b", q):
+            m_v = re.search(r"\bv\s*=\s*([+-]?\d+(?:[.,]\d+)?)", q)
+            v_off = float(m_v.group(1).replace(",", ".")) if m_v else (0.25 if re.search(r"\b(?:borde|desplazada|fuera\s+del\s+centro|no\s+central)\b", q) else 0.0)
+            return {
+                "action": "sci3d_add_particle",
+                "v_offset": v_off,
+                "raw_text": text.strip(),
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": "Partícula añadida sobre la superficie sin reconstruir la escena.",
+            }
+        if re.search(r"\b(?:haz(?:la)?\s+(?:la\s+cinta\s+)?mas\s+ancha|ensancha\s+la\s+cinta|aumenta\s+el\s+ancho)\b", q):
+            return {
+                "action": "sci3d_adjust_width",
+                "delta_factor": 1.5,
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": "Ancho aumentado y trayectorias dependientes actualizadas.",
+            }
+        if re.search(r"\b(?:haz(?:la)?\s+(?:la\s+cinta\s+)?mas\s+(?:angosta|estrecha|delgada)|reduce\s+el\s+ancho)\b", q):
+            return {
+                "action": "sci3d_adjust_width",
+                "delta_factor": 0.65,
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": "Ancho reducido y trayectorias dependientes actualizadas.",
+            }
+        m_rep = re.search(
+            r"\b(?:cambia(?:lo|la)?\s+a|modo|vista|pon(?:lo|la)?\s+en|muestra(?:lo|la)?\s+(?:como|en))\s+"
+            r"(?:modo\s+)?(solido|malla|wireframe|alambre|puntos|lineas|transparente|cristal)\b",
+            q,
+        )
+        if m_rep:
+            rep_map = {"solido": "solid", "malla": "wireframe", "wireframe": "wireframe", "alambre": "wireframe", "puntos": "points", "lineas": "lines", "transparente": "transparent", "cristal": "transparent"}
+            rmode = rep_map.get(m_rep.group(1), "solid")
+            return {
+                "action": "sci3d_representation",
+                "mode": rmode,
+                "intent_class": "ACTION",
+                "requires_ack": True,
+                "reply": f"Representación visual cambiada a {m_rep.group(1)}.",
             }
         if re.search(r"\b(?:haz|muestra(?:me)?|activa|pon)\s+(?:una\s+)?secci[oó]n\s+transversal\b", q):
             axis = "x" if re.search(r"\ben\s+x\b|\beje\s+x\b", q) else "y"
