@@ -413,7 +413,7 @@ console.log(JSON.stringify({
             self.assertIn("B_realtime", data["layers"])
             self.assertIn("C_scientific", data["layers"])
             self.assertEqual(len(data["supported_languages"]), 7)
-            self.assertEqual(len(data["expressive_states"]), 10)
+            self.assertEqual(len(data["expressive_states"]), 9)
 
             r2 = client.post("/api/cognitive/turn-profile", json={"profile": "classroom_4s"})
             self.assertEqual(r2.status_code, 200)

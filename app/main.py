@@ -1633,7 +1633,31 @@ async def build_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
             prompt = str((body or {}).get("prompt") or "").strip()
             if not prompt:
                 raise ValueError("Se requiere `prompt` o `spec` para construir la escena 3D.")
-            payload = await build_scene_from_prompt_async(prompt, resolution=resolution)
+            # Paridad incremental directa en el cuadro manual: si ya hay escena activa y el usuario pide
+            # añadir partícula, ensanchar o acelerar, modificar la escena activa sin destruir su geometría.
+            low_p = prompt.lower()
+            if store.active_payload is not None and re.search(r"\b(?:a[nñ]ad\w*|agreg\w*|pon|coloc\w*)\s+(?:una\s+)?part[ií]cula\b", low_p):
+                v_off = 0.35 if re.search(r"\b(?:borde|desplazada|fuera\s+del\s+centro|no\s+central)\b", low_p) else 0.0
+                m_v = re.search(r"\bv\s*=\s*([+-]?\d+(?:[.,]\d+)?)", low_p)
+                if m_v:
+                    v_off = float(m_v.group(1).replace(",", "."))
+                payload = await asyncio.to_thread(
+                    store.add_particle,
+                    {"motion_regime": "surface_constrained", "v_offset": v_off, "speed": 1.0, "name": "Partícula sobre superficie"},
+                    resolution=resolution,
+                )
+                return {"ok": True, "scene": payload}
+            if store.active_payload is not None and re.search(r"\b(?:haz(?:la)?\s+(?:la\s+cinta\s+)?m[aá]s\s+ancha|ensancha|aumenta\s+el\s+ancho)\b", low_p):
+                params_cur = store.active_payload.get("parameters") or {}
+                w_key = next((k for k in ("w", "width", "ancho", "r") if k in params_cur), "w")
+                cur_w = float((params_cur.get(w_key) or {}).get("value", 1.4))
+                payload = await asyncio.to_thread(store.update_parameter, {w_key: round(min(4.5, cur_w * 1.5), 2)}, resolution=resolution)
+                return {"ok": True, "scene": payload}
+            payload = await build_scene_from_prompt_async(
+                prompt,
+                resolution=resolution,
+                existing_scene=store.active_payload,
+            )
         store.set_scene(payload)
         return {"ok": True, "scene": payload}
     except ValueError as exc:
