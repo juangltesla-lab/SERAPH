@@ -1463,17 +1463,15 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
       bottomBar.hidden = true;
       sidebarCollapsed = true;
       applyLayoutSplit();
-      if (onMountSim3D && !sim3DCtrl) {
+      if (onMountSim3D) {
         sim3DCtrl = onMountSim3D(sim3DSlot, {
           expr: state.expr,
           onSetRendererSuspended,
           viewId: "sim3d",
           onSwitchLabView: onSwitchSim3DToSim,
         });
-      } else if (sim3DCtrl) {
-        sim3DCtrl.setActive?.(true);
         const shared = studioStore.getSci3DState?.();
-        if (shared?.scene) {
+        if (shared?.scene && sim3DCtrl) {
           const cur = sim3DCtrl.getDynamicScene?.();
           if (!cur || cur.scene_id !== shared.scene.scene_id || (cur.revision || 0) !== (shared.scene.revision || 0)) {
             sim3DCtrl.loadDynamicScene?.(shared.scene, { preserveCamera: true });
@@ -1496,7 +1494,7 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
     wb.classList.remove("calc-mode-sim3d");
     topbar.hidden = false;
     if (sim3DCtrl) {
-      sim3DCtrl.setActive?.(false);
+      sim3DCtrl.detachFrom?.(sim3DSlot);
     }
     sim3DSlot.hidden = true;
     canvasWrap.hidden = false;
@@ -2824,7 +2822,12 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
     },
     destroy() {
       animator.destroy();
-      try { sim3DCtrl?.destroy?.(); } catch {}
+      // Preservar la instancia 3D compartida al cambiar de pestaña; solo desacoplar si aún reside en sim3DSlot
+      try {
+        sim3DCtrl?.detachFrom?.(sim3DSlot);
+        const rEl = sim3DCtrl?.getRootElement?.();
+        if (rEl && rEl.parentElement === sim3DSlot) rEl.remove();
+      } catch {}
       try { mathStudioCtrl?.destroy?.(); } catch {}
       sim3DCtrl = null;
       mathStudioCtrl = null;

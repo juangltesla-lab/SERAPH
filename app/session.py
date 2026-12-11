@@ -1936,7 +1936,7 @@ class Session:
         elif action == "open_lab_module":
             ui_payload = {
                 "action": "open_lab_module",
-                "module": str(cmd.get("module") or "sim3d"),
+                "module": str(cmd.get("module") or "sim"),
                 "open_lab": True,
             }
 

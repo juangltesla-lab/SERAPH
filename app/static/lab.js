@@ -878,19 +878,31 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
   let activePlayback = null;
   let activeSimScene3DCtrl = null;
   let unifiedSimStageCtrl = null;
+  let lastSim3dSlot = null;
   let simTabViewMode = "auto"; // "auto" | "unified3d" | "legacy"
   let gestureGroupEl = null;
   let calculusPayload = null;
 
-  function isSim3D(sim) {
-    return Boolean(unifiedSimStageCtrl || (sim && sim.viz_type === "scene_3d" && sim.scene_3d));
+  function isLegacySim3D(sim) {
+    return Boolean(sim && sim.viz_type === "scene_3d" && sim.scene_3d);
   }
 
-  function destroyUnifiedSimStage() {
+  function isSim3D(sim) {
+    const unifiedMounted = Boolean(unifiedSimStageCtrl && container.querySelector("#sim-unified-3d-slot"));
+    return unifiedMounted || isLegacySim3D(sim);
+  }
+
+  function detachUnifiedSimStage() {
     if (unifiedSimStageCtrl) {
-      try { unifiedSimStageCtrl.destroy(); } catch {}
-      unifiedSimStageCtrl = null;
+      try {
+        unifiedSimStageCtrl.detachFrom?.(lastSim3dSlot);
+        const rEl = unifiedSimStageCtrl.getRootElement?.();
+        if (rEl && lastSim3dSlot && rEl.parentElement === lastSim3dSlot) {
+          rEl.remove();
+        }
+      } catch {}
     }
+    lastSim3dSlot = null;
   }
 
   function syncLabGestureBarVisibility(tabNow, calcDomNow) {
@@ -1785,7 +1797,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       try { cadCtrl.destroy(); } catch {}
       cadCtrl = null;
     }
-    destroyUnifiedSimStage();
+    detachUnifiedSimStage();
     releaseAladin({ preserveSaved: true });
   }
 
@@ -2446,7 +2458,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     stopPlayback();
     activeSimScene3DCtrl = null;
     svgHost.replaceChildren();
-    if (isSim3D(sim)) {
+    if (isLegacySim3D(sim)) {
       activeSimScene3DCtrl = mountScene3D(svgHost, sim.scene_3d);
     } else if (sim.playback?.kind === "nbody_2d") {
       activePlayback = mountNBodyPlayback(svgHost, sim.playback, { initialRunning: sim.running !== false });
@@ -2610,9 +2622,10 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       try { calculusCtrl.destroy(); } catch {}
       calculusCtrl = null;
     }
-    destroyUnifiedSimStage();
+    detachUnifiedSimStage();
     container.replaceChildren();
     container.classList.toggle("lab-host-calculus", activeTab === "calculus");
+    container.classList.remove("lab-host-sim3d");
     stopPlayback();
 
     // Encabezado del laboratorio (compacto; se oculta automáticamente en Modo docente para maximizar la gráfica)
@@ -2790,31 +2803,25 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       return;
     }
 
-    // ===== PESTAÑA SIMULACIÓN UNIFICADA (Motor 3D compartido con Simulación 3D + Simulaciones 2D/clásicas) =====
+    // ===== PESTAÑA SIMULACIÓN CANÓNICA (Motor 3D compartido + Simulaciones 2D/clásicas) =====
     const hasShared3D = Boolean(studioStore.activeSci3DScene);
     const shouldMountUnified3D = Boolean(
       onMountSim3D && (
         simTabViewMode === "unified3d" ||
-        (simTabViewMode === "auto" && hasShared3D && (!activeSimulation || isSim3D(activeSimulation)))
+        (simTabViewMode === "auto" && (!activeSimulation || isLegacySim3D(activeSimulation)))
       )
     );
 
-    if (hasShared3D || activeSimulation || simTabViewMode === "unified3d") {
+    if (onMountSim3D) {
       const modeBar = el("div", undefined, "lab-unified-sim-bar");
-      modeBar.style.display = "flex";
-      modeBar.style.gap = "8px";
-      modeBar.style.alignItems = "center";
-      modeBar.style.flexWrap = "wrap";
-      modeBar.style.marginBottom = "10px";
-
-      const btn3d = el("button", "Motor científico 3D unificado", "lab-tab-btn" + (shouldMountUnified3D ? " active" : ""));
+      const btn3d = el("button", "Motor 3D / Geometría", "lab-tab-btn" + (shouldMountUnified3D ? " active" : ""));
       btn3d.id = "sim-mode-unified3d-btn";
       btn3d.type = "button";
       btn3d.onclick = () => {
         simTabViewMode = "unified3d";
         render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
       };
-      const btn2d = el("button", "Simulaciones clásicas / 2D", "lab-tab-btn" + (!shouldMountUnified3D ? " active" : ""));
+      const btn2d = el("button", "Simulaciones 2D / ODE", "lab-tab-btn" + (!shouldMountUnified3D ? " active" : ""));
       btn2d.id = "sim-mode-legacy-btn";
       btn2d.type = "button";
       btn2d.onclick = () => {
@@ -2823,7 +2830,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       };
       modeBar.append(btn3d, btn2d);
       if (hasShared3D) {
-        const badge = el("span", `Escena sincronizada: ${studioStore.activeSci3DScene.title || studioStore.activeSci3DScene.scene_id} · rev.${studioStore.activeSci3DScene.revision || 1}`, "lab-pill");
+        const badge = el("span", `Sincronizada: ${studioStore.activeSci3DScene.title || studioStore.activeSci3DScene.scene_id} · rev.${studioStore.activeSci3DScene.revision || 1}`, "lab-pill sim-sync-badge");
         badge.id = "sim-unified-sync-badge";
         modeBar.append(badge);
       }
@@ -2831,9 +2838,11 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     }
 
     if (shouldMountUnified3D) {
+      container.classList.add("lab-host-sim3d");
       const sim3dSlot = el("div", undefined, "sim-unified-3d-slot");
       sim3dSlot.id = "sim-unified-3d-slot";
       container.append(sim3dSlot);
+      lastSim3dSlot = sim3dSlot;
       unifiedSimStageCtrl = onMountSim3D(sim3dSlot, {
         viewId: "sim",
         onSetRendererSuspended,
@@ -2947,18 +2956,23 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       }
       simCard.append(invariantsBar);
 
+      const splitWrap = el("div", undefined, "lab-sim-split");
+      const visualPane = el("div", undefined, "lab-sim-visual-pane");
       const svgHost = el("div", undefined, "lab-svg-host");
       mountVisualInHost(svgHost, sim);
-      simCard.append(svgHost);
+      visualPane.append(svgHost);
 
+      const ctrlPane = el("div", undefined, "lab-sim-ctrl-pane");
       // Controles paramétricos reactivos en tiempo real (físicos, numéricos y visuales)
       if (Array.isArray(sim.parameters) && sim.parameters.length) {
         const ctrlHost = el("div", undefined, "lab-controls");
         for (const p of sim.parameters) {
           ctrlHost.append(sliderControl(p, (k, v) => scheduleParamUpdate(activeSimulation || sim, k, v)));
         }
-        simCard.append(ctrlHost);
+        ctrlPane.append(ctrlHost);
       }
+      splitWrap.append(visualPane, ctrlPane);
+      simCard.append(splitWrap);
 
       // Acciones de la simulación
       const simBtns = el("div", undefined, "actions");
@@ -4682,19 +4696,23 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       }
       return calculusCtrl?.openSim3D?.() || null;
     },
-    openUnified3D(targetView = "sim3d", scenePayload = null, opts = {}) {
+    openUnified3D(targetView = "sim", scenePayload = null, opts = {}) {
+      const normalizedView = targetView === "sim3d" ? "sim3d" : "sim";
       if (scenePayload) {
         studioStore.setSci3DScene(scenePayload, {
           source: "lab_open_unified",
-          preferredView: targetView === "sim" ? "sim" : "sim3d",
+          preferredView: normalizedView,
         });
       }
-      const wantSim = targetView === "sim";
+      const wantSim = normalizedView === "sim";
       if (wantSim) {
         simTabViewMode = "unified3d";
         if (activeTab === "sim" && unifiedSimStageCtrl && container.querySelector("#sim-unified-3d-slot")) {
           if (scenePayload) {
-            unifiedSimStageCtrl.loadDynamicScene?.(scenePayload, { preserveCamera: Boolean(opts.preserveCamera) });
+            unifiedSimStageCtrl.loadDynamicScene?.(scenePayload, {
+              preserveCamera: Boolean(opts.preserveCamera),
+              allowRollback: Boolean(opts.allowRollback),
+            });
           }
           return unifiedSimStageCtrl;
         }
@@ -4702,11 +4720,23 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         activeTab = "sim";
         studioStore.saveSceneState({ activeLabTab: "sim" });
         render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
+        if (scenePayload && unifiedSimStageCtrl?.loadDynamicScene) {
+          const cur = unifiedSimStageCtrl.getDynamicScene?.();
+          if (!cur || cur.scene_id !== scenePayload.scene_id || Number(cur.revision || 0) !== Number(scenePayload.revision || 0)) {
+            unifiedSimStageCtrl.loadDynamicScene(scenePayload, {
+              preserveCamera: Boolean(opts.preserveCamera),
+              allowRollback: Boolean(opts.allowRollback),
+            });
+          }
+        }
         return unifiedSimStageCtrl;
       }
       const ctrl = this.openSim3D();
       if (scenePayload && ctrl?.loadDynamicScene) {
-        ctrl.loadDynamicScene(scenePayload, { preserveCamera: Boolean(opts.preserveCamera) });
+        ctrl.loadDynamicScene(scenePayload, {
+          preserveCamera: Boolean(opts.preserveCamera),
+          allowRollback: Boolean(opts.allowRollback),
+        });
       }
       return ctrl;
     },

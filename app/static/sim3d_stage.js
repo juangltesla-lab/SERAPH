@@ -166,11 +166,14 @@ function buildMechanicalPiece() {
   return group;
 }
 
-export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, gestureManager, onSetRendererSuspended, onReflex, onSensorSync, onNotice, viewId = "sim3d", onSwitchLabView = null } = {}) {
+export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, gestureManager, onSetRendererSuspended, onReflex, onSensorSync, onNotice, viewId = "sim", onSwitchLabView = null } = {}) {
   container.replaceChildren();
 
   let active = true;
-  const stageViewId = viewId === "sim" ? "sim" : "sim3d";
+  const instanceId = `sim3d-shared-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  let currentHostContainer = container;
+  let stageViewId = viewId === "sim3d" ? "sim3d" : "sim";
+  let switchLabViewCb = typeof onSwitchLabView === "function" ? onSwitchLabView : null;
   let manipulationMode = "object"; // "object" (rotación 360° libre sin límite 180° / cuaterniones) | "orbit" (cámara orbital)
   let sceneKind = "surface";      // "dynamic" | "surface" | "piece"
   let surfacePreset = "ripple";
@@ -184,8 +187,9 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   let paramMutateTimer = 0;
   const holoChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("seraph-hologram-sync") : null;
 
-  // Estructura responsive de dos columnas: lienzo 3D + panel de control gestual
+  // Estructura responsive de dos columnas (escritorio) o gráfico acotado + controles esenciales arriba y secundarios con scroll local (móvil)
   const root = el("div", undefined, "sim3d-workbench");
+  root.dataset.instanceId = instanceId;
 
   // --- Columna izquierda: Escenario 3D Three.js ---
   const viewportWrap = el("div", undefined, "sim3d-viewport-wrap");
@@ -242,7 +246,7 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   // 1. Entrada de instrucciones + ejemplos rápidos opcionales (ya sin división redundante Superficie/Pieza)
   const genSec = el("div", undefined, "sim3d-section sim3d-gen-sec");
   genSec.append(el("span", "INSTRUCCIÓN O ECUACIÓN CIENTÍFICA", "sim3d-sec-lbl"));
-  const genRow = el("div", undefined, "sim3d-cam-row");
+  const genRow = el("div", undefined, "sim3d-gen-row");
   const dynPromptInp = document.createElement("input");
   dynPromptInp.type = "text";
   dynPromptInp.id = "sim3d-dynamic-prompt";
@@ -407,8 +411,6 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   ggbLinkBtn.onclick = () => window.open("/geogebra-3d", "seraph_geogebra_3d", "width=1120,height=740");
   codeDrawer.append(codeSummary, codeMetaLine, codePre, ggbLinkBtn);
 
-  genSec.append(genRow, presetSel, repSec, ctxHeader, dynOpsRow, tpRow, dynParamsWrap, timelineWrap, eqPanel, sciMetaBox, codeDrawer);
-
   // Compatibilidad interna silenciosa para callers legacy (sin botones redundantes en el DOM)
   const btnSurface = { classList: { add() {}, remove() {} }, click() { sceneKind = "surface"; rebuildActiveObject(); } };
   const btnPiece = { classList: { add() {}, remove() {} }, click() { sceneKind = "piece"; rebuildActiveObject(); } };
@@ -523,7 +525,16 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   const errBox = el("div", "", "sim3d-error");
   errBox.hidden = true;
 
-  panel.append(panelHead, toggleBtn, genSec, modeSec, advDrawer, errBox);
+  const essentialSec = el("div", undefined, "sim3d-essential-bar");
+  essentialSec.id = "sim3d-essential-controls";
+  essentialSec.append(genRow, timelineWrap);
+
+  const secondaryScroll = el("div", undefined, "sim3d-secondary-scroll");
+  secondaryScroll.id = "sim3d-secondary-controls";
+  genSec.append(repSec, toggleBtn, presetSel, dynParamsWrap, ctxHeader, dynOpsRow, tpRow, eqPanel, sciMetaBox, codeDrawer);
+  secondaryScroll.append(genSec, modeSec, advDrawer, errBox);
+
+  panel.append(panelHead, essentialSec, secondaryScroll);
   root.append(viewportWrap, panel);
   container.append(root);
 
@@ -1167,8 +1178,9 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   function resizeRenderer() {
     if (!renderer || !camera) return;
     const rect = canvasHost.getBoundingClientRect();
-    const w = Math.max(240, Math.floor(rect.width));
-    const h = Math.max(200, Math.floor(rect.height));
+    if (rect.width < 10 || rect.height < 10) return;
+    const w = Math.max(160, Math.floor(rect.width));
+    const h = Math.max(140, Math.floor(rect.height));
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
     renderer.setSize(w, h, false);
@@ -1482,8 +1494,8 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   redoBtn.onclick = () => void redoDynamicScene();
   switchViewBtn.onclick = () => {
     syncViewToStore();
-    if (typeof onSwitchLabView === "function") {
-      onSwitchLabView(stageViewId === "sim" ? "sim3d" : "sim");
+    if (typeof switchLabViewCb === "function") {
+      switchLabViewCb(stageViewId === "sim" ? "sim3d" : "sim");
     }
   };
   holoBtn.onclick = () => {
@@ -1761,7 +1773,39 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   setActive(true);
   updateStatusUI(gestureCtrl.getState());
 
+  function attachTo(nextContainer, { viewId: nextViewId, onSwitchLabView: nextSwitchCb } = {}) {
+    if (!nextContainer) return api;
+    currentHostContainer = nextContainer;
+    if (nextViewId === "sim" || nextViewId === "sim3d") {
+      stageViewId = nextViewId;
+    }
+    if (nextSwitchCb !== undefined) {
+      switchLabViewCb = typeof nextSwitchCb === "function" ? nextSwitchCb : null;
+    }
+    switchViewBtn.textContent = stageViewId === "sim" ? "⇄ Ver en Cálculo 3D" : "⇄ Ver en Simulación";
+    switchViewBtn.hidden = typeof switchLabViewCb !== "function";
+    if (root.parentElement !== nextContainer) {
+      nextContainer.replaceChildren(root);
+    }
+    setActive(true);
+    requestAnimationFrame(() => resizeRenderer());
+    syncViewToStore();
+    return api;
+  }
+
+  function detachFrom(ownerContainer) {
+    if (ownerContainer && root.parentElement !== ownerContainer) {
+      return false;
+    }
+    setActive(false);
+    return true;
+  }
+
   const api = {
+    getInstanceId: () => instanceId,
+    getRootElement: () => root,
+    attachTo,
+    detachFrom,
     setActive,
     setGestureEnabled: (enabled) => (
       gestureManager

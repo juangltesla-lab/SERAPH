@@ -591,7 +591,7 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
         }
 
     async def h_open_laboratory(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
-        module = str(args.get("module") or "sim3d").strip().lower()
+        module = str(args.get("module") or "sim").strip().lower()
         return {
             "ok": True,
             "summary": f"Laboratorio abierto en el módulo «{module}».",

@@ -510,6 +510,27 @@ function setTeachingMode(enabled, { switchToLab = true, notifyServer = true } = 
   }
 }
 
+let sharedSim3DStageCtrl = null;
+function getOrAttachSharedSim3D(slot, opts = {}) {
+  if (sharedSim3DStageCtrl) {
+    return sharedSim3DStageCtrl.attachTo(slot, {
+      viewId: opts.viewId,
+      onSwitchLabView: opts.onSwitchLabView,
+    });
+  }
+  sharedSim3DStageCtrl = mountSim3DStage(slot, {
+    cameraControl,
+    sharedGestureCtrl: globalReflexCtrl,
+    gestureManager,
+    onSetRendererSuspended: (flag) => setRendererSuspended(Boolean(flag) || teachingModeActive),
+    onReflex: (ev) => handleLocalReflexGesture(ev),
+    onSensorSync: (partial) => pushSensorStatus(partial),
+    onNotice: (msg, level) => showSystemToast(msg, level),
+    ...opts,
+  });
+  return sharedSim3DStageCtrl;
+}
+
 const lab = createLabController(el("lab-host"), {
   onBack: () => {
     if (teachingModeActive) setTeachingMode(false, { switchToLab: false });
@@ -521,16 +542,7 @@ const lab = createLabController(el("lab-host"), {
     setTeachingMode(forceVal !== undefined ? Boolean(forceVal) : !teachingModeActive, { switchToLab: true });
   },
   onSetRendererSuspended: (flag) => setRendererSuspended(Boolean(flag) || teachingModeActive),
-  onMountSim3D: (slot, opts = {}) => mountSim3DStage(slot, {
-    cameraControl,
-    sharedGestureCtrl: globalReflexCtrl,
-    gestureManager,
-    onSetRendererSuspended: (flag) => setRendererSuspended(Boolean(flag) || teachingModeActive),
-    onReflex: (ev) => handleLocalReflexGesture(ev),
-    onSensorSync: (partial) => pushSensorStatus(partial),
-    onNotice: (msg, level) => showSystemToast(msg, level),
-    ...opts,
-  }),
+  onMountSim3D: (slot, opts = {}) => getOrAttachSharedSim3D(slot, opts),
   gestureManager: null,
   onLabContextChange: (ctx) => syncUniversalGestureContext(ctx),
   onReplay: async (response_id, step_id) => {
@@ -1232,10 +1244,14 @@ async function handleUiCommand(cmd) {
       labLockedForTurn = true;
       setMode("lab");
     }
+    // Destino canónico = Simulación (`sim`) para 2D, 3D, geometrías y sistemas dinámicos;
+    // Cálculo → Simulación 3D solo si se solicitó explícitamente `sim3d` o el usuario ya está en Cálculo 3D.
     const explicitTarget = String(cmd.target_module || "").toLowerCase().trim();
-    const targetView = explicitTarget === "sim"
-      ? "sim"
-      : (explicitTarget === "sim3d" ? "sim3d" : (lab.getActiveTab?.() === "sim" ? "sim" : "sim3d"));
+    const targetView = explicitTarget === "sim3d" || explicitTarget === "calculus"
+      ? "sim3d"
+      : (explicitTarget === "sim"
+        ? "sim"
+        : (lab.getActiveTab?.() === "calculus" && lab.getCalculusCtrl?.()?.getActiveDomain?.() === "sim3d" ? "sim3d" : "sim"));
     const simCtrl = lab.openUnified3D?.(targetView, cmd.scene, {
       preserveCamera: Boolean(cmd.preserve_camera),
       allowRollback: isUndoRedo,

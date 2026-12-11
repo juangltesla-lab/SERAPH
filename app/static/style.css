@@ -314,7 +314,12 @@ body.controls-dimmed .dock{opacity:0;pointer-events:none;transform:translateY(14
 .ghost-btn{min-height:36px;padding:.28rem .65rem;font-size:.78rem;background:#101f27;border-color:#2c424b;color:#c9d6d5}
 
 /* ---------- Modo Laboratorio ---------- */
-.lab-host{width:100%;height:100%;background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:clamp(.75rem,1.8vw,1.35rem);display:flex;flex-direction:column;gap:.65rem;overflow-y:auto;overflow-x:hidden}
+.lab-host{width:100%;height:100%;background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:clamp(.55rem,1.4vw,1.1rem);display:flex;flex-direction:column;gap:.55rem;overflow-y:auto;overflow-x:hidden;box-sizing:border-box}
+.lab-host.lab-host-sim3d{overflow:hidden}
+.sim-unified-3d-slot{flex:1 1 0;min-height:0;min-width:0;width:100%;display:flex;overflow:hidden}
+.lab-sim-split{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(260px,360px);gap:.75rem;align-items:start;min-width:0}
+.lab-sim-visual-pane{min-width:0;display:flex;flex-direction:column;gap:.45rem}
+.lab-sim-ctrl-pane{min-width:0;display:flex;flex-direction:column;gap:.5rem;max-height:min(62vh,520px);overflow-y:auto;padding-right:.15rem}
 .lab-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem;padding-right:104px}
 .lab-actions{display:flex;gap:.45rem;flex-wrap:wrap}
 .lab-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:.75rem}
@@ -962,10 +967,23 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
   background:rgba(8,21,29,.95);
   border:1px solid rgba(125,197,189,.24);
   border-radius:10px;
-  padding:.58rem .68rem;
-  display:flex;flex-direction:column;gap:.5rem;
-  min-height:0;overflow-y:auto;
+  padding:.52rem .62rem;
+  display:flex;flex-direction:column;gap:.42rem;
+  min-height:0;min-width:0;overflow:hidden;
 }
+.sim3d-essential-bar{
+  display:flex;flex-direction:column;gap:.32rem;flex-shrink:0;min-width:0;
+}
+.sim3d-secondary-scroll{
+  flex:1 1 0;min-height:0;min-width:0;overflow-y:auto;overflow-x:hidden;
+  -webkit-overflow-scrolling:touch;
+  display:flex;flex-direction:column;gap:.42rem;padding-right:.12rem;
+}
+.sim3d-rep-row{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:.22rem}
+.sim3d-rep-row .sim3d-seg{padding:.2rem .18rem;font-size:.69rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sim3d-timeline-wrap{display:flex;align-items:center;gap:.35rem;min-width:0}
+.sim3d-timeline-wrap input[type="range"]{flex:1 1 0;min-width:0;accent-color:var(--gold)}
+.sim3d-timeline-lbl{font-family:var(--mono);font-size:.7rem;color:var(--aqua);white-space:nowrap}
 .sim3d-panel-head h3{margin:0;font-size:.8rem;letter-spacing:.08em;color:var(--gold)}
 .sim3d-panel-sub{display:block;font-size:.7rem;color:#8cb1b8;margin-top:.12rem}
 .sim3d-ctx-tools{flex-wrap:wrap;gap:.35rem}
@@ -1016,6 +1034,8 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
 .sim3d-range-head strong{font-family:var(--mono);color:var(--gold);font-size:.73rem}
 .sim3d-range-row input[type="range"]{width:100%;height:18px;margin:0;accent-color:var(--gold);cursor:pointer}
 
+.sim3d-gen-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.3rem;align-items:center}
+.sim3d-gen-row .sim3d-seg{padding:.24rem .62rem;white-space:nowrap;width:auto}
 .sim3d-cam-row{display:grid;grid-template-columns:minmax(0,1fr) 32px;gap:.28rem;align-items:center}
 .sim3d-icon-btn{
   min-height:30px;padding:0;border-radius:7px;font-size:.86rem;cursor:pointer;
@@ -1041,12 +1061,66 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
   border-radius:7px;padding:.35rem .48rem;max-height:110px;overflow-y:auto;
 }
 
-@media (max-height: 760px) {
-  .sim3d-workbench{grid-template-columns:minmax(0, 1fr) minmax(255px, 295px);gap:.42rem}
+@media (max-height: 760px) and (min-width: 901px) {
+  .sim3d-workbench{grid-template-columns:minmax(0, 1fr) minmax(265px, 310px);gap:.42rem}
   .sim3d-panel{padding:.42rem .54rem;gap:.34rem}
   .sim3d-section{gap:.22rem;padding-top:.26rem}
   .sim3d-toggle-btn{min-height:32px;font-size:.78rem}
   .sim3d-seg,.sim3d-select,.sim3d-reset-btn{min-height:27px;font-size:.72rem}
+}
+
+.lab-unified-sim-bar{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin-bottom:.2rem;flex-shrink:0}
+
+/* Tablet / cuadrado (768×768) y móvil (360×640): gráfico acotado arriba, controles esenciales visibles y scroll local en secundarios */
+@media (max-width: 900px) {
+  .sim-sync-badge{display:none!important}
+  .sim3d-workbench{
+    grid-template-columns:minmax(0, 1fr);
+    grid-template-rows:clamp(210px, 36dvh, 285px) minmax(0, 1fr);
+    gap:.38rem;
+  }
+  .sim3d-panel{padding:.38rem .48rem;gap:.28rem}
+  .sim3d-panel-head{display:none}
+  .sim3d-secondary-scroll{min-height:96px;overflow-y:auto!important}
+  .lab-sim-split{grid-template-columns:minmax(0,1fr);gap:.45rem}
+  .lab-svg-host svg,.scene3d-canvas,.nbody-playback-canvas{max-height:clamp(190px, 36dvh, 290px)}
+  .lab-sim-ctrl-pane{max-height:clamp(180px, 36dvh, 300px)}
+  .lab-head{padding-right:0;gap:.28rem}
+  .lab-head h2{font-size:.94rem;margin:0}
+  .lab-head .eyebrow{display:none}
+  .lab-tabs{max-width:100%;overflow-x:auto;flex-wrap:nowrap;-webkit-overflow-scrolling:touch}
+  .lab-tab-btn{white-space:nowrap;flex-shrink:0}
+  .lab-unified-sim-bar{margin-bottom:.1rem;gap:.28rem}
+}
+
+@media (max-width: 560px) {
+  .brand-title{display:none}
+  .topbar{padding:0 .35rem;gap:.25rem}
+  .viewport[data-mode=lab] .lab-view{inset:.22rem .22rem!important}
+  .viewport[data-mode=lab] .entity-host{display:none!important}
+  .lab-host{padding:.34rem;gap:.26rem;border-radius:9px}
+  .lab-head{gap:.2rem}
+  .lab-head h2{display:none}
+  .lab-actions{gap:.2rem;width:100%;justify-content:space-between}
+  .lab-actions button,.lab-tab-btn{font-size:.68rem;padding:.18rem .4rem;min-height:26px}
+  .sim3d-workbench{
+    grid-template-columns:minmax(0, 1fr);
+    grid-template-rows:clamp(165px, 31dvh, 205px) minmax(0, 1fr);
+    gap:.28rem;
+  }
+  .sim3d-hud-top{top:.22rem;left:.26rem;right:.26rem;gap:.18rem}
+  .sim3d-status-pill,.sim3d-fsm-badge,.sim3d-mode-badge{font-size:.62rem;padding:.12rem .36rem}
+  .sim3d-hud-bottom{padding:.16rem .36rem;font-size:.62rem}
+  .sim3d-hint{display:none}
+  .sim3d-panel{padding:.28rem .36rem;gap:.24rem}
+  .sim3d-essential-bar{gap:.22rem}
+  .sim3d-secondary-scroll{min-height:80px;overflow-y:auto!important;gap:.3rem}
+  .sim3d-toggle-btn{min-height:28px;padding:.2rem .45rem;font-size:.72rem}
+  .sim3d-rep-row .sim3d-seg{font-size:.62rem;min-height:25px;padding:.14rem .1rem}
+  .lab-svg-host svg,.scene3d-canvas,.nbody-playback-canvas{max-height:clamp(150px, 30dvh, 195px)}
+  .lab-sim-ctrl-pane{max-height:clamp(145px, 30dvh, 220px)}
+  .lab-gen-bar{display:flex;flex-wrap:wrap;gap:.28rem}
+  .lab-gen-bar input,.lab-gen-bar select{min-width:0!important;width:100%}
 }
 
 /* =========================================================================
