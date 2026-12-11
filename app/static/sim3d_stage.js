@@ -203,8 +203,10 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   statusPill.dataset.level = "off";
   const fsmBadge = el("span", "FSM: DISABLED", "sim3d-fsm-badge");
   fsmBadge.id = "sim3d-fsm-badge";
+  const availGestureBadge = el("span", "Gestos inactivos", "sim3d-avail-badge");
+  availGestureBadge.id = "sim3d-available-gestures";
   const modeBadge = el("span", "Modo: Rotación 360° libre", "sim3d-mode-badge");
-  hudTop.append(statusPill, fsmBadge, modeBadge);
+  hudTop.append(statusPill, fsmBadge, availGestureBadge, modeBadge);
 
   // Vista previa opcional del esqueleto de mano (desactivada por defecto para ahorrar CPU)
   const previewCard = el("div", undefined, "sim3d-preview-card");
@@ -1310,28 +1312,38 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       previewCtx.fillRect(0, 0, w, h);
     }
 
-    if (Array.isArray(landmarks) && landmarks.length >= 21) {
+    const handsToDraw = gestureCtrl.getLastAllLandmarks?.();
+    const list = (Array.isArray(handsToDraw) && handsToDraw.length)
+      ? handsToDraw
+      : (Array.isArray(landmarks) && landmarks.length >= 21 ? [landmarks] : []);
+    if (list.length > 0) {
       const mirror = gestureCtrl.getConfig().mirrorX;
       const px = (pt) => (mirror ? (1 - pt.x) : pt.x) * w;
       const py = (pt) => pt.y * h;
 
-      previewCtx.strokeStyle = stateSnap.fsmState === GESTURE_FSM.ROTATING ? "#34d399" : "#38bdf8";
-      previewCtx.lineWidth = 1.8;
-      for (const [a, b] of HAND_CONNECTIONS) {
-        previewCtx.beginPath();
-        previewCtx.moveTo(px(landmarks[a]), py(landmarks[a]));
-        previewCtx.lineTo(px(landmarks[b]), py(landmarks[b]));
-        previewCtx.stroke();
+      for (let hIdx = 0; hIdx < list.length; hIdx++) {
+        const hand = list[hIdx];
+        if (!Array.isArray(hand) || hand.length < 21) continue;
+        previewCtx.strokeStyle = hIdx === 1
+          ? "#fbbf24"
+          : (stateSnap.fsmState === GESTURE_FSM.ROTATING ? "#34d399" : "#38bdf8");
+        previewCtx.lineWidth = 1.8;
+        for (const [a, b] of HAND_CONNECTIONS) {
+          previewCtx.beginPath();
+          previewCtx.moveTo(px(hand[a]), py(hand[a]));
+          previewCtx.lineTo(px(hand[b]), py(hand[b]));
+          previewCtx.stroke();
+        }
+        for (let i = 0; i < 21; i++) {
+          previewCtx.fillStyle = (i === 4 || i === 8) ? "#fbbf24" : "#e2e8f0";
+          previewCtx.beginPath();
+          previewCtx.arc(px(hand[i]), py(hand[i]), (i === 4 || i === 8) ? 3.5 : 2.1, 0, Math.PI * 2);
+          previewCtx.fill();
+        }
       }
-      for (let i = 0; i < 21; i++) {
-        previewCtx.fillStyle = (i === 4 || i === 8) ? "#fbbf24" : "#e2e8f0";
-        previewCtx.beginPath();
-        previewCtx.arc(px(landmarks[i]), py(landmarks[i]), (i === 4 || i === 8) ? 3.5 : 2.1, 0, Math.PI * 2);
-        previewCtx.fill();
-      }
-      previewMeta.textContent = `Pinza: ${stateSnap.pinchRatio.toFixed(2)} · ${stateSnap.fsmState}`;
+      previewMeta.textContent = `${list.length} mano(s) · Pinza: ${stateSnap.pinchRatio.toFixed(2)} · ${stateSnap.fsmState}`;
     } else {
-      previewMeta.textContent = stateSnap.uiStatus;
+      previewMeta.textContent = stateSnap.availableGestureLabel || stateSnap.uiStatus;
     }
   }
 
@@ -1345,6 +1357,8 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     statusPill.dataset.level = level;
 
     fsmBadge.textContent = `FSM: ${snap.fsmState}`;
+    availGestureBadge.textContent = snap.availableGestureLabel || "Gestos inactivos";
+    availGestureBadge.dataset.hands = String(Number(snap.detectedHandsCount || 0));
     const manipOn = gestureManager ? Boolean(gestureManager.getStatus().universalEnabled) : Boolean(snap.enabled);
     toggleBtn.textContent = manipOn ? "Desactivar control gestual" : "Activar control gestual";
     toggleBtn.classList.toggle("active", manipOn);
@@ -1923,7 +1937,8 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       };
     },
     getGestureState: () => gestureCtrl.getState(),
-    processSyntheticLandmarks: (landmarks, ts, handedness) => gestureCtrl.processLandmarks(landmarks, ts, handedness),
+    processSyntheticLandmarks: (landmarks, ts, handedness, confidence, allHands) =>
+      gestureCtrl.processLandmarks(landmarks, ts, handedness, confidence, allHands),
     benchmarkDelegates: (opts) => gestureCtrl.benchmarkDelegates(opts),
     destroy() {
       syncViewToStore();

@@ -339,6 +339,9 @@ export function createGestureInteractionManager({
       activePrimaryDrag: adapter?.primaryDrag || "none",
       fsmState: ctrlState.fsmState || GESTURE_FSM.DISABLED,
       uiStatus: ctrlState.uiStatus || "Cámara desconectada",
+      detectedHandsCount: Number(ctrlState.detectedHandsCount || 0),
+      availableGestures: Array.isArray(ctrlState.availableGestures) ? ctrlState.availableGestures : [],
+      availableGestureLabel: String(ctrlState.availableGestureLabel || "Gestos inactivos"),
       adapters: Array.from(adapters.values()).map((a) => ({
         id: a.id,
         label: a.label,

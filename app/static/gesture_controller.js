@@ -159,6 +159,9 @@ export function createGestureController({
   let unwrappedRoll = 0;
   let lastPinchRatio = 1.0;
   let lastLandmarks = null;
+  let lastAllLandmarks = [];
+  let detectedHandsCount = 0;
+  let wasTwoHandActive = false;
   let lastHandedness = null;
   let lastProcessedTsMs = 0;
 
@@ -220,11 +223,60 @@ export function createGestureController({
     return Number((m.usedJSHeapSize / (1024 * 1024)).toFixed(1));
   }
 
+  function computeAvailableGestures() {
+    if (!config.enabled) {
+      return {
+        availableGestures: [],
+        availableGestureLabel: "Gestos inactivos",
+      };
+    }
+    const camActive = Boolean(cameraControl?.isActive?.());
+    if (!camActive && detectedHandsCount === 0) {
+      return {
+        availableGestures: [],
+        availableGestureLabel: "Cámara apagada · 1 mano: rotar 360° · 2 manos: zoom/paneo",
+      };
+    }
+    if (!config.manipulationEnabled) {
+      return {
+        availableGestures: [],
+        availableGestureLabel: detectedHandsCount > 0
+          ? `${detectedHandsCount} mano(s) · Vista sin manipulación 3D`
+          : "Seguimiento pasivo (sin visor 3D activo)",
+      };
+    }
+    if (detectedHandsCount >= 2) {
+      return {
+        availableGestures: ["zoom", "pan", "rotate_360"],
+        availableGestureLabel: wasTwoHandActive
+          ? "2 manos · Activo: Zoom y Paneo (dos pinzas)"
+          : "2 manos · Disponible: Zoom y Paneo (dos pinzas)",
+      };
+    }
+    if (detectedHandsCount === 1) {
+      return {
+        availableGestures: ["rotate_360"],
+        availableGestureLabel: fsmState === GESTURE_FSM.ROTATING
+          ? "1 mano · Activo: Rotación 360°"
+          : "1 mano · Disponible: Rotación 360° (pinza)",
+      };
+    }
+    return {
+      availableGestures: [],
+      availableGestureLabel: "0 manos · Muestra 1 mano (rotar) o 2 manos (zoom/paneo)",
+    };
+  }
+
   function snapshotState() {
+    const avail = computeAvailableGestures();
     return {
       enabled: config.enabled,
       fsmState,
       uiStatus,
+      detectedHandsCount,
+      twoHandActive: wasTwoHandActive,
+      availableGestures: avail.availableGestures,
+      availableGestureLabel: avail.availableGestureLabel,
       pinchRatio: Number(lastPinchRatio.toFixed(3)),
       handedness: lastHandedness,
       cameraActive: Boolean(cameraControl?.isActive?.()),
@@ -259,6 +311,7 @@ export function createGestureController({
     prevFiltered = null;
     prevTwoHandDist = null;
     prevTwoHandCenter = null;
+    wasTwoHandActive = false;
     if (resetFilters) {
       filterX.reset();
       filterY.reset();
@@ -302,6 +355,8 @@ export function createGestureController({
   function handleCameraLost() {
     resetManipulationState({ resetFilters: true });
     lastLandmarks = null;
+    lastAllLandmarks = [];
+    detectedHandsCount = 0;
     lastHandPose = null;
     hadHandRecently = false;
     consecutiveDetected = 0;
@@ -405,7 +460,7 @@ export function createGestureController({
         delegate: normalized,
       },
       runningMode: "VIDEO",
-      numHands: 1,
+      numHands: 2,
       minHandDetectionConfidence: 0.62,
       minHandPresenceConfidence: 0.62,
       minTrackingConfidence: 0.58,
@@ -519,11 +574,20 @@ export function createGestureController({
     lastHandedness = handedness || lastHandedness;
 
     // 1. PÉRDIDA DE SEGUIMIENTO O AUSENCIA DE MANO (recuperación limpia sin saltos)
-    if (!Array.isArray(landmarks) || landmarks.length < 21) {
+    const validHands = Array.isArray(allHands)
+      ? allHands.filter((h) => Array.isArray(h) && h.length >= 21)
+      : (Array.isArray(landmarks) && landmarks.length >= 21 ? [landmarks] : []);
+    const prevHandsCount = detectedHandsCount;
+    detectedHandsCount = validHands.length;
+    lastAllLandmarks = validHands;
+    const primaryHand = (Array.isArray(landmarks) && landmarks.length >= 21) ? landmarks : (validHands[0] || null);
+
+    if (!primaryHand) {
       lastLandmarks = null;
       prevTwoHandDist = null;
       prevTwoHandCenter = null;
-      const wasManipulating = fsmState === GESTURE_FSM.GRABBING || fsmState === GESTURE_FSM.ROTATING;
+      const wasManipulating = fsmState === GESTURE_FSM.GRABBING || fsmState === GESTURE_FSM.ROTATING || wasTwoHandActive;
+      wasTwoHandActive = false;
       if (!lostTimestamp && (hadHandRecently || wasManipulating)) {
         lostTimestamp = nowMs;
       }
@@ -542,13 +606,15 @@ export function createGestureController({
         resetManipulationState({ resetFilters: true });
         setFsm(GESTURE_FSM.TRACKING, GESTURE_UI_STATUS.SEARCHING);
       }
+      if (prevHandsCount !== 0) emitState();
       lastHandPose = { detected: false, confidence: 0, x: 0.5, y: 0.5, handScale: 0, tsMs: nowMs };
       try { onHandPose?.(lastHandPose); } catch {}
       try { onLandmarks?.(null, snapshotState()); } catch {}
-      return { fsmState, uiStatus, dYaw: 0, dPitch: 0, dRoll: 0, dZoom: 0, panDx: 0, panDy: 0, pinchRatio: 1, hadJumpGuard: wasManipulating };
+      return { fsmState, uiStatus, detectedHandsCount: 0, dYaw: 0, dPitch: 0, dRoll: 0, dZoom: 0, panDx: 0, panDy: 0, pinchRatio: 1, hadJumpGuard: wasManipulating };
     }
 
-    // 2. MANO DETECTADA — Normalización por tamaño aparente (muñeca[0] -> MCP medio[9])
+    // 2. MANO(S) DETECTADA(S) — Normalización por tamaño aparente (muñeca[0] -> MCP medio[9])
+    landmarks = primaryHand;
     lastLandmarks = landmarks;
     hadHandRecently = true;
     consecutiveDetected++;
@@ -559,17 +625,10 @@ export function createGestureController({
     let panDx = 0;
     let panDy = 0;
     let twoHandActive = false;
-    if (
-      config.manipulationEnabled &&
-      Array.isArray(allHands) &&
-      allHands.length >= 2 &&
-      Array.isArray(allHands[0]) &&
-      Array.isArray(allHands[1]) &&
-      allHands[0].length >= 21 &&
-      allHands[1].length >= 21
-    ) {
-      const h0 = allHands[0];
-      const h1 = allHands[1];
+    let twoHandJumpGuard = false;
+    if (config.manipulationEnabled && validHands.length >= 2) {
+      const h0 = validHands[0];
+      const h1 = validHands[1];
       const c0x = (h0[4].x + h0[8].x) * 0.5;
       const c0y = (h0[4].y + h0[8].y) * 0.5;
       const c1x = (h1[4].x + h1[8].x) * 0.5;
@@ -584,7 +643,10 @@ export function createGestureController({
         const midX = (c0x + c1x) * 0.5;
         const midY = (c0y + c1y) * 0.5;
         const sens = clamp(config.sensitivity, 0.3, 2.5);
-        if (prevTwoHandDist !== null) {
+        if (prevTwoHandDist === null || prevTwoHandCenter === null) {
+          // Primer frame bimanual: fijar ancla sin emitir salto alguno
+          twoHandJumpGuard = true;
+        } else {
           const dDist = dist - prevTwoHandDist;
           if (Math.abs(dDist) >= 0.008) {
             dZoom = clamp(dDist * 2.8 * sens, -0.25, 0.25);
@@ -592,8 +654,6 @@ export function createGestureController({
               try { onTwoHandZoom?.({ dZoom, span: Number(dist.toFixed(4)), tsMs: nowMs }); } catch {}
             }
           }
-        }
-        if (prevTwoHandCenter !== null) {
           const rawDx = (midX - prevTwoHandCenter.x) * (config.mirrorX ? -1 : 1);
           const rawDy = (midY - prevTwoHandCenter.y);
           if (Math.hypot(rawDx, rawDy) >= 0.006) {
@@ -613,6 +673,20 @@ export function createGestureController({
     } else {
       prevTwoHandDist = null;
       prevTwoHandCenter = null;
+    }
+
+    // Guardia de pérdida/transición 2→1 manos: re-anclar filtros y FSM de 1 mano con CERO salto
+    const exitedTwoHand = wasTwoHandActive && !twoHandActive;
+    wasTwoHandActive = twoHandActive;
+    if (exitedTwoHand) {
+      resetManipulationState({ resetFilters: true });
+      setFsm(GESTURE_FSM.TRACKING, GESTURE_UI_STATUS.DETECTED);
+      emitState();
+      try { onLandmarks?.(landmarks, snapshotState()); } catch {}
+      return { fsmState, uiStatus, detectedHandsCount, dYaw: 0, dPitch: 0, dRoll: 0, dZoom: 0, panDx: 0, panDy: 0, pinchRatio: lastPinchRatio, hadJumpGuard: true };
+    }
+    if (prevHandsCount !== detectedHandsCount) {
+      emitState();
     }
 
     const wrist = landmarks[0];
@@ -660,7 +734,7 @@ export function createGestureController({
       prevFiltered = null;
       setFsm(GESTURE_FSM.ROTATING, GESTURE_UI_STATUS.MANIPULATING);
       try { onLandmarks?.(landmarks, snapshotState()); } catch {}
-      return { fsmState, uiStatus, dYaw: 0, dPitch: 0, dRoll: 0, dZoom, panDx, panDy, pinchRatio, hadJumpGuard: true };
+      return { fsmState, uiStatus, detectedHandsCount, dYaw: 0, dPitch: 0, dRoll: 0, dZoom, panDx, panDy, pinchRatio, hadJumpGuard: twoHandJumpGuard || true };
     }
 
     // 3. MÁQUINA DE ESTADOS EXPLÍCITA CON HISTÉRESIS DE PINZA (manipulación 3D)
@@ -731,7 +805,7 @@ export function createGestureController({
     }
 
     try { onLandmarks?.(landmarks, snapshotState()); } catch {}
-    return { fsmState, uiStatus, dYaw, dPitch, dRoll, dZoom, panDx, panDy, pinchRatio, hadJumpGuard };
+    return { fsmState, uiStatus, detectedHandsCount, dYaw, dPitch, dRoll, dZoom, panDx, panDy, pinchRatio, hadJumpGuard };
   }
 
   function recordInferTelemetry(inferMs) {
@@ -1081,6 +1155,7 @@ export function createGestureController({
     getAdaptiveIntervalMs,
     getState: snapshotState,
     getLastLandmarks: () => lastLandmarks,
+    getLastAllLandmarks: () => lastAllLandmarks,
     getLastHandPose: () => lastHandPose,
     destroy,
   };

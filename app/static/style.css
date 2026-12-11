@@ -931,12 +931,15 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
   display:flex;flex-wrap:wrap;align-items:center;gap:.38rem;
   pointer-events:none;
 }
-.sim3d-status-pill,.sim3d-fsm-badge,.sim3d-mode-badge{
+.sim3d-status-pill,.sim3d-fsm-badge,.sim3d-avail-badge,.sim3d-mode-badge{
   padding:.22rem .6rem;border-radius:999px;font-size:.74rem;font-weight:600;
   backdrop-filter:blur(6px);
   border:1px solid rgba(148,163,184,.28);
   background:rgba(7,18,26,.82);color:#cbd5e1;
 }
+.sim3d-avail-badge{font-size:.7rem;color:#7de2d1;border-color:rgba(56,189,248,.36)}
+.sim3d-avail-badge[data-hands="1"]{border-color:rgba(251,191,36,.55);color:#fef08a}
+.sim3d-avail-badge[data-hands="2"]{border-color:#34d399;background:rgba(6,95,70,.68);color:#ecfdf5}
 .sim3d-status-pill[data-level="off"]{border-color:rgba(148,163,184,.35);color:#cbd5e1}
 .sim3d-status-pill[data-level="searching"]{border-color:rgba(56,189,248,.5);background:rgba(12,74,110,.55);color:#bae6fd}
 .sim3d-status-pill[data-level="detected"]{border-color:rgba(251,191,36,.6);background:rgba(120,53,15,.55);color:#fef08a}
