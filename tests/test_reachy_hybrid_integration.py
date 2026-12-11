@@ -104,9 +104,9 @@ class _FastMockProviders:
 
 class TestReachyHybridIntegration(unittest.IsolatedAsyncioTestCase):
     # ------------------------------------------------------------------
-    # PRUEBAS A & B: High Five 6-State Approaching FSM + Exclusión + Seguridad
+    # PRUEBA: Eliminación de High Five y palma abierta STOP + Seguridad Actuadores
     # ------------------------------------------------------------------
-    def test_pruebas_a_and_b_high_five_fsm_and_safety(self):
+    def test_pruebas_a_and_b_open_palm_no_interrupt_and_safety(self):
         node = _find_node_bin()
         script = r"""
 globalThis.document = {
@@ -116,7 +116,7 @@ globalThis.document = {
   removeEventListener() {},
 };
 globalThis.window = globalThis;
-import { createGestureController, HIGH_FIVE_FSM, ACTUATOR_SAFETY_LIMITS } from './app/static/gesture_controller.js';
+import * as gcMod from './app/static/gesture_controller.js';
 
 function makeOpenHand(cx, cy, scale) {
   const pts = Array.from({ length: 21 }, () => ({ x: cx, y: cy, z: 0 }));
@@ -137,97 +137,32 @@ function makeOpenHand(cx, cy, scale) {
   return pts;
 }
 
-let hfCount = 0;
-let stopCount = 0;
-const gc = createGestureController({
-  isBusyForStop: () => true,
-  onReflex: (ev) => {
-    if (ev?.type === 'high_five') hfCount++;
-    if (ev?.type === 'palm_stop') stopCount++;
-  },
+let rotEvents = 0;
+let lastPose = null;
+const gc = gcMod.createGestureController({
+  onRotate: () => { rotEvents++; },
+  onHandPose: (p) => { lastPose = p; },
 });
-gc.configure({ manipulationEnabled: false, reflexEnabled: true });
+gc.configure({ manipulationEnabled: true });
 await gc.setEnabled(true, { openCameraIfNeeded: false });
 gc.setVisible(false);
 
-// PRUEBA A1: Palma levantada estática durante 1.6 s -> 0 disparos High Five (y sí puede disparar palm_stop)
 let t = 1000;
-for (let i = 0; i < 16; i++, t += 100) {
-  gc.processLandmarks(makeOpenHand(0.5, 0.5, 0.14), t, 'Right', 0.96);
+let anyReflex = false;
+for (let i = 0; i < 20; i++, t += 80) {
+  const r = gc.processLandmarks(makeOpenHand(0.5, 0.5, 0.12 + i * 0.008), t, 'Right', 0.96);
+  if (r.reflexEvent) anyReflex = true;
 }
-const a1 = hfCount;
-const stopDuringStatic = stopCount;
 
-// Reset limpio sin mano
-gc.processLandmarks(null, t + 200);
-t += 600;
-
-// PRUEBA A2: Saludo lateral repetido (x oscila, escala fija) -> 0 disparos
-for (let i = 0; i < 18; i++, t += 60) {
-  const x = 0.5 + 0.18 * Math.sin(i * 0.9);
-  gc.processLandmarks(makeOpenHand(x, 0.5, 0.16), t, 'Right', 0.95);
-}
-const a2 = hfCount;
-
-// PRUEBA A3: Mano alejándose (escala decrece 0.22 -> 0.10) -> 0 disparos
-gc.processLandmarks(null, t + 100);
-t += 400;
-for (let i = 0; i < 10; i++, t += 70) {
-  const s = 0.22 - i * 0.012;
-  gc.processLandmarks(makeOpenHand(0.5, 0.5, s), t, 'Right', 0.95);
-}
-const a3 = hfCount;
-
-// PRUEBA A4: Acercamiento rápido pero confianza baja (0.65 < 0.80) -> 0 disparos
-gc.processLandmarks(null, t + 100);
-t += 400;
-for (let i = 0; i < 10; i++, t += 60) {
-  const s = 0.11 + i * 0.016;
-  gc.processLandmarks(makeOpenHand(0.5, 0.5, s), t, 'Right', 0.65);
-}
-const a4 = hfCount;
-
-// PRUEBA B1: Acercamiento frontal deliberado (scale 0.11 -> 0.25 en ~480 ms, conf 0.96) -> EXACTAMENTE 1 disparo + COOLDOWN
-gc.processLandmarks(null, t + 100);
-t += 400;
-const stopsBeforeApproach = stopCount;
-for (let i = 0; i < 9; i++, t += 60) {
-  const s = 0.11 + i * 0.018;
-  gc.processLandmarks(makeOpenHand(0.5, 0.5, s), t, 'Right', 0.96);
-}
-const b1 = hfCount;
-const stateAfterTrigger = gc.getState().highFiveFsm;
-const stopDuringApproach = stopCount - stopsBeforeApproach;
-
-// PRUEBA B2: Mantener la mano cerca durante 2.4 s (supera cooldown 1.5 s) SIN retirarla -> NO debe repetir
-for (let i = 0; i < 24; i++, t += 100) {
-  gc.processLandmarks(makeOpenHand(0.5, 0.5, 0.24), t, 'Right', 0.96);
-}
-const b2 = hfCount;
-
-// PRUEBA B3: Retirada real (mano sale de cuadro -> IDLE, reaparece a distancia base 0.11 -> ARMED) -> nuevo acercamiento -> dispara 2ª vez
-gc.processLandmarks(null, t + 100);
-t += 250;
-const stateAfterHide = gc.getState().highFiveFsm;
-for (let i = 0; i < 4; i++, t += 70) {
-  gc.processLandmarks(makeOpenHand(0.5, 0.5, 0.11), t, 'Right', 0.95);
-}
-const stateAfterWithdraw = gc.getState().highFiveFsm;
-for (let i = 0; i < 9; i++, t += 60) {
-  const s = 0.11 + i * 0.018;
-  gc.processLandmarks(makeOpenHand(0.5, 0.5, s), t, 'Right', 0.96);
-}
-const b3 = hfCount;
-
-const clamped = ACTUATOR_SAFETY_LIMITS.clampCommand({ velocityRadS: 9.5, forceRatio: 0.98, targetDeg: 135 });
+const clamped = gcMod.ACTUATOR_SAFETY_LIMITS.clampCommand({ velocityRadS: 9.5, forceRatio: 0.98, targetDeg: 135 });
 gc.destroy();
 
 console.log(JSON.stringify({
-  states: Object.keys(HIGH_FIVE_FSM),
-  a1, a2, a3, a4,
-  stopDuringStatic,
-  b1, stateAfterTrigger, stopDuringApproach,
-  b2, stateAfterHide, stateAfterWithdraw, b3,
+  hasHighFiveExport: Boolean(gcMod.HIGH_FIVE_FSM),
+  anyReflex,
+  rotEvents,
+  poseDetected: Boolean(lastPose?.detected),
+  poseHasOpenPalmFlag: Object.prototype.hasOwnProperty.call(lastPose || {}, 'isOpenPalm'),
   clamped,
 }));
 """
@@ -238,20 +173,13 @@ console.log(JSON.stringify({
             text=True,
             timeout=15,
         )
-        self.assertEqual(proc.returncode, 0, f"Node FSM check falló: {proc.stderr}")
+        self.assertEqual(proc.returncode, 0, f"Node gesture check falló: {proc.stderr}")
         res = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertEqual(res["a1"], 0, "Prueba A1: palma estática no debe disparar High Five")
-        self.assertEqual(res["a2"], 0, "Prueba A2: saludo lateral no debe disparar High Five")
-        self.assertEqual(res["a3"], 0, "Prueba A3: alejamiento no debe disparar High Five")
-        self.assertEqual(res["a4"], 0, "Prueba A4: baja confianza no debe disparar High Five")
-        self.assertGreaterEqual(res["stopDuringStatic"], 1, "palm_stop debe seguir funcionando en palma estática")
-        self.assertEqual(res["b1"], 1, "Prueba B1: acercamiento deliberado debe disparar exactamente 1 vez")
-        self.assertEqual(res["stateAfterTrigger"], "COOLDOWN")
-        self.assertEqual(res["stopDuringApproach"], 0, "Exclusión mutua: palm_stop no debe interferir durante acercamiento")
-        self.assertEqual(res["b2"], 1, "Prueba B2: mantener mano cerca no debe repetir sin retirada")
-        self.assertEqual(res["stateAfterHide"], "IDLE", "Prueba B3: retirar la mano debe retornar a IDLE")
-        self.assertEqual(res["stateAfterWithdraw"], "ARMED", "Prueba B3: palma a distancia base debe rearmarse en ARMED")
-        self.assertEqual(res["b3"], 2, "Prueba B3: nuevo acercamiento tras retirada debe disparar 2ª vez")
+        self.assertFalse(res["hasHighFiveExport"], "HIGH_FIVE_FSM debe haberse eliminado")
+        self.assertFalse(res["anyReflex"], "Palma abierta no debe disparar reflejos ni interrupciones")
+        self.assertEqual(res["rotEvents"], 0, "Palma abierta no debe rotar el objeto 3D sin pinza")
+        self.assertTrue(res["poseDetected"], "Seguimiento MediaPipe de mano debe seguir funcionando")
+        self.assertFalse(res["poseHasOpenPalmFlag"], "Pose no debe exponer bandera de palma lista")
         self.assertLessEqual(res["clamped"]["velocityRadS"], 2.2)
         self.assertLessEqual(res["clamped"]["forceRatio"], 0.45)
         self.assertLessEqual(res["clamped"]["targetDeg"], 65)
@@ -454,11 +382,12 @@ console.log(JSON.stringify({
     # EXPRESIVIDAD 10 ESTADOS + MICRO-REACCIONES SIN LLM + API ARCHITECTURE
     # ------------------------------------------------------------------
     def test_expressive_states_and_architecture_endpoint(self):
-        expected_10 = {
+        expected_states = {
             "IDLE", "LISTENING", "THINKING", "SPEAKING", "CURIOUS",
-            "SURPRISED", "AMUSED", "HIGH_FIVE", "INTERRUPTED", "SCIENTIFIC_PROCESSING",
+            "SURPRISED", "AMUSED", "INTERRUPTED", "SCIENTIFIC_PROCESSING",
         }
-        self.assertEqual(set(EXPRESSIVE_STATES), expected_10)
+        self.assertEqual(set(EXPRESSIVE_STATES), expected_states)
+        self.assertNotIn("HIGH_FIVE", EXPRESSIVE_STATES)
         for canonical_key, expected_state in EXPRESSIVE_STATES.items():
             vs = build_visual_state(canonical_key).to_dict()
             self.assertEqual(vs["state"], expected_state)
@@ -468,7 +397,6 @@ console.log(JSON.stringify({
         self.assertEqual(select_micro_expression("¡Qué locura tan increíble!")["intent"], "sorpresa")
         self.assertEqual(select_micro_expression("jaja qué buen chiste")["intent"], "humor")
         self.assertEqual(select_micro_expression("¿Por qué ocurre ese fenómeno curioso?")["intent"], "curiosidad")
-        self.assertEqual(select_micro_expression("", event_kind="high_five")["intent"], "high_five")
         self.assertEqual(select_micro_expression("", event_kind="interrupted")["intent"], "interrumpido")
 
         # Perfil de hardware compatible con portátil / RPi5

@@ -1586,22 +1586,7 @@ def list_gestures_endpoint(request: Request):
     return {
         "hardware": request.app.state.gestures.hardware_status(),
         "gestures": request.app.state.gestures.list_gestures(),
-        "high_five_calibration": request.app.state.gestures.get_high_five_calibration(),
     }
-
-
-@app.get("/api/gestures/calibration")
-def get_high_five_calibration_endpoint(request: Request):
-    return {"calibration": request.app.state.gestures.get_high_five_calibration()}
-
-
-@app.post("/api/gestures/calibration")
-def save_high_five_calibration_endpoint(body: dict[str, Any], request: Request):
-    try:
-        saved = request.app.state.gestures.save_high_five_calibration(body or {})
-        return {"ok": True, "calibration": saved}
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(422, str(exc)) from exc
 
 
 # --- SERAPH Generative Scientific Engine 3D (Fases 3 y 4 · Secciones 3 y 5) ---
@@ -2752,7 +2737,7 @@ async def cognitive_architecture_status(request: Request):
             "layers": {
                 "A_reflex": {
                     "name": "SERAPH Reflex Engine",
-                    "scope": "High Five 6-state FSM, palm stop, multilingual STOP/PAUSE/RESUME, Chronos, Math Studio fast DSL",
+                    "scope": "3D pinch/zoom/pan gestures, multilingual STOP/PAUSE/RESUME, Chronos, Math Studio fast DSL",
                     "target_latency_ms": "100-300",
                     "healthy": True,
                 },

@@ -205,26 +205,8 @@
       <p id="cam-state" role="status">Apagada</p>
       <label class="check"><input id="track" type="checkbox"> Seguir movimiento</label>
       <small id="tracking-status" role="status">Seguimiento local desactivado.</small>
-      <label class="check" style="margin-top:.35rem"><input id="reflex-toggle" type="checkbox"> SERAPH Vision &amp; Reflex (High Five 3D · palma = detener · bajar mano = volumen)</label>
-      <small id="reflex-status" role="status">SERAPH Reflex inactivo · La cámara solo se enciende bajo tu autorización y no guarda imágenes.</small>
-      <div class="actions" style="margin-top:.4rem">
-        <button id="btn-test-high-five" type="button" class="secondary">✋ Probar High Five 3D</button>
-        <button id="btn-hf-cal-toggle" type="button" class="secondary" aria-expanded="false">Calibrar High Five</button>
-      </div>
-      <div id="hf-cal-panel" class="hf-cal-panel" hidden>
-        <div class="hf-cal-head">
-          <strong>Calibración visual de High Five</strong>
-          <small id="hf-cal-summary">Umbral adaptativo predeterminado</small>
-        </div>
-        <p id="hf-cal-guide" class="hf-cal-guide">1) Coloca la palma abierta a tu distancia habitual y pulsa «1. Lejos». 2) Acércala a tu punto de choque y pulsa «2. Cerca».</p>
-        <div class="hf-cal-actions">
-          <button id="btn-hf-cal-far" type="button" class="secondary">1. Calibrar lejos (1.5 s)</button>
-          <button id="btn-hf-cal-near" type="button" class="secondary">2. Calibrar cerca (1.5 s)</button>
-          <button id="btn-hf-cal-reset" type="button" class="ghost-btn">Restaurar</button>
-        </div>
-        <label class="check" style="margin-top:.3rem"><input id="hf-auto-contrast" type="checkbox" checked> Auto-contraste ligero en poca luz / aro de luz</label>
-        <pre id="hf-diag-readout" class="hf-diag-readout" role="status">FSM: IDLE · Confianza: -- · Palma: -- · Escala: -- · Vel: -- · Condición: en espera</pre>
-      </div>
+      <label class="check" style="margin-top:.35rem"><input id="reflex-toggle" type="checkbox"> Seguimiento de manos y control gestual 3D (MediaPipe local · pinza 3D)</label>
+      <small id="reflex-status" role="status">Seguimiento de manos inactivo · La cámara solo se enciende bajo tu autorización y no guarda imágenes.</small>
     </div>
     <div class="fields">
       <label for="camera-select">Dispositivo de vídeo</label>

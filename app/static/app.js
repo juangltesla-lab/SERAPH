@@ -5,28 +5,11 @@ import { applyAppearance, configureGraphics, getMode, setBootProgress, setExpres
 import { configureCamera } from "./camera.js";
 import { createGestureController } from "./gesture_controller.js";
 import { createGestureInteractionManager, GESTURE_EVENTS } from "./gesture_manager.js";
-import { createHighFiveOverlay } from "./high_five_fx.js";
 import { createChronosController } from "./chronos_ui.js";
 import { mountSim3DStage } from "./sim3d_stage.js";
 import { renderRichMath, renderUniversalContent } from "./markdown_math.js";
 import { studioStore } from "./studio_store.js";
 
-const highFiveFx = createHighFiveOverlay();
-const PAISA_HIGH_FIVE_PHRASES = [
-  "¡La buena mi socio, nos pillamos!",
-  "¡Esa es, parcero! ¡Choca esos cinco, qué nota!",
-  "¡Hágale pues mi hermano, la buena!",
-  "¡Qué chimba, socio! ¡Todo bien, todo bonito!",
-  "¡Con toda, parce! ¡Ahí estamos firmes!",
-  "¡Epa, mi socio! ¡Así es que se trabaja, pues!",
-];
-let _paisaHfCursor = 0;
-const _paisaAudioCache = new Map();
-function nextPaisaHighFivePhrase() {
-  const p = PAISA_HIGH_FIVE_PHRASES[_paisaHfCursor % PAISA_HIGH_FIVE_PHRASES.length];
-  _paisaHfCursor += 1;
-  return p;
-}
 let labLockedForTurn = false;
 
 const el = (id) => document.getElementById(id);
@@ -615,43 +598,6 @@ const chronosCtrl = createChronosController({
 });
 
 let micSpeechActive = false;
-let pendingHighFiveVoiceTimer = null;
-
-function cancelPendingHighFiveVoice() {
-  if (pendingHighFiveVoiceTimer) {
-    clearTimeout(pendingHighFiveVoiceTimer);
-    pendingHighFiveVoiceTimer = null;
-  }
-}
-
-async function speakPaisaHighFive(phrase) {
-  const txt = String(phrase || "").trim();
-  if (!txt) return;
-  const readEnabled = el("read")?.checked !== false;
-  if (output.pending() || busy || micSpeechActive) return;
-  setSubtitle(txt, { textOnly: !readEnabled });
-  if (!readEnabled) return;
-  try {
-    await unlockAudio();
-    const prov = el("tts-provider-select")?.value === "piper" ? "piper" : "edge";
-    const key = `${prov}:${txt}`;
-    let sample = _paisaAudioCache.get(key);
-    if (!sample) {
-      const resp = await fetch("/api/tts/sample", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: prov, text: txt }),
-      });
-      if (resp.ok) {
-        sample = await resp.json();
-        if (sample?.data) _paisaAudioCache.set(key, sample);
-      }
-    }
-    if (sample?.data && !output.pending() && !busy && !micSpeechActive) {
-      await output.playSample(sample);
-    }
-  } catch {}
-}
 
 // Selector ligero local de microrreacciones expresivas durante el habla (Sección 10 — 0 llamadas extra al LLM)
 function triggerContextualMicroExpression(text) {
@@ -839,7 +785,6 @@ el("subtitles-toggle").onchange = () => {
 };
 
 function silence() {
-  cancelPendingHighFiveVoice();
   cancelBrowserFallback();
   output.stop();
 }
@@ -1383,34 +1328,6 @@ async function handleUiCommand(cmd) {
     ackDetail = `${cmd.chronos.state}:${cmd.chronos.view_mode}`;
     return;
   }
-  if (action === "high_five") {
-    const camOn = cameraControl.isActive();
-    const phrase = String(cmd.phrase || nextPaisaHighFivePhrase());
-    setExpression({ intent: "entusiasmo", intensity: 0.94, gazeTarget: "front" });
-    if (camOn) {
-      if (!globalReflexCtrl.getState().enabled) {
-        void globalReflexCtrl.setEnabled(true, { openCameraIfNeeded: false });
-        if (el("reflex-toggle")) el("reflex-toggle").checked = true;
-      }
-      const pose = globalReflexCtrl.getLastHandPose?.();
-      if (pose?.detected && (performance.now() - (pose.tsMs || 0)) < 1400) {
-        highFiveFx.triggerHighFive({ handX: pose.x, handY: pose.y, withAudio: true, label: `✋ ${phrase}` });
-        ackDetail = "clapped_live";
-      } else {
-        globalReflexCtrl.armHighFive(7500);
-        highFiveFx.enterWaitingPose({ timeoutMs: 7500, label: `✋ ${phrase} Acerca tu mano…` });
-        ackDetail = "waiting_hand";
-      }
-    } else {
-      highFiveFx.triggerHighFive({
-        withAudio: true,
-        label: `✋ ${phrase}`,
-      });
-      ackDetail = "clapped_visual";
-    }
-    ackOk = true;
-    return;
-  }
   if (action === "math_studio_step") {
     const msCtrl = lab.getCalculusCtrl?.()?.getMathStudioCtrl?.();
     if (msCtrl) {
@@ -1794,7 +1711,6 @@ function connect() {
     }
     if (m.type === "mic_speech") {
       micSpeechActive = Boolean(m.active);
-      if (micSpeechActive) cancelPendingHighFiveVoice();
       return;
     }
     if (m.type === "system_notice") {
@@ -1855,7 +1771,6 @@ function connect() {
     if (m.type === "reset") {
       labLockedForTurn = false;
       activeVisionRunId++;
-      cancelPendingHighFiveVoice();
       silence();
       hideSubtitleImmediately();
       activeInterventionId = m.turn || m.request_id || `gen-${m.gen}`;
@@ -2636,83 +2551,6 @@ function pushSensorStatus(partial = {}) {
   }
 }
 
-function handleLocalReflexGesture(ev) {
-  if (!ev) return;
-  const tStart = performance.now();
-  if (ev.type === "high_five") {
-    const phrase = nextPaisaHighFivePhrase();
-    const voiceBusy = Boolean(micSpeechActive || busy || output.pending());
-    const res = highFiveFx.triggerHighFive({
-      handX: ev.x,
-      handY: ev.y,
-      withAudio: true,
-      label: voiceBusy ? "✋ ¡Choca esos cinco!" : `✋ ${phrase}`,
-    });
-    setExpression({ intent: "high_five", intensity: 0.96, gazeTarget: "front", durationMs: 2100 });
-    const st = el("reflex-status");
-    if (st) {
-      st.textContent = voiceBusy
-        ? `✋ High Five sincronizado con tu voz (${Math.round(ev.heldMs || 0)} ms)`
-        : `✋ ${phrase} (${Math.round(ev.heldMs || 0)} ms)`;
-    }
-    // Notificar siempre al backend para unificar despedida/diálogo + High Five en UNA sola respuesta vocal
-    if (ready && socket?.readyState === WebSocket.OPEN) {
-      try {
-        socket.send(JSON.stringify({ type: "gesture_event", gesture: "high_five", timestamp_ms: Date.now() }));
-      } catch {}
-    }
-    // CERO superposición de voces: si el usuario está hablando o SERAPH respondiendo, el backend unifica la voz.
-    // Si estamos en reposo, un breve margen de 180 ms confirma que no empezó una frase antes de hablar el clip paisa.
-    cancelPendingHighFiveVoice();
-    if (!voiceBusy) {
-      pendingHighFiveVoiceTimer = setTimeout(() => {
-        pendingHighFiveVoiceTimer = null;
-        if (!micSpeechActive && !busy && !output.pending()) {
-          void speakPaisaHighFive(phrase);
-        }
-      }, 180);
-    }
-    return { ok: true, action: "high_five", phrase, synchronizedWithVoice: voiceBusy, ...res };
-  }
-  if (ev.type === "palm_stop") {
-    // Interrupción local inmediata (< 500 ms, CERO llamada al LLM)
-    activeVisionRunId++;
-    silence();
-    lab.pauseAllAnimations?.();
-    if (ready && socket?.readyState === WebSocket.OPEN) {
-      control("interrupt");
-    }
-    idle();
-    const totalMs = Math.round((ev.heldMs || 0) + (performance.now() - tStart));
-    const st = el("reflex-status");
-    if (st) st.textContent = `✋ Palma abierta detectada · voz y animaciones detenidas (${totalMs} ms local).`;
-    showSystemToast(`SERAPH Reflex: palma abierta — voz y animaciones detenidas (${totalMs} ms).`, "info");
-    return { ok: true, action: "palm_stop", latencyMs: totalMs };
-  }
-  if (ev.type === "volume_down") {
-    const volEl = el("volume");
-    const muteEl = el("mute");
-    if (volEl) {
-      const cur = Number(volEl.value || 1);
-      if (cur <= 0.26 && muteEl) {
-        muteEl.checked = true;
-        output.volume();
-        showSystemToast("SERAPH Reflex: gesto descendente — audio silenciado.", "info");
-      } else {
-        if (muteEl) muteEl.checked = false;
-        const nextV = Math.max(0.05, cur - 0.25);
-        volEl.value = nextV.toFixed(2);
-        output.volume();
-        showSystemToast(`SERAPH Reflex: volumen reducido a ${Math.round(nextV * 100)}%.`, "info");
-      }
-    }
-    const st = el("reflex-status");
-    if (st) st.textContent = "👇 Gesto descendente detectado · volumen reducido.";
-    return { ok: true, action: "volume_down" };
-  }
-  return null;
-}
-
 const cameraControl = configureCamera({
   render: (panel, result) => renderRichMath(panel, result),
   deviceMetric,
@@ -2749,23 +2587,20 @@ function syncUniversalGestureContext(ctx = {}) {
 
 let handPillStaleTimer = 0;
 
-// Controlador global ÚNICO de SERAPH Vision + Reflex + Gestos Universales (reutiliza el mismo <video> de cameraControl)
+// Controlador global ÚNICO de visión y gestos 3D (reutiliza el mismo <video> de cameraControl)
 const globalReflexCtrl = createGestureController({
   cameraControl,
-  isBusyForStop: () => Boolean(output.pending() > 0 || busy),
   isVoiceActive: () => Boolean(micSpeechActive || busy || output.pending() > 0),
   onRotate: (delta) => gestureManager?.handleDragDelta?.(delta),
   onTwoHandZoom: (ev) => gestureManager?.handleTwoHandZoom?.(ev),
+  onTwoHandPan: (ev) => gestureManager?.handleTwoHandPan?.(ev),
   onHandPose: (pose) => {
-    if (pose?.detected && highFiveFx.isActive()) {
-      highFiveFx.updateHandTarget(pose.x, pose.y);
-    }
     gestureManager?.handleHandPose?.(pose);
     const pillTxt = el("pill-camera-text");
     if (pillTxt && cameraControl.isActive()) {
       clearTimeout(handPillStaleTimer);
       if (pose?.detected) {
-        pillTxt.textContent = pose.isOpenPalm ? "Cámara · ✋ Palma lista" : "Cámara · Mano detectada";
+        pillTxt.textContent = "Cámara · Mano detectada";
         handPillStaleTimer = setTimeout(() => {
           if (cameraControl.isActive() && el("pill-camera-text")) {
             el("pill-camera-text").textContent = "Cámara · Visión activa";
@@ -2776,25 +2611,13 @@ const globalReflexCtrl = createGestureController({
       }
     }
   },
-  onHighFiveDiagnostics: (diag) => {
-    const out = el("hf-diag-readout");
-    if (!out || !diag) return;
-    out.textContent =
-      `FSM: ${diag.fsmState} · Conf: ${Math.round((diag.handConfidence || 0) * 100)}% · ` +
-      `Palma: ${Math.round((diag.openPalmConfidence || 0) * 100)}% · ` +
-      `Escala: ${(diag.smoothedSize || 0).toFixed(3)} (×${(diag.scaleGrowth || 1).toFixed(2)}) · ` +
-      `Vel: ${Math.round((diag.relativeApproachVel || 0) * 100)}%/s · ` +
-      `Luz: ${diag.lightingProfile || "normal"} (${Math.round(diag.ambientLuma || 0)})\n` +
-      `Condición: ${diag.rejectionReason || "ok"} · Cont: ${diag.trackingContinuity || 0}f · Gap: ${diag.missGapMs || 0} ms`;
-  },
-  onReflex: (ev) => (gestureManager ? gestureManager.handleReflex(ev) : handleLocalReflexGesture(ev)),
   onStateChange: (snap) => {
     gestureManager?.handleControllerState?.(snap);
     const st = el("reflex-status");
     if (st) {
       st.textContent = snap.enabled
-        ? `SERAPH Vision & Gestos activos · ${snap.uiStatus} (${snap.executionMode}/${snap.delegate})`
-        : "SERAPH Reflex inactivo · La cámara solo se enciende bajo tu autorización y no guarda imágenes.";
+        ? `Seguimiento de manos y gestos 3D activo · ${snap.uiStatus} (${snap.executionMode}/${snap.delegate})`
+        : "Seguimiento de manos inactivo · La cámara solo se enciende bajo tu autorización y no guarda imágenes.";
     }
     pushSensorStatus({
       gestures_enabled: Boolean(gestureManager?.getStatus?.()?.universalEnabled),
@@ -2805,11 +2628,10 @@ const globalReflexCtrl = createGestureController({
     });
   },
 });
-globalReflexCtrl.configure({ manipulationEnabled: false, reflexEnabled: true });
+globalReflexCtrl.configure({ manipulationEnabled: false });
 
 gestureManager = createGestureInteractionManager({
   gestureController: globalReflexCtrl,
-  onGlobalReflex: (ev) => handleLocalReflexGesture(ev.rawEvent || ev),
   onStatusChange: (snap) => {
     const btn = el("lab-gesture-toggle");
     if (btn) {
@@ -2917,11 +2739,10 @@ cameraControl.onStateChange((cam) => {
   const camJustTurnedOff = !camNow && _prevCamActiveForReflex;
   _prevCamActiveForReflex = camNow;
   // Privacidad intacta (inicia apagada); una vez el usuario enciende la cámara explícitamente,
-  // SERAPH Vision + High Five + Reflex quedan automáticamente activos ("en onda") sin pasos manuales extra.
+  // el seguimiento de manos y los gestos 3D quedan listos sin pasos manuales extra.
   // Solo apagar el controlador si la cámara realmente pasó de encendida a apagada (nunca en eventos intermedios
   // como enumerate() o setGestureProfile() mientras se está iniciando).
   if (camNow) {
-    highFiveFx.prewarm?.();
     if (!userDisabledReflexManually && !globalReflexCtrl.getState().enabled) {
       if (el("reflex-toggle")) el("reflex-toggle").checked = true;
       void globalReflexCtrl.setEnabled(true, { openCameraIfNeeded: false });
@@ -2942,117 +2763,13 @@ if (reflexChk) {
     await globalReflexCtrl.setEnabled(want, { openCameraIfNeeded: true });
   };
 }
-const testHighFiveBtn = el("btn-test-high-five");
-if (testHighFiveBtn) {
-  testHighFiveBtn.onclick = () => {
-    toggleSheet(null, false);
-    const phrase = nextPaisaHighFivePhrase();
-    highFiveFx.triggerHighFive({ withAudio: true, label: `✋ ${phrase}` });
-    setExpression({ intent: "high_five", intensity: 0.96, gazeTarget: "front", durationMs: 2100 });
-    void speakPaisaHighFive(phrase);
-  };
-}
-
-// --- Calibrador visual de High Five + persistencia en servidor (Fase 1 · Sección 8) ---
-function updateHighFiveCalSummary(cal = globalReflexCtrl.getCalibration?.()) {
-  const sum = el("hf-cal-summary");
-  if (!sum || !cal) return;
-  const tag = cal.calibrated ? "Calibrado" : "Predeterminado adaptativo";
-  sum.textContent = `${tag} · lejos ${Number(cal.farScale).toFixed(3)} → cerca ${Number(cal.nearScale).toFixed(3)} · ×${Number(cal.minScaleGrowth).toFixed(2)}`;
-}
-updateHighFiveCalSummary();
-
-async function persistHighFiveCalibration(cal) {
-  try {
-    await fetch("/api/gestures/calibration", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(cal),
-    });
-  } catch {}
-}
-
-// Sincronizar calibración guardada desde el backend si existe
-fetch("/api/gestures/calibration")
-  .then((r) => (r.ok ? r.json() : null))
-  .then((data) => {
-    if (data?.calibration?.calibrated) {
-      const applied = globalReflexCtrl.applyCalibration(data.calibration, { persist: true });
-      updateHighFiveCalSummary(applied);
-    }
-  })
-  .catch(() => {});
-
-const hfCalToggleBtn = el("btn-hf-cal-toggle");
-const hfCalPanel = el("hf-cal-panel");
-if (hfCalToggleBtn && hfCalPanel) {
-  hfCalToggleBtn.onclick = () => {
-    const nextOpen = hfCalPanel.hidden;
-    hfCalPanel.hidden = !nextOpen;
-    hfCalToggleBtn.setAttribute("aria-expanded", String(nextOpen));
-    updateHighFiveCalSummary();
-  };
-}
-
-async function runGuidedHighFiveCalibrationStep(step) {
-  const guide = el("hf-cal-guide");
-  if (!cameraControl.isActive()) {
-    if (guide) guide.textContent = "Encendiendo cámara para calibración visual…";
-    await globalReflexCtrl.setEnabled(true, { openCameraIfNeeded: true });
-  } else if (!globalReflexCtrl.getState().enabled) {
-    await globalReflexCtrl.setEnabled(true, { openCameraIfNeeded: false });
-  }
-  const label = step === "far" ? "DISTANTE" : "CERCANA";
-  if (guide) guide.textContent = `Mantén la palma abierta en posición ${label} durante 1.5 s…`;
-  globalReflexCtrl.startCalibrationCapture(step, {
-    durationMs: 1500,
-    onProgress: (p) => {
-      if (guide) {
-        guide.textContent = `Capturando posición ${label}: ${Math.round(p.progress * 100)}% (${p.sampleCount} muestras · escala ${p.currentScale.toFixed(3)})`;
-      }
-    },
-    onDone: (res) => {
-      if (guide) guide.textContent = res.message;
-      updateHighFiveCalSummary(res.calibration);
-      if (res.ok && res.calibration) {
-        void persistHighFiveCalibration(res.calibration);
-        showSystemToast(res.message, "info");
-      }
-    },
-  });
-}
-
-if (el("btn-hf-cal-far")) el("btn-hf-cal-far").onclick = () => void runGuidedHighFiveCalibrationStep("far");
-if (el("btn-hf-cal-near")) el("btn-hf-cal-near").onclick = () => void runGuidedHighFiveCalibrationStep("near");
-if (el("btn-hf-cal-reset")) {
-  el("btn-hf-cal-reset").onclick = () => {
-    const resetCal = globalReflexCtrl.resetCalibration();
-    updateHighFiveCalSummary(resetCal);
-    void persistHighFiveCalibration(resetCal);
-    if (el("hf-cal-guide")) el("hf-cal-guide").textContent = "Calibración restaurada a umbrales adaptativos base.";
-  };
-}
-if (el("hf-auto-contrast")) {
-  el("hf-auto-contrast").onchange = (ev) => {
-    globalReflexCtrl.configure({ hfAutoContrast: Boolean(ev.target.checked) });
-  };
-}
 
 window.__SERAPH_REFLEX__ = {
   controller: globalReflexCtrl,
   getSensorState: () => ({ ...sensorStateCache }),
-  getHighFiveDiagnostics: () => globalReflexCtrl.getHighFiveDiagnostics(),
-  getHighFiveLog: () => globalReflexCtrl.getHighFiveLog(),
-  applyCalibration: (cal) => {
-    const out = globalReflexCtrl.applyCalibration(cal);
-    updateHighFiveCalSummary(out);
-    return out;
-  },
-  getCalibration: () => globalReflexCtrl.getCalibration(),
   triggerSynthetic: (landmarks, ts, handed = "Right", conf = 0.92, allHands = null) =>
     globalReflexCtrl.processLandmarks(landmarks, ts, handed, conf, allHands),
 };
-window.__SERAPH_HIGH_FIVE__ = highFiveFx;
 
 // ---------- Configuración de Motor Cognitivo Híbrido (Gemini + Local) ----------
 async function refreshAiStatus(discover = false) {

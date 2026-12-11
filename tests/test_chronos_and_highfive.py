@@ -1,4 +1,4 @@
-"""Pruebas unitarias e integración de SERAPH Chronos y optimización High Five Paisa."""
+"""Pruebas unitarias e integración de SERAPH Chronos y eliminación de High Five."""
 from __future__ import annotations
 
 import asyncio
@@ -6,7 +6,7 @@ import time
 import unittest
 
 from app.cognitive.chronos import ChronosTimer, parse_chronos_command, parse_spanish_duration_seconds
-from app.cognitive.fast_router import PAISA_HIGH_FIVE_PHRASES, fast_command_router
+from app.cognitive.fast_router import fast_command_router
 from app.tools import tool_registry
 
 
@@ -141,15 +141,9 @@ class TestChronosAndHighFive(unittest.TestCase):
         self.assertTrue(r4["ok"])
         self.assertEqual(r4["data"]["chronos"]["state"], "idle")
 
-    def test_high_five_rotates_paisa_expressions(self):
-        seen = set()
-        for _ in range(4):
-            c = fast_command_router.route("high five")
-            self.assertIsNotNone(c)
-            self.assertEqual(c["action"], "high_five")
-            self.assertIn(c["reply"], PAISA_HIGH_FIVE_PHRASES)
-            seen.add(c["reply"])
-        self.assertGreaterEqual(len(seen), 3)
+    def test_high_five_route_removed(self):
+        self.assertIsNone(fast_command_router.route("high five"))
+        self.assertIsNone(fast_command_router.route("choca las cinco"))
 
 
 if __name__ == "__main__":

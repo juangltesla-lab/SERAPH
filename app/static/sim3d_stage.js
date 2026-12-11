@@ -1322,7 +1322,7 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   function setActive(flag) {
     const next = Boolean(flag);
     active = next;
-    // Jamás pausar el GestureController global compartido al salir de Sim3D (rompería CAD Studio y High Five)
+    // Jamás pausar el GestureController global compartido al salir de Sim3D (rompería CAD Studio y Simulación)
     if (ownsGestureCtrl) {
       gestureCtrl.setVisible(next);
     } else if (next) {

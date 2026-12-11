@@ -321,21 +321,19 @@ process.exit(0);
         self.assertFalse(failed["fabricated"])
         self.assertEqual(failed["error_type"], "ZeroDivisionError")
 
-    def test_i_high_five_twenty_positives_and_twenty_negatives(self):
-        """Prueba I: 20 aproximaciones válidas de High Five y 20 gestos negativos con calibración adaptativa."""
+    def test_i_open_palm_never_interrupts_and_dynamic_sim3d_filtering(self):
+        """Verifica eliminación total de High Five / palma abierta STOP, filtro anti-fantasma y detección 3D/2D dinámica."""
         node = shutil.which("node")
         self.assertIsNotNone(node)
         script = r"""
 globalThis.document = { hidden: false, createElement: () => ({ width: 320, height: 240, getContext: () => ({ drawImage() {}, filter: 'none' }) }), addEventListener() {}, removeEventListener() {} };
 globalThis.performance = globalThis.performance || { now: () => Date.now() };
-const store = new Map();
-globalThis.localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
 import { createGestureController } from './app/static/gesture_controller.js';
+import { createGestureInteractionManager, GESTURE_EVENTS } from './app/static/gesture_manager.js';
 
-function makeHand({ cx = 0.5, cy = 0.55, scale = 0.11, open = true, upright = true, pinch = false, aspect = 0.72 } = {}) {
+function makeHand({ cx = 0.5, cy = 0.55, scale = 0.11, open = true, aspect = 0.65 } = {}) {
   const lm = Array.from({ length: 21 }, () => ({ x: cx, y: cy, z: 0 }));
-  const dir = upright ? -1 : 1;
-  lm[0] = { x: cx, y: cy - dir * scale * 0.95, z: 0 };
+  lm[0] = { x: cx, y: cy + scale * 0.95, z: 0 };
   lm[5] = { x: cx - scale * aspect * 0.5, y: cy, z: 0 };
   lm[9] = { x: cx, y: cy, z: 0 };
   lm[13] = { x: cx + scale * aspect * 0.25, y: cy, z: 0 };
@@ -346,101 +344,6 @@ function makeHand({ cx = 0.5, cy = 0.55, scale = 0.11, open = true, upright = tr
   for (let i = 0; i < 4; i++) {
     const [tip, pip] = pairs[i];
     const fx = cx + xs[i] * scale * aspect;
-    lm[pip] = { x: fx, y: cy + dir * scale * 0.45, z: 0 };
-    lm[tip] = { x: fx, y: cy + dir * scale * (0.45 + 0.55 * ext), z: 0 };
-  }
-  lm[4] = pinch ? { x: lm[8].x - 0.01 * scale, y: lm[8].y, z: 0 }
-    : (open ? { x: lm[5].x - scale * 0.45, y: cy + dir * scale * 0.25, z: 0 } : { x: lm[5].x + scale * 0.1, y: cy + dir * scale * 0.1, z: 0 });
-  return lm;
-}
-
-const lights = ['normal', 'low', 'bright_ring'];
-let tp = 0, fp = 0;
-for (let i = 0; i < 20; i++) {
-  store.clear();
-  const events = [];
-  const ctrl = createGestureController({ cameraControl: { isActive: () => true, onStateChange: () => () => {} }, isBusyForStop: () => true, onReflex: (e) => events.push(e) });
-  await ctrl.setEnabled(true, { openCameraIfNeeded: false });
-  const light = lights[i % 3];
-  const far = 0.095 + (i % 4) * 0.012;
-  const near = far * (1.28 + (i % 5) * 0.06);
-  const conf = light === 'low' ? 0.60 : (light === 'bright_ring' ? 0.70 : 0.86);
-  ctrl.applyCalibration({ farScale: far, nearScale: near * 0.96, lightingProfile: light }, { persist: false });
-  let ts = 1000;
-  for (let r = 0; r < 2; r++) ctrl.processLandmarks(makeHand({ scale: far }), ts += 50, 'Right', conf);
-  for (let s = 1; s <= 7; s++) {
-    ts += 55;
-    if (s === 4 && light === 'low') { ctrl.processLandmarks(null, ts, null, 0); ts += 55; ctrl.processLandmarks(null, ts, null, 0); continue; }
-    ctrl.processLandmarks(makeHand({ cx: 0.5 + 0.02 * (s / 7), scale: far + (near - far) * (s / 7) }), ts, 'Right', conf);
-  }
-  for (let h = 0; h < 3; h++) ctrl.processLandmarks(makeHand({ scale: near }), ts += 55, 'Right', conf);
-  if (events.filter((e) => e.type === 'high_five').length === 1) tp++;
-  ctrl.destroy();
-}
-
-const negKinds = [
-  'static_far', 'static_mid', 'static_near', 'jitter', 'wave1', 'wave2', 'wave_scale', 'recede',
-  'fist', 'pinch', 'inverted', 'profile', 'gesticulate', 'stop_hold', 'swipe_down', 'tiny',
-  'long_loss', 'hold_post_trigger', 'low_conf', 'slow_drift'
-];
-for (const k of negKinds) {
-  store.clear();
-  const events = [];
-  const ctrl = createGestureController({ cameraControl: { isActive: () => true, onStateChange: () => () => {} }, isBusyForStop: () => true, onReflex: (e) => events.push(e) });
-  await ctrl.setEnabled(true, { openCameraIfNeeded: false });
-  let ts = 1000, allowed = 0;
-  if (k.startsWith('static')) { const sc = k === 'static_far' ? 0.11 : (k === 'static_mid' ? 0.15 : 0.24); for (let i = 0; i < 20; i++) ctrl.processLandmarks(makeHand({ scale: sc }), ts += 55, 'Right', 0.9); }
-  else if (k === 'jitter') { for (let i = 0; i < 20; i++) ctrl.processLandmarks(makeHand({ scale: 0.14 + (i % 2 ? 0.004 : -0.004) }), ts += 55, 'Right', 0.9); }
-  else if (k.startsWith('wave')) { for (let i = 0; i < 18; i++) ctrl.processLandmarks(makeHand({ cx: 0.5 + Math.sin(i * 1.1) * 0.14, scale: 0.12 + (k === 'wave_scale' ? i * 0.0025 : 0) }), ts += 50, 'Right', 0.9); }
-  else if (k === 'recede') { for (let i = 0; i < 12; i++) ctrl.processLandmarks(makeHand({ scale: 0.20 - i * 0.009 }), ts += 55, 'Right', 0.9); }
-  else if (k === 'fist') { for (let i = 0; i < 10; i++) ctrl.processLandmarks(makeHand({ open: false, scale: 0.10 + i * 0.012 }), ts += 55, 'Right', 0.9); }
-  else if (k === 'pinch') { for (let i = 0; i < 10; i++) ctrl.processLandmarks(makeHand({ pinch: true, scale: 0.10 + i * 0.012 }), ts += 55, 'Right', 0.9); }
-  else if (k === 'inverted') { for (let i = 0; i < 10; i++) ctrl.processLandmarks(makeHand({ upright: false, scale: 0.10 + i * 0.012 }), ts += 55, 'Right', 0.9); }
-  else if (k === 'profile') { for (let i = 0; i < 10; i++) ctrl.processLandmarks(makeHand({ aspect: 0.22, scale: 0.10 + i * 0.012 }), ts += 55, 'Right', 0.9); }
-  else if (k === 'gesticulate') { for (let i = 0; i < 20; i++) ctrl.processLandmarks(makeHand({ cx: 0.35 + (i % 6) * 0.06, cy: 0.5 + Math.cos(i) * 0.08, scale: 0.11 + Math.sin(i) * 0.01 }), ts += 55, 'Right', 0.9); }
-  else if (k === 'stop_hold') { for (let i = 0; i < 12; i++) ctrl.processLandmarks(makeHand({ scale: 0.15 }), ts += 55, 'Right', 0.92); }
-  else if (k === 'swipe_down') { for (let i = 0; i < 10; i++) ctrl.processLandmarks(makeHand({ cy: 0.30 + i * 0.04, scale: 0.14 }), ts += 55, 'Right', 0.9); }
-  else if (k === 'tiny') { for (let i = 0; i < 10; i++) ctrl.processLandmarks(makeHand({ scale: 0.11 + i * 0.001 }), ts += 55, 'Right', 0.9); }
-  else if (k === 'long_loss') { for (let i = 0; i < 4; i++) ctrl.processLandmarks(makeHand({ scale: 0.11 + i * 0.01 }), ts += 55, 'Right', 0.9); for (let i = 0; i < 8; i++) ctrl.processLandmarks(null, ts += 60, null, 0); ctrl.processLandmarks(makeHand({ scale: 0.19 }), ts += 55, 'Right', 0.9); }
-  else if (k === 'hold_post_trigger') { allowed = 1; for (let i = 0; i < 8; i++) ctrl.processLandmarks(makeHand({ scale: 0.11 + i * 0.012 }), ts += 55, 'Right', 0.9); for (let i = 0; i < 36; i++) ctrl.processLandmarks(makeHand({ scale: 0.195 }), ts += 60, 'Right', 0.9); }
-  else if (k === 'low_conf') { for (let i = 0; i < 10; i++) ctrl.processLandmarks(makeHand({ scale: 0.10 + i * 0.012 }), ts += 55, 'Right', 0.45); }
-  else if (k === 'slow_drift') { for (let i = 0; i < 32; i++) ctrl.processLandmarks(makeHand({ scale: 0.11 + i * 0.001 }), ts += 70, 'Right', 0.9); }
-  if (events.filter((e) => e.type === 'high_five').length > allowed) fp++;
-  ctrl.destroy();
-}
-console.log(JSON.stringify({ tp, fp }));
-"""
-        proc = subprocess.run([node, "--input-type=module", "-e", script], cwd=str(ROOT), capture_output=True, text=True, timeout=25)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        res = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertEqual(res["tp"], 20, res)
-        self.assertEqual(res["fp"], 0, res)
-
-    def test_i2_high_five_all_xyz_heights_speeds_phantom_filter_and_dynamic_sim3d(self):
-        """Verifica High Five en todas las alturas/posiciones XYZ (lento y rápido), cero falsas palmas fantasma y detección 3D/2D dinámica en Simulación."""
-        node = shutil.which("node")
-        self.assertIsNotNone(node)
-        script = r"""
-globalThis.document = { hidden: false, createElement: () => ({ width: 320, height: 240, getContext: () => ({ drawImage() {}, filter: 'none' }) }), addEventListener() {}, removeEventListener() {} };
-globalThis.performance = globalThis.performance || { now: () => Date.now() };
-const store = new Map();
-globalThis.localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
-import { createGestureController } from './app/static/gesture_controller.js';
-import { createGestureInteractionManager } from './app/static/gesture_manager.js';
-
-function makeHand({ cx = 0.5, cy = 0.55, scale = 0.11, open = true, aspect = 0.65, tiltX = 0 } = {}) {
-  const lm = Array.from({ length: 21 }, () => ({ x: cx, y: cy, z: 0 }));
-  lm[0] = { x: cx - tiltX * scale, y: cy + scale * 0.95, z: 0 };
-  lm[5] = { x: cx - scale * aspect * 0.5, y: cy, z: 0 };
-  lm[9] = { x: cx, y: cy, z: 0 };
-  lm[13] = { x: cx + scale * aspect * 0.25, y: cy, z: 0 };
-  lm[17] = { x: cx + scale * aspect * 0.5, y: cy + 0.01 * scale, z: 0 };
-  const ext = open ? 1.0 : 0.08;
-  const xs = [-0.45, -0.1, 0.22, 0.52];
-  const pairs = [[8, 6], [12, 10], [16, 14], [20, 18]];
-  for (let i = 0; i < 4; i++) {
-    const [tip, pip] = pairs[i];
-    const fx = cx + xs[i] * scale * aspect + tiltX * 0.35 * scale;
     lm[pip] = { x: fx, y: cy - scale * 0.45, z: 0 };
     lm[tip] = { x: fx, y: cy - scale * (0.45 + 0.55 * ext), z: 0 };
   }
@@ -450,56 +353,38 @@ function makeHand({ cx = 0.5, cy = 0.55, scale = 0.11, open = true, aspect = 0.6
   return lm;
 }
 
-// 1. 12 pruebas reales en distintas alturas Y (baja levantando hacia cámara, media, alta), X (izq/centro/der) y velocidades (rápida ~180 ms y lenta ~1.2 s)
-const scenarios = [
-  { name: 'low_lift_slow', x0: 0.50, y0: 0.86, y1: 0.46, far: 0.095, near: 0.168, steps: 14, dt: 80, openAt: 2 },
-  { name: 'low_lift_fast', x0: 0.52, y0: 0.84, y1: 0.44, far: 0.100, near: 0.175, steps: 4,  dt: 50, openAt: 0 },
-  { name: 'chest_normal_slow', x0: 0.48, y0: 0.72, y1: 0.52, far: 0.105, near: 0.170, steps: 12, dt: 85, openAt: 1 },
-  { name: 'chest_normal_fast', x0: 0.50, y0: 0.70, y1: 0.54, far: 0.105, near: 0.178, steps: 4,  dt: 55, openAt: 0 },
-  { name: 'left_low', x0: 0.20, y0: 0.80, y1: 0.55, far: 0.098, near: 0.168, steps: 7, dt: 65, openAt: 1 },
-  { name: 'right_low', x0: 0.80, y0: 0.80, y1: 0.55, far: 0.098, near: 0.168, steps: 7, dt: 65, openAt: 1 },
-  { name: 'left_high', x0: 0.22, y0: 0.26, y1: 0.24, far: 0.100, near: 0.170, steps: 6, dt: 60, openAt: 0 },
-  { name: 'right_high', x0: 0.78, y0: 0.26, y1: 0.28, far: 0.100, near: 0.170, steps: 6, dt: 60, openAt: 0 },
-  { name: 'tilted_palm_low', x0: 0.45, y0: 0.78, y1: 0.48, far: 0.100, near: 0.172, steps: 8, dt: 65, openAt: 1, tiltX: 0.35, aspect: 0.45 },
-  { name: 'slight_angle_far', x0: 0.55, y0: 0.65, y1: 0.45, far: 0.088, near: 0.160, steps: 9, dt: 70, openAt: 1, aspect: 0.34 },
-  { name: 'high_center_fast', x0: 0.50, y0: 0.25, y1: 0.30, far: 0.105, near: 0.175, steps: 4, dt: 50, openAt: 0 },
-  { name: 'mid_closer_base', x0: 0.50, y0: 0.62, y1: 0.50, far: 0.135, near: 0.195, steps: 7, dt: 65, openAt: 0 },
-];
-let xyzPass = 0;
-const xyzFailed = [];
-for (const sc of scenarios) {
-  store.clear();
-  const events = [];
-  const ctrl = createGestureController({ cameraControl: { isActive: () => true, onStateChange: () => () => {} }, onReflex: (e) => events.push(e) });
-  await ctrl.setEnabled(true, { openCameraIfNeeded: false });
-  let ts = 1000;
-  for (let i = 0; i <= sc.steps; i++) {
-    const f = i / sc.steps;
-    const isOpen = i >= sc.openAt;
-    ctrl.processLandmarks(
-      makeHand({ cx: sc.x0, cy: sc.y0 + (sc.y1 - sc.y0) * f, scale: sc.far + (sc.near - sc.far) * f, open: isOpen, aspect: sc.aspect || 0.65, tiltX: sc.tiltX || 0 }),
-      ts += sc.dt,
-      'Right',
-      0.86
-    );
+// 1. Palma abierta (estática, acercándose o bajando) jamás dispara High Five, palm_stop ni volume_down
+const emitted = [];
+const ctrl = createGestureController({
+  cameraControl: { isActive: () => true, onStateChange: () => () => {} },
+  onRotate: (d) => emitted.push({ type: 'rotate', d }),
+  onHandPose: () => {},
+});
+await ctrl.setEnabled(true, { openCameraIfNeeded: false });
+let ts = 1000;
+for (let rep = 0; rep < 3; rep++) {
+  for (let i = 0; i < 12; i++) {
+    const r = ctrl.processLandmarks(makeHand({ scale: 0.10 + i * 0.014, open: true }), ts += 60, 'Right', 0.94);
+    if (r.reflexEvent) emitted.push(r.reflexEvent);
   }
-  ctrl.processLandmarks(makeHand({ cx: sc.x0, cy: sc.y1, scale: sc.near, open: true, aspect: sc.aspect || 0.65 }), ts += sc.dt, 'Right', 0.86);
-  if (events.filter((e) => e.type === 'high_five').length === 1) xyzPass++;
-  else xyzFailed.push({ name: sc.name, diag: ctrl.getHighFiveDiagnostics().slice(-1)[0] });
-  ctrl.destroy();
+  for (let i = 0; i < 12; i++) {
+    const r = ctrl.processLandmarks(makeHand({ cy: 0.3 + i * 0.04, scale: 0.16, open: true }), ts += 60, 'Right', 0.94);
+    if (r.reflexEvent) emitted.push(r.reflexEvent);
+  }
 }
+ctrl.destroy();
 
-// 2. Filtro anti-palma fantasma: 1 frame aislado o baja confianza NO debe activar detected/isOpenPalm
+// 2. Filtro anti-palma fantasma: 1 frame aislado o baja confianza NO debe activar detected
 let phantomFlagged = false;
 const pCtrl = createGestureController({
   cameraControl: { isActive: () => true, onStateChange: () => () => {} },
-  onHandPose: (p) => { if (p.detected || p.isOpenPalm) phantomFlagged = true; },
+  onHandPose: (p) => { if (p.detected) phantomFlagged = true; },
 });
 await pCtrl.setEnabled(true, { openCameraIfNeeded: false });
-pCtrl.processLandmarks(makeHand({ scale: 0.12 }), 2000, 'Right', 0.50); // baja confianza
-pCtrl.processLandmarks(makeHand({ scale: 0.12 }), 2060, 'Right', 0.52); // baja confianza
+pCtrl.processLandmarks(makeHand({ scale: 0.12 }), 2000, 'Right', 0.50);
+pCtrl.processLandmarks(makeHand({ scale: 0.12 }), 2060, 'Right', 0.52);
 pCtrl.processLandmarks(null, 2120, null, 0);
-pCtrl.processLandmarks(makeHand({ scale: 0.12 }), 2180, 'Right', 0.90); // 1 único frame aislado (debe exigir >= 2)
+pCtrl.processLandmarks(makeHand({ scale: 0.12 }), 2180, 'Right', 0.90);
 pCtrl.destroy();
 
 // 3. Detección dinámica 3D vs 2D en pestaña Simulación + auto-anexado con cámara encendida
@@ -523,19 +408,16 @@ mgr.registerAdapter('sim', {
     return { handled: false };
   },
 });
-// Con escena 3D y cámara encendida -> se anexa automáticamente
 const st3d = mgr.setActiveTarget({ moduleId: 'sim', autoAttachIfCameraOn: true, cameraActive: true });
 const manipCfg3d = manipCfg;
 const r3d = mgr.handleDragDelta({ dYaw: 0.2, dPitch: 0.1 });
-// Cambiar a simulación 2D -> se filtra automáticamente y bloquea manipulación
 simIs3D = false;
 const st2d = mgr.setActiveTarget({ moduleId: 'sim', autoAttachIfCameraOn: true, cameraActive: true });
 const r2d = mgr.handleDragDelta({ dYaw: 0.2, dPitch: 0.1 });
 
 console.log(JSON.stringify({
-  xyzPass,
-  xyzTotal: scenarios.length,
-  xyzFailed,
+  hasHighFiveEvent: Boolean(GESTURE_EVENTS.HIGH_FIVE),
+  openPalmSideEffects: emitted.length,
   phantomClean: !phantomFlagged,
   sim3dAutoAttached: Boolean(st3d.activeAdapterIs3D && st3d.manipulationActive && manipCfg3d && r3d.handled && rotCount === 1),
   sim2dFiltered: Boolean(!st2d.activeAdapterIs3D && !st2d.manipulationActive && !manipCfg && !r2d.handled && r2d.detail === 'requires_3d_engine'),
@@ -545,7 +427,8 @@ process.exit(0);
         proc = subprocess.run([node, "--input-type=module", "-e", script], cwd=str(ROOT), capture_output=True, text=True, timeout=25)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         res = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertEqual(res["xyzPass"], res["xyzTotal"], res)
+        self.assertFalse(res["hasHighFiveEvent"], res)
+        self.assertEqual(res["openPalmSideEffects"], 0, res)
         self.assertTrue(res["phantomClean"], res)
         self.assertTrue(res["sim3dAutoAttached"], res)
         self.assertTrue(res["sim2dFiltered"], res)

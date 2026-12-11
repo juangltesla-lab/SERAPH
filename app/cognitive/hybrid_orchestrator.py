@@ -235,7 +235,7 @@ class HybridCognitiveOrchestrator:
             "layers": {
                 "A_reflex": {
                     "name": "SERAPH Reflex Engine",
-                    "scope": "High Five 6-state FSM, palm stop, multilingual STOP/PAUSE/RESUME, Chronos, Math Studio fast DSL",
+                    "scope": "3D pinch/zoom/pan gestures, multilingual STOP/PAUSE/RESUME, Chronos, Math Studio fast DSL",
                     "target_latency_ms": "100-300",
                     "healthy": self.governor.subsystem_health["reflex_engine"]["ok"],
                 },

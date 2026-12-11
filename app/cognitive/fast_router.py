@@ -27,23 +27,6 @@ from .math_scene_dsl import (
 )
 from .multilingual import normalize_multilingual_intent
 
-PAISA_HIGH_FIVE_PHRASES: tuple[str, ...] = (
-    "¡La buena mi socio, nos pillamos!",
-    "¡Esa es, parcero! ¡Choca esos cinco, qué nota!",
-    "¡Hágale pues mi hermano, la buena!",
-    "¡Qué chimba, socio! ¡Todo bien, todo bonito!",
-    "¡Con toda, parce! ¡Ahí estamos firmes!",
-    "¡Epa, mi socio! ¡Así es que se trabaja, pues!",
-)
-_PAISA_HF_IDX = 0
-
-
-def next_paisa_high_five_phrase() -> str:
-    global _PAISA_HF_IDX
-    phrase = PAISA_HIGH_FIVE_PHRASES[_PAISA_HF_IDX % len(PAISA_HIGH_FIVE_PHRASES)]
-    _PAISA_HF_IDX += 1
-    return phrase
-
 # ---------------------------------------------------------------------------
 # 1. Normalización y clasificación de intención docente (Sección 3)
 # ---------------------------------------------------------------------------
@@ -59,12 +42,6 @@ def _norm(text: str) -> str:
     clean = re.sub(r"(?:\s*[,.:;]?\s*por\s+favor)+$", "", clean, flags=re.I)
     return re.sub(r"[¿?¡!.,;]+$", "", clean).strip().lower()
 
-
-HIGH_FIVE_PATTERNS = re.compile(
-    r"\b(?:high\s*five|hi\s*five|hai\s*faiv|jai\s*fai|choca(?:me)?\s+(?:las|los|esos)\s+cinco|"
-    r"chocalas|dame\s+(?:esos|los|las)?\s*cinco|choquemos\s+(?:los|las)\s+cinco|cinco\s+arriba)\b",
-    re.I,
-)
 
 ACTION_VERBS_RE = (
     r"\b(?:demuestra|demostracion|muestra|muestrame|ilustra|abre|abreme|visualiza|visualizacion|"
@@ -429,30 +406,6 @@ class FastCommandRouter:
                 chronos_cmd = dict(chronos_cmd, reply="", silent=True)
             return chronos_cmd
 
-        # A2. Gesto interactivo High Five multilingüe ("high five", "choca las cinco", "gib mir fünf", "ハイタッチ")
-        if HIGH_FIVE_PATTERNS.search(q) or (multi_cmd is not None and multi_cmd.get("action") == "high_five"):
-            has_farewell = bool(re.search(
-                r"\b(?:chao|chau|adios|hasta\s+luego|nos\s+vemos|nos\s+pillamos|terminamos(?:\s+la\s+clase)?|"
-                r"cerramos\s+la\s+clase|buen\s+trabajo|gracias\s+por\s+la\s+clase|descansa|me\s+voy|goodbye|bye|tschuss|au\s+revoir)\b",
-                q,
-            ))
-            base_paisa = next_paisa_high_five_phrase()
-            if silent_only:
-                paisa_reply = ""
-            elif has_farewell:
-                paisa_reply = f"¡Excelente clase! {base_paisa}"
-            else:
-                paisa_reply = base_paisa
-            return {
-                "action": "high_five",
-                "canonical_intent": "HIGH_FIVE",
-                "intent_class": "ACTION",
-                "language": (multi_cmd or {}).get("language", "es"),
-                "requires_ack": True,
-                "phrase": paisa_reply,
-                "reply": paisa_reply,
-            }
-
         # A2b. Otras intenciones operativas multilingües (pausa, continúa, volumen, paso siguiente/anterior en 7 idiomas)
         if multi_cmd is not None and multi_cmd.get("action") in {"pause_all", "resume_all", "studio_or_card_step", "volume_step"}:
             if silent_only:
@@ -801,11 +754,6 @@ _FAST_WORDS = {
     "continua",
     "siguiente paso",
     "paso anterior",
-    "high five",
-    "choca las cinco",
-    "choca esos cinco",
-    "dame esos cinco",
-    "chocalas",
 }
 
 _PHRASE_COMMANDS = {
@@ -824,10 +772,6 @@ _PHRASE_COMMANDS = {
     "muestra orion",
     "muestra albireo",
     "analiza lo que estoy senalando",
-    "high five",
-    "choca las cinco",
-    "choca esos cinco",
-    "dame esos cinco",
 }
 
 _FAST_GRAMMAR = json.dumps(sorted(_FAST_WORDS) + ["[unk]"], ensure_ascii=False)

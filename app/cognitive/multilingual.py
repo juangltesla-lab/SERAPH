@@ -213,13 +213,6 @@ _MULTI_RESUME_EXACT = {
     "続けて", "再開", "つづけて",
 }
 
-_MULTI_HIGH_FIVE_RE = re.compile(
-    r"(?:\b(?:high\s*five|hi\s*five|hai\s*faiv|choca(?:me)?\s+(?:las|los|esos)\s+cinco|chocalas|"
-    r"dame\s+(?:esos|los|las)?\s*cinco|tape\s+m'?en\s+cinq|gib\s+mir\s+f[uü]nf|batti\s+il\s+cinque|"
-    r"tope\s+l[aá]|bate\s+aqui)\b|ハイタッチ)",
-    re.I,
-)
-
 _ACK_BY_LANG: dict[str, dict[str, str]] = {
     "es": {"pause": "Pausado.", "resume": "Seguimos.", "vol_down": "Volumen reducido.", "vol_up": "Volumen aumentado.", "next": "Siguiente.", "prev": "Anterior."},
     "en": {"pause": "Paused.", "resume": "Continuing.", "vol_down": "Volume lowered.", "vol_up": "Volume raised.", "next": "Next step.", "prev": "Previous step."},
@@ -267,14 +260,6 @@ def normalize_multilingual_intent(text: str, *, fallback_lang: str = "es") -> di
             "language": lang,
             "requires_ack": True,
             "reply": ack["resume"],
-        }
-    if _MULTI_HIGH_FIVE_RE.search(raw):
-        return {
-            "action": "high_five",
-            "canonical_intent": "HIGH_FIVE",
-            "intent_class": "ACTION",
-            "language": lang,
-            "requires_ack": True,
         }
     if re.fullmatch(r"(?:next\s+step|etape\s+suivante|nachster\s+schritt|passo\s+successivo|proximo\s+passo)", folded) or ja_clean == "次のステップ":
         return {"action": "studio_or_card_step", "canonical_intent": "NEXT_STEP", "delta": 1, "intent_class": "ACTION", "language": lang, "requires_ack": True, "reply": ack["next"]}

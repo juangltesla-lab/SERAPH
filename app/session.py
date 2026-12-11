@@ -58,7 +58,6 @@ from .cognitive.fast_router import (
     classify_teaching_intent,
     detect_math_studio_scene,
     fast_command_router,
-    next_paisa_high_five_phrase,
     spot_fast_command_vosk,
 )
 from .cognitive.audio_filters import CumulativeTranscriptBuffer, detect_equation_uncertainty
@@ -245,7 +244,7 @@ _EARLY_COMMIT_ACTIONS = {
     "chronos_start", "chronos_pause", "chronos_resume", "chronos_extend",
     "chronos_restart", "chronos_stop", "chronos_mode", "chronos_status",
     "open_dsl_scene", "mutate_dsl_scene", "open_math_scene", "narrate_active_scene",
-    "high_five", "pause_all", "resume_all", "studio_or_card_step", "studio_restart",
+    "pause_all", "resume_all", "studio_or_card_step", "studio_restart",
     "math_studio_timeline", "volume_step", "calculus_toggle", "calculus_zoom",
     "reset_view", "astro_fast_goto",
 }
@@ -330,7 +329,6 @@ class Session:
         self._pending_chronos_announcement: str | None = None
         self._client_speaking: bool = False
         self._user_mic_speaking: bool = False
-        self.recent_high_five_mono: float = 0.0
         self._chronos_announce_task: asyncio.Task | None = None
         self.teaching_mode: bool = False
         self.silence_timeout_secs: float = DEFAULT_SILENCE_SECS
@@ -552,13 +550,6 @@ class Session:
             f"o construir una escena matemática, ejecuta math_studio.mutate_scene o math_studio.compose_scene "
             f"directamente; no te limites a responder solo con una tarjeta de texto.]"
         )
-
-    def consume_recent_high_five(self, window_s: float = 6.5) -> bool:
-        if self.recent_high_five_mono <= 0.0:
-            return False
-        age = time.monotonic() - self.recent_high_five_mono
-        self.recent_high_five_mono = 0.0
-        return age <= window_s
 
     async def handle_proactive_event(self, event):
         """Despacha un acontecimiento autónomo (temporizador, recordatorio, agenda o gesto) hacia el cliente."""
@@ -1771,17 +1762,6 @@ class Session:
                 "open_lab": True,
             }
 
-        elif action == "high_five":
-            phrase = str(cmd.get("phrase") or reply or next_paisa_high_five_phrase())
-            if not cmd.get("silent"):
-                reply = phrase
-            ui_payload = {
-                "action": "high_five",
-                "request_id": f"hf-{uuid4().hex[:10]}",
-                "phrase": phrase,
-                "source": "voice_or_text",
-            }
-
         elif action == "chronos_start":
             snap = self.chronos.start(
                 float(cmd.get("duration_s") or 300.0),
@@ -1972,8 +1952,6 @@ class Session:
                     reply = ack_detail
                 elif action == "astro_fast_goto" and ack_ok and ack_detail:
                     reply = f"Centrado en {ui_payload.get('target', 'el objetivo')} ({ack_detail})."
-                elif action == "high_five" and ack_ok and ack_detail == "waiting_hand":
-                    reply = f"{reply} ¡Acerca la mano!" if reply else "¡Hágale mi socio, acerca la mano!"
             else:
                 await self.send("ui_command", **ui_payload)
 
@@ -2630,7 +2608,6 @@ class Session:
                     await self.send("done")
                     return
 
-            recent_high_five = self.consume_recent_high_five(window_s=6.5)
             lang_info = detect_language_info(text, fallback=self.active_language)
             self.active_language = lang_info["code"]
 
@@ -2649,15 +2626,6 @@ class Session:
             if fast_cmd is not None:
                 self.hybrid.route_turn(text, fast_match=fast_cmd)
                 self._sync_hybrid_app_state()
-                if (
-                    recent_high_five
-                    and fast_cmd.get("action") not in {"high_five", "hard_stop"}
-                    and not fast_cmd.get("silent")
-                ):
-                    fast_cmd = dict(fast_cmd)
-                    base_r = str(fast_cmd.get("reply") or "").strip()
-                    paisa_r = next_paisa_high_five_phrase()
-                    fast_cmd["reply"] = f"{base_r} {paisa_r}".strip()
                 handled = await self.execute_fast_command(fast_cmd, text, speak=speak, marks=turn_marks)
                 if handled:
                     return
@@ -2948,15 +2916,6 @@ class Session:
                     llm_question = f"{llm_question}\n\n{shared_sci_ctx}"
                 if is_phi_gravity_request(text):
                     llm_question = f"{llm_question}\n\n{PHI_GRAVITY_RIGOR_DIRECTIVE}"
-                if recent_high_five:
-                    llm_question = (
-                        f"{llm_question}\n\n"
-                        "[GESTO SINCRONIZADO EN CÁMARA: El usuario acaba de chocar los cinco (High Five) "
-                        "contigo hace un instante mientras hablaba. Responde en UNA sola intervención natural, "
-                        "breve y cálida que atienda lo que dijo (por ejemplo despedida o cierre de clase) y "
-                        "corresponda el High Five con cercanía paisa natural (como «¡La buena mi socio, nos pillamos!»), "
-                        "sin sonar robótico ni generar dos respuestas separadas.]"
-                    )
                 if teaching_active or intent_class in {"ACTION", "SHORT_ANSWER"}:
                     if intent_class == "EXPLANATION":
                         policy_note = (
@@ -4036,16 +3995,7 @@ class Session:
                     self._chronos_announce_task = asyncio.create_task(self._announce_chronos_completion(prompt_msg))
             return
         if op == "gesture_event":
-            gesture = str(msg.get("gesture") or "").strip().lower()
-            if gesture == "high_five":
-                self.recent_high_five_mono = time.monotonic()
-                record(
-                    self.turn or "gesture",
-                    "gesture_high_five",
-                    0.0,
-                    "ok",
-                    f"mic_speaking={self._user_mic_speaking} job_busy={bool(self.job and not self.job.done())}",
-                )
+            # High Five y palma abierta eliminados; solo registrar eventos gestuales 3D explícitos si llegan.
             return
         if op == "sensor_status":
             payload = msg.get("sensors") if isinstance(msg.get("sensors"), dict) else {k: v for k, v in msg.items() if k != "type"}

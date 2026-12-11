@@ -288,7 +288,7 @@ class Microphone:
                 return "incremental_chunk", _SILENCE_PAD_BYTES + chunk_slice + _SILENCE_PAD_BYTES
 
             # Ruta rápida Nivel 1 (~0.51 s tras frase breve <= 1.65 s):
-            # Interrupción, pasos y High Five SIN esperar 4.0 s (no destructivo si no coincide).
+            # Interrupción verbal y pasos SIN esperar 4.0 s (no destructivo si no coincide).
             if (
                 not self.dictation_mode
                 and not self._fast_checked_burst

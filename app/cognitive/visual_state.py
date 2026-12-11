@@ -87,12 +87,6 @@ STATE_PROFILES: dict[str, tuple[str, float, list[float], str]] = {
         [0.52, 0.48, 0.88, 0.50, 0.36, 0.44, 0.62, 0.98, 0.84],
         "expresividad",
     ),
-    "high_five": (
-        "High Five",
-        0.96,
-        [0.95, 0.38, 0.82, 0.48, 0.40, 0.45, 0.55, 1.00, 0.98],
-        "reflex",
-    ),
     "interrumpido": (
         "Interrumpido",
         0.78,
@@ -116,7 +110,6 @@ EXPRESSIVE_STATES: dict[str, str] = {
     "CURIOUS": "curiosidad",
     "SURPRISED": "sorpresa",
     "AMUSED": "humor",
-    "HIGH_FIVE": "high_five",
     "INTERRUPTED": "interrumpido",
     "SCIENTIFIC_PROCESSING": "validacion_matematica",
 }
@@ -131,8 +124,6 @@ def select_micro_expression(text: str, *, event_kind: str = "") -> dict | None:
     import re
 
     ek = (event_kind or "").strip().upper()
-    if ek == "HIGH_FIVE":
-        return {"state": "HIGH_FIVE", "intent": "high_five", "intensity": 0.96, "gazeTarget": "front", "durationMs": 2200}
     if ek == "INTERRUPTED":
         return {"state": "INTERRUPTED", "intent": "interrumpido", "intensity": 0.82, "gazeTarget": "front", "durationMs": 850}
     if ek == "SCIENTIFIC_PROCESSING":

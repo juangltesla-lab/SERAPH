@@ -1218,53 +1218,6 @@ body.teaching-mode .calc-step-compact .calc-step-math{font-size:1.15rem}
 .astro-region-section{color:#dbeff1}
 .astro-region-section strong{color:#7cf0de}
 
-/* SERAPH 3D High Five Overlay (mano ciber-holográfica saliendo de pantalla) */
-.seraph-highfive-overlay{
-  position:fixed;
-  inset:0;
-  z-index:9999;
-  pointer-events:none;
-  display:flex;
-  align-items:flex-end;
-  justify-content:center;
-  padding-bottom:11vh;
-  background:radial-gradient(circle at 50% 48%, rgba(76,242,226,.14), rgba(6,16,24,.04) 48%, transparent 74%);
-  transition:background .22s ease;
-}
-.seraph-highfive-overlay[hidden]{display:none!important}
-.seraph-highfive-overlay.is-impact{
-  animation:hfImpactFlash .48s ease-out;
-}
-@keyframes hfImpactFlash{
-  0%{background:radial-gradient(circle at 50% 48%, rgba(255,221,132,.46), rgba(82,242,226,.22) 44%, transparent 76%);transform:scale(1.018)}
-  45%{transform:scale(.994)}
-  100%{background:radial-gradient(circle at 50% 48%, rgba(76,242,226,.10), transparent 72%);transform:scale(1)}
-}
-.seraph-highfive-canvas{
-  position:absolute;
-  inset:0;
-  width:100%!important;
-  height:100%!important;
-  display:block;
-}
-.seraph-highfive-badge{
-  position:relative;
-  z-index:2;
-  padding:.58rem 1.25rem;
-  border-radius:999px;
-  font:700 1.02rem var(--sans, system-ui, sans-serif);
-  letter-spacing:.04em;
-  color:#fff6dc;
-  background:rgba(7,22,32,.86);
-  border:1.5px solid rgba(244,196,107,.75);
-  box-shadow:0 0 28px rgba(82,242,226,.32), 0 10px 30px rgba(0,0,0,.55);
-  backdrop-filter:blur(8px);
-}
-.seraph-highfive-overlay.is-impact .seraph-highfive-badge{
-  border-color:#62f7e8;
-  box-shadow:0 0 42px rgba(255,213,132,.62), 0 0 22px rgba(98,247,232,.55);
-}
-
 /* =========================================================================
    SERAPH CHRONOS — Temporizador Holográfico Inteligente (3 modos persistentes)
    ========================================================================= */
@@ -1627,14 +1580,6 @@ body[data-conference="true"] .system-toasts{opacity:.55}
 .task-req-chip[data-status="VERIFIED"]{background:#123426;border-color:#2c7a56;color:#86efac}
 .task-req-chip[data-status="FAILED"]{background:#3b1818;border-color:#8a3030;color:#fca5a5}
 .task-req-chip[data-status="RUNNING"]{background:#332813;border-color:#a58034;color:#fde68a}
-.hf-cal-panel{margin-top:.55rem;padding:.65rem .75rem;border-radius:12px;border:1px solid #1e3b4d;background:rgba(8,21,31,.82)}
-.hf-cal-head{display:flex;justify-content:space-between;align-items:baseline;gap:.5rem;flex-wrap:wrap;margin-bottom:.3rem}
-.hf-cal-head strong{font-size:.82rem;color:#e0f2fe}
-.hf-cal-head small{font-size:.72rem;color:#7dd3fc}
-.hf-cal-guide{margin:.2rem 0 .45rem;font-size:.76rem;color:#cbd5e1;line-height:1.35}
-.hf-cal-actions{display:flex;flex-wrap:wrap;gap:.38rem}
-.hf-cal-actions button{font-size:.74rem;padding:.35rem .58rem}
-.hf-diag-readout{margin:.45rem 0 0;padding:.45rem .55rem;border-radius:8px;background:#061018;border:1px solid #152b38;color:#93c5fd;font-family:ui-monospace,Consolas,monospace;font-size:.68rem;white-space:pre-wrap;line-height:1.35}
 .lab-gesture-pill-group{display:inline-flex;gap:.3rem;align-items:center}
 .lab-gesture-btn.active{border-color:#38bdf8;background:rgba(14,116,144,.32);color:#e0f2fe}
 .sim3d-gen-sec{border-color:rgba(56,189,248,.35);background:rgba(8,25,38,.55)}

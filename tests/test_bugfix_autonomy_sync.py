@@ -212,7 +212,7 @@ class BugfixAutonomySyncTests(unittest.TestCase):
         self.assertIsNotNone(astro_decls)
         self.assertLess(len(astro_decls), 35)
 
-    def test_session_ignores_silence_without_fault_and_unifies_high_five_farewell(self):
+    def test_session_ignores_silence_without_fault_and_stops_chronos_cleanly(self):
         async def _run():
             sock = _DummySocket()
             sess = Session(sock, _DummyProviders(), _DummyProfile())
@@ -221,21 +221,14 @@ class BugfixAutonomySyncTests(unittest.TestCase):
             self.assertFalse(any(e.get("type") == "error" for e in sock.events))
             self.assertTrue(any(e.get("type") == "done" for e in sock.events))
 
-            # 2) High Five reciente por cámara + "Termina la sesión" (Chronos) -> UNA sola respuesta unificada
+            # 2) "Termina la sesión" (Chronos) -> UNA sola respuesta limpia (sin High Five)
             sock.events.clear()
             sess.chronos.start(300.0, purpose="clase", activity_name="Álgebra")
-            sess.recent_high_five_mono = time.monotonic()
-            # Simular respuesta sin bloquear esperando ui_ack real
             sess.send_ui_with_ack = AsyncMock(return_value=(True, 5.0, "ok"))
             await sess.respond(text="Termina la sesión", speak=False)
             subs = [e.get("text", "") for e in sock.events if e.get("type") == "subtitle"]
-            self.assertEqual(len(subs), 1, f"Debe emitir UNA sola respuesta unificada, no dos: {subs}")
+            self.assertEqual(len(subs), 1, f"Debe emitir UNA sola respuesta limpia: {subs}")
             self.assertIn("terminada", subs[0].lower())
-            # Debe incluir un toque paisa del High Five
-            self.assertTrue(
-                any(w in subs[0].lower() for w in ("socio", "parcero", "parce", "hermano", "chimba", "buena")),
-                f"Respuesta unificada sin expresión paisa: {subs[0]}",
-            )
 
         asyncio.run(_run())
 

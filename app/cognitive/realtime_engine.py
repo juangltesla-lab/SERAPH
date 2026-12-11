@@ -2,7 +2,7 @@
 
 Responsabilidades (Secciones 3B, 4, 6 y 9):
 - Decidir qué capa atiende cada turno sin fragmentar la identidad de SERAPH:
-    1) REFLEX: reflejos locales deterministas (High Five, STOP, Chronos, Math Studio rápido).
+    1) REFLEX: reflejos locales deterministas (STOP verbal, Chronos, Math Studio rápido, controles locales).
     2) REALTIME_CONVERSATION: charla natural, saludos, bromas, respuestas breves y multilingües
        de baja latencia (0.8–2.0 s), conservando íntegramente a Juan, memoria y personalidad SERAPH.
     3) SCIENTIFIC_COGNITION: matemáticas formales, física, simulaciones RK4, código, astronomía

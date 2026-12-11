@@ -4,7 +4,7 @@
  * Controlador gestual universal independiente del módulo:
  * - Reutiliza el único MediaPipe Hand Landmarker + flujo compartido de cámara + One Euro Filter.
  * - Traduce movimiento de manos a eventos conceptuales:
- *     SELECT, ROTATE, PAN, ZOOM, HIGHLIGHT, GRAB, RELEASE, PAUSE, RESUME, SEEK_TIMELINE, HIGH_FIVE.
+ *     SELECT, ROTATE, PAN, ZOOM, HIGHLIGHT, GRAB, RELEASE, PAUSE, RESUME, SEEK_TIMELINE.
  * - Enruta cada evento EXCLUSIVAMENTE al adaptador del módulo/objeto activo e implementado.
  * - Mantiene los módulos pendientes (integral, vectorial, tensorial) marcados como no habilitados
  *   hasta disponer de implementación funcional.
@@ -23,7 +23,6 @@ export const GESTURE_EVENTS = Object.freeze({
   PAUSE: "PAUSE",
   RESUME: "RESUME",
   SEEK_TIMELINE: "SEEK_TIMELINE",
-  HIGH_FIVE: "HIGH_FIVE",
 });
 
 export const PENDING_GESTURE_MODULES = Object.freeze(["integral", "vectorial", "tensorial"]);
@@ -100,16 +99,6 @@ export function createGestureInteractionManager({
       tsMs: Math.round(nowMs),
       ...payload,
     };
-
-    // HIGH_FIVE siempre va al reflejo global (y opcionalmente al adaptador si escucha)
-    if (type === GESTURE_EVENTS.HIGH_FIVE) {
-      let res = { handled: true, detail: "global_reflex" };
-      try {
-        const gRes = onGlobalReflex?.(ev);
-        if (gRes) res = { handled: true, detail: gRes.action || "high_five" };
-      } catch {}
-      return recordEvent(ev, res);
-    }
 
     const adapter = getActiveAdapter();
     if (!adapter) {
@@ -216,7 +205,7 @@ export function createGestureInteractionManager({
     const { canManipulate } = syncControllerManipulation();
     if (gestureController) {
       gestureController.setVisible?.(true);
-      gestureController.configure({ manipulationEnabled: canManipulate, reflexEnabled: true });
+      gestureController.configure({ manipulationEnabled: canManipulate });
       if (universalManipulationEnabled && !gestureController.getState?.().enabled) {
         await gestureController.setEnabled(true, { openCameraIfNeeded });
       }
@@ -278,7 +267,18 @@ export function createGestureInteractionManager({
       delta: Number(dZoom.toFixed(4)),
       factor: Number(factor.toFixed(4)),
       span,
-      experimental: true,
+      tsMs,
+    });
+  }
+
+  function handleTwoHandPan({ dx = 0, dy = 0, midX = 0.5, midY = 0.5, tsMs } = {}) {
+    if (!universalManipulationEnabled) return null;
+    if (Math.hypot(dx, dy) < 1e-4) return null;
+    return dispatchEvent(GESTURE_EVENTS.PAN, {
+      dx: Number(dx.toFixed(4)),
+      dy: Number(dy.toFixed(4)),
+      midX,
+      midY,
       tsMs,
     });
   }
@@ -287,7 +287,7 @@ export function createGestureInteractionManager({
     if (!pose || !pose.detected || !universalManipulationEnabled) return;
     const nowMs = pose.tsMs || performance.now();
     // Emitir HIGHLIGHT discreto (~8 Hz) cuando la mano apunta sin pinza activa
-    if (prevFsm === GESTURE_FSM.TRACKING && !pose.approaching && (nowMs - lastHighlightMs) >= 125) {
+    if (prevFsm === GESTURE_FSM.TRACKING && (nowMs - lastHighlightMs) >= 125) {
       lastHighlightMs = nowMs;
       const adapter = getActiveAdapter();
       if (adapter && adapter.implemented && activeModuleId !== "entity") {
@@ -323,23 +323,6 @@ export function createGestureInteractionManager({
     emitStatus();
   }
 
-  function handleReflex(ev) {
-    if (!ev) return null;
-    if (ev.type === "high_five") {
-      return dispatchEvent(GESTURE_EVENTS.HIGH_FIVE, { rawEvent: ev, x: ev.x, y: ev.y, tsMs: ev.timestampMs });
-    }
-    if (ev.type === "palm_stop") {
-      pauseToggledState = !pauseToggledState;
-      // Siempre permitir reflejo global de interrupción + evento PAUSE/RESUME al módulo activo
-      try { onGlobalReflex?.(ev); } catch {}
-      return dispatchEvent(pauseToggledState ? GESTURE_EVENTS.PAUSE : GESTURE_EVENTS.RESUME, {
-        rawEvent: ev,
-        tsMs: ev.timestampMs,
-      });
-    }
-    try { return onGlobalReflex?.(ev); } catch { return null; }
-  }
-
   function getStatus() {
     const adapter = getActiveAdapter();
     const is3D = isAdapter3D(adapter);
@@ -355,7 +338,6 @@ export function createGestureInteractionManager({
       activeAdapterLabel: adapter?.label || activeModuleId,
       activePrimaryDrag: adapter?.primaryDrag || "none",
       fsmState: ctrlState.fsmState || GESTURE_FSM.DISABLED,
-      highFiveFsm: ctrlState.highFiveFsm || "IDLE",
       uiStatus: ctrlState.uiStatus || "Cámara desconectada",
       adapters: Array.from(adapters.values()).map((a) => ({
         id: a.id,
@@ -379,9 +361,9 @@ export function createGestureInteractionManager({
     dispatchEvent,
     handleDragDelta,
     handleTwoHandZoom,
+    handleTwoHandPan,
     handleHandPose,
     handleControllerState,
-    handleReflex,
     getStatus,
     getRecentEvents: () => recentEvents.slice(),
     getController: () => gestureController,
