@@ -52,10 +52,12 @@ export function speakBrowserFallback(text, lang = "es") {
   });
 }
 
-export function player({ gainValue, start, end, failure, drained }) {
+export function player({ gainValue, start, end, failure, drained, autoDuckEnabled = false }) {
   let ctx, gain, meter, samples, chain = Promise.resolve(), epoch = 0, count = 0, cursor = 0, current = null;
   let paused = false;
   let ducked = false;
+  let duckEnabled = Boolean(autoDuckEnabled);
+  let duckRestoreTimer = null;
   let activeTurn = "";
   let activeGen = -1;
   let turnAudioComplete = false;
@@ -93,40 +95,78 @@ export function player({ gainValue, start, end, failure, drained }) {
     await ensureContext();
   }
 
+  function clearDuckTimer() {
+    if (duckRestoreTimer) {
+      clearTimeout(duckRestoreTimer);
+      duckRestoreTimer = null;
+    }
+  }
+
+  function applyGainImmediate(target, rampSec = 0.02) {
+    if (!gain || !ctx) return;
+    const clamped = Math.max(0, Math.min(1, Number(target) || 0));
+    try {
+      gain.gain.cancelScheduledValues?.(ctx.currentTime);
+      gain.gain.setTargetAtTime(clamped, ctx.currentTime, Math.max(0.008, rampSec));
+    } catch {
+      gain.gain.value = clamped;
+    }
+  }
+
   function volume() {
-    if (gain && ctx) {
-      const target = gainValue() * (ducked ? 0.2 : 1.0);
-      try {
-        gain.gain.setTargetAtTime(target, ctx.currentTime, 0.02);
-      } catch {
-        gain.gain.value = target;
-      }
-    }
+    if (!duckEnabled) ducked = false;
+    const base = Math.max(0, Math.min(1, Number(gainValue()) || 0));
+    const target = base * (ducked && duckEnabled ? 0.25 : 1.0);
+    applyGainImmediate(target, 0.02);
+    return { configuredVolume: base, effectiveGain: target, ducked: Boolean(ducked && duckEnabled), autoDuckEnabled: duckEnabled, scope: "seraph_app" };
   }
 
-  function duck(factor = 0.2, rampMs = 55) {
+  function setAutoDuckEnabled(enabled) {
+    duckEnabled = Boolean(enabled);
+    if (!duckEnabled && ducked) {
+      unduck(80);
+    }
+    return duckEnabled;
+  }
+
+  function duck(factor = 0.25, rampMs = 55, { maxHoldMs = 1800 } = {}) {
+    // Deshabilitado por defecto: jamás atenúa automáticamente por detecciones acústicas no confirmadas
+    if (!duckEnabled) return false;
     ducked = true;
-    if (gain && ctx) {
-      const target = Math.max(0, gainValue() * Math.max(0.05, Math.min(0.6, factor)));
-      try {
-        gain.gain.setTargetAtTime(target, ctx.currentTime, Math.max(0.01, rampMs / 3000));
-      } catch {
-        gain.gain.value = target;
-      }
+    clearDuckTimer();
+    const base = Math.max(0, Math.min(1, Number(gainValue()) || 0));
+    const target = Math.max(0, base * Math.max(0.1, Math.min(0.75, Number(factor) || 0.25)));
+    applyGainImmediate(target, Math.max(0.01, rampMs / 3000));
+    if (maxHoldMs > 0) {
+      duckRestoreTimer = setTimeout(() => {
+        duckRestoreTimer = null;
+        if (ducked) unduck(120);
+      }, maxHoldMs);
     }
+    return true;
   }
 
-  function unduck(rampMs = 140) {
-    if (!ducked) return;
+  function unduck(rampMs = 120) {
+    clearDuckTimer();
+    const wasDucked = ducked;
     ducked = false;
-    if (gain && ctx) {
-      const target = gainValue();
-      try {
-        gain.gain.setTargetAtTime(target, ctx.currentTime, Math.max(0.02, rampMs / 3000));
-      } catch {
-        gain.gain.value = target;
-      }
+    const base = Math.max(0, Math.min(1, Number(gainValue()) || 0));
+    if (wasDucked || (gain && ctx && Math.abs((gain.gain.value ?? base) - base) > 0.015)) {
+      applyGainImmediate(base, Math.max(0.015, rampMs / 3000));
     }
+    return true;
+  }
+
+  function getAudioState() {
+    const base = Math.max(0, Math.min(1, Number(gainValue()) || 0));
+    return {
+      configuredVolume: Number(base.toFixed(3)),
+      effectiveGain: Number((gain ? gain.gain.value : base).toFixed(3)),
+      muted: base <= 0.0001,
+      ducked: Boolean(ducked && duckEnabled),
+      autoDuckEnabled: duckEnabled,
+      scope: "seraph_app",
+    };
   }
 
   function amplitude() {
@@ -158,7 +198,10 @@ export function player({ gainValue, start, end, failure, drained }) {
     count = 0;
     cursor = 0;
     paused = false;
+    clearDuckTimer();
     ducked = false;
+    // Restaurar SIEMPRE la ganancia configurada al detener para impedir que AudioContext quede atenuado
+    volume();
     activeTurn = "";
     activeGen = -1;
     turnAudioComplete = false;
@@ -356,6 +399,8 @@ export function player({ gainValue, start, end, failure, drained }) {
       if (token !== epoch) return;
       await ensureContext();
       if (token !== epoch) return;
+      // Asegurar ganancia exacta configurada al iniciar reproducción de cada segmento
+      if (!duckEnabled || !ducked) volume();
       const buffer = await decodePacket(packet);
       if (token !== epoch) return;
       const source = ctx.createBufferSource();
@@ -505,7 +550,10 @@ export function player({ gainValue, start, end, failure, drained }) {
     volume,
     duck,
     unduck,
-    isDucked: () => ducked,
+    setAutoDuckEnabled,
+    getAudioState,
+    isDucked: () => Boolean(ducked && duckEnabled),
+    isAutoDuckEnabled: () => duckEnabled,
     amplitude,
     pending: () => count,
     isPaused: () => paused,

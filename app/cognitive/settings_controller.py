@@ -249,8 +249,8 @@ def parse_settings_fast_command(text: str) -> dict[str, Any] | None:
             "reply": f"Suavizado gestual ajustado a {val:g}.",
         }
 
-    # 4. Volumen exacto en porcentaje
-    m_vol = re.search(r"\b(?:pon|ajusta|fija|cambia)\s+(?:el\s+)?volumen\s+(?:al?|en)\s*(\d{1,3})\s*%?", q)
+    # 4. Volumen exacto en porcentaje (alcance explícito: aplicación SERAPH, separado de navegador y SO)
+    m_vol = re.search(r"\b(?:pon|ajusta|fija|cambia|sube|baja)\s+(?:el\s+)?volumen(?:\s+de\s+seraph)?\s+(?:al?|en)\s*(\d{1,3})\s*%?", q)
     if m_vol:
         pct = max(0, min(100, int(m_vol.group(1))))
         return {
@@ -259,7 +259,16 @@ def parse_settings_fast_command(text: str) -> dict[str, Any] | None:
             "value": round(pct / 100.0, 3),
             "intent_class": "ACTION",
             "requires_ack": True,
-            "reply": f"Volumen al {pct} por ciento.",
+            "reply": f"Volumen de SERAPH al {pct} por ciento (independiente del navegador y del sistema operativo).",
+        }
+    if re.search(r"\b(?:pon|sube)\s+(?:el\s+)?volumen\s+al\s+maximo\b", q):
+        return {
+            "action": "settings_apply",
+            "setting": "volume",
+            "value": 1.0,
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Volumen de SERAPH al cien por ciento (el volumen del navegador y del sistema operativo no se modifican).",
         }
 
     # 5. Abrir módulo concreto del laboratorio
@@ -341,10 +350,11 @@ def register_settings_tools(registry: Any, ToolSpec: Any) -> None:
                 "ui_events": [{"action": "settings_apply", "setting": "volume", "value": 0.0, "muted": True, "require_ack": True}],
             }
         vol = settings_controller.normalize_volume(volume=args.get("volume"), percent=args.get("percent"))
+        pct = int(round(vol * 100))
         return {
             "ok": True,
-            "summary": f"Volumen ajustado al {int(round(vol * 100))}%.",
-            "data": {"setting": "volume", "volume": vol},
+            "summary": f"Solicitud enviada para ajustar el volumen interno de SERAPH al {pct}% (no modifica el volumen del navegador ni del sistema operativo; sujeto a confirmación de la interfaz).",
+            "data": {"setting": "volume", "volume": vol, "percent": pct, "scope": "seraph_app"},
             "ui_events": [{"action": "settings_apply", "setting": "volume", "value": vol, "muted": False, "require_ack": True}],
         }
 

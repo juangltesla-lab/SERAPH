@@ -1955,8 +1955,11 @@ class Session:
             else:
                 await self.send("ui_command", **ui_payload)
 
-        if not ack_ok and ack_detail == "error":
-            reply = "No se pudo confirmar la acción en pantalla."
+        if not ack_ok:
+            if action in {"settings_apply", "volume_step"}:
+                reply = f"No pude confirmar el cambio en la interfaz ({ack_detail or 'sin confirmación real'})."
+            elif ack_detail == "error":
+                reply = "No se pudo confirmar la acción en pantalla."
 
         if action == "open_dsl_scene" and cmd.get("narrate_after") and self.math_studio_scene and not cmd.get("silent"):
             await self._run_synced_narration(self.math_studio_scene, speak=speak)

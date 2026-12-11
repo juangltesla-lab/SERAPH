@@ -616,7 +616,8 @@ function triggerContextualMicroExpression(text) {
 }
 
 const output = player({
-  gainValue: () => (el("mute").checked ? 0 : Number(el("volume").value)),
+  gainValue: () => (el("mute")?.checked ? 0 : Math.max(0, Math.min(1, Number(el("volume")?.value ?? 1)))),
+  autoDuckEnabled: false,
   start: (packet) => {
     cancelSubtitleAutoHide();
     setLifecycle("reproduccion");
@@ -746,11 +747,59 @@ const book = notebook({
 });
 
 setMeter(output.amplitude);
+function applySeraphVolume({ value = null, muted = null, persist = true } = {}) {
+  const volEl = el("volume");
+  const muteEl = el("mute");
+  const pctEl = el("volume-pct");
+  if (!volEl) return { ok: false, reason: "volume_control_missing" };
+  if (value !== null && value !== undefined && Number.isFinite(Number(value))) {
+    const clamped = Math.max(0, Math.min(1, Number(value)));
+    volEl.value = clamped.toFixed(2);
+    if (persist) {
+      try { localStorage.setItem("seraph.volume", volEl.value); } catch {}
+    }
+  }
+  if (muted !== null && muted !== undefined && muteEl) {
+    muteEl.checked = Boolean(muted);
+  }
+  output.unduck?.(60);
+  const state = output.volume();
+  const effectivePct = muteEl?.checked ? 0 : Math.round(Number(volEl.value || 0) * 100);
+  if (pctEl) pctEl.textContent = `${effectivePct}%`;
+  return {
+    ok: true,
+    volume: Number(volEl.value || 0),
+    percent: effectivePct,
+    muted: Boolean(muteEl?.checked),
+    scope: "seraph_app",
+    audioState: state,
+  };
+}
+try {
+  const savedVol = localStorage.getItem("seraph.volume");
+  if (savedVol !== null && Number.isFinite(Number(savedVol))) {
+    applySeraphVolume({ value: Number(savedVol), persist: false });
+  } else {
+    applySeraphVolume({ value: Number(el("volume")?.value ?? 1), persist: false });
+  }
+  const savedDuck = localStorage.getItem("seraph.autoDuck") === "1";
+  if (el("auto-duck-toggle")) {
+    el("auto-duck-toggle").checked = savedDuck;
+    output.setAutoDuckEnabled?.(savedDuck);
+    el("auto-duck-toggle").onchange = () => {
+      const enabled = Boolean(el("auto-duck-toggle").checked);
+      output.setAutoDuckEnabled?.(enabled);
+      try { localStorage.setItem("seraph.autoDuck", enabled ? "1" : "0"); } catch {}
+    };
+  }
+} catch {}
 el("mute").onchange = () => {
-  output.volume();
+  applySeraphVolume({ muted: Boolean(el("mute").checked), persist: false });
   sendSubsystemMsg({ type: "voice_mute", muted: Boolean(el("mute").checked) });
 };
-el("volume").oninput = output.volume;
+el("volume").oninput = () => {
+  applySeraphVolume({ value: Number(el("volume").value), persist: true });
+};
 el("read")?.addEventListener("change", () => {
   const muted = !el("read").checked;
   if (muted) output.stop();
@@ -1126,13 +1175,17 @@ async function handleUiCommand(cmd) {
     const volEl = el("volume");
     const muteEl = el("mute");
     if (cmd.mute && muteEl) {
-      muteEl.checked = true;
-      output.volume();
+      const r = applySeraphVolume({ muted: true, persist: false });
+      ackOk = r.ok;
+      ackDetail = r.ok ? "volume:0% (silenciado · app SERAPH)" : (r.reason || "error");
     } else if (volEl) {
-      if (muteEl) muteEl.checked = false;
       const nextV = Math.max(0.05, Math.min(1.0, Number(volEl.value || 1) + Number(cmd.delta || -0.25)));
-      volEl.value = nextV.toFixed(2);
-      output.volume();
+      const r = applySeraphVolume({ value: nextV, muted: false, persist: true });
+      ackOk = r.ok;
+      ackDetail = r.ok ? `volume:${r.percent}% (app SERAPH)` : (r.reason || "error");
+    } else {
+      ackOk = false;
+      ackDetail = "volume_control_missing";
     }
     return;
   }
@@ -1250,12 +1303,22 @@ async function handleUiCommand(cmd) {
       return;
     }
     if (setting === "volume") {
-      const v = Math.max(0, Math.min(1, Number(cmd.value ?? 0.8)));
-      player.setVolume?.(v);
-      const volSlider = el("set-volume");
-      if (volSlider) volSlider.value = String(v);
+      const wantMuted = cmd.muted === true;
+      const v = wantMuted ? null : Math.max(0, Math.min(1, Number(cmd.value ?? 1.0)));
+      const r = applySeraphVolume({ value: v, muted: wantMuted, persist: !wantMuted });
+      ackOk = Boolean(r.ok);
+      ackDetail = r.ok
+        ? `volume:${r.percent}%|muted:${r.muted}|scope:seraph_app`
+        : (r.reason || "volume_apply_failed");
+      return;
+    }
+    if (setting === "auto_duck") {
+      const enabled = Boolean(cmd.value);
+      if (el("auto-duck-toggle")) el("auto-duck-toggle").checked = enabled;
+      output.setAutoDuckEnabled?.(enabled);
+      try { localStorage.setItem("seraph.autoDuck", enabled ? "1" : "0"); } catch {}
       ackOk = true;
-      ackDetail = `volume:${Math.round(v * 100)}%`;
+      ackDetail = `auto_duck:${enabled}`;
       return;
     }
     if (setting === "silent_listening" || setting === "conference_mode") {
@@ -1607,7 +1670,9 @@ async function handleUiCommand(cmd) {
     return;
   }
   if (action === "audio_config" && cmd.volume !== undefined) {
-    if (el("volume")) { el("volume").value = String(cmd.volume); output.volume(); }
+    const r = applySeraphVolume({ value: Number(cmd.volume), muted: false, persist: true });
+    ackOk = r.ok;
+    ackDetail = r.ok ? `volume:${r.percent}% (app SERAPH)` : "error";
     return;
   }
   if (action === "conversation_created") {
@@ -2103,17 +2168,17 @@ async function openMic() {
         wasGated = true;
         preRollQueue.push(data.slice(0));
         if (preRollQueue.length > MAX_PREROLL_FRAMES) preRollQueue.shift();
-        // Barge-in inteligente en 2 etapas (Sección 4 & 5): combina RMS + tasa de cruces por cero vocal
-        // para NO interrumpir ante tos, bostezos o golpes, y SOLO detiene la voz sin destruir tareas científicas.
+        // Interrupción verbal deliberada en 2 etapas (Sección 2):
+        // - Atenuación temporal (ducking) DESACTIVADA por defecto; solo actúa si el usuario la habilita explícitamente.
+        // - Exige energía sostenida en banda vocal humana (>= 9 tramas ≈ 288 ms) para ignorar eco, clics, silla o ruido breve.
         const fm = frameSpeechMetrics(data);
-        const speechLike = fm.rms >= 0.058 && fm.zcr >= 0.018 && fm.zcr <= 0.22;
+        const speechLike = fm.rms >= 0.072 && fm.zcr >= 0.022 && fm.zcr <= 0.20;
         if (speakingNow && speechLike) {
           bargeInRunFrames++;
-          if (bargeInRunFrames === 3) {
-            output.duck?.(0.18, 55);
-            setExpression({ intent: "interrumpido", intensity: 0.72, gazeTarget: "front", durationMs: 650 });
+          if (bargeInRunFrames === 4 && output.isAutoDuckEnabled?.()) {
+            output.duck?.(0.28, 60, { maxHoldMs: 1400 });
           }
-          if (bargeInRunFrames >= 7) {
+          if (bargeInRunFrames >= 9) {
             bargeInRunFrames = 0;
             output.stop();
             sendSubsystemMsg({ type: "stop_speech_only" });
@@ -2125,14 +2190,15 @@ async function openMic() {
             }
           }
         } else {
-          if (bargeInRunFrames > 0) {
+          if (bargeInRunFrames > 0 || output.isDucked?.()) {
             bargeInRunFrames = 0;
-            output.unduck?.(140);
+            output.unduck?.(110);
           }
         }
         return;
       }
       bargeInRunFrames = 0;
+      if (output.isDucked?.()) output.unduck?.(100);
       if (wasGated) {
         wasGated = false;
         // Enviar solo los últimos ~192 ms (6 tramas) si contienen voz real del usuario al salir de la cola eco
