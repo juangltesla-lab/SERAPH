@@ -64,6 +64,15 @@ function buildMeshNode(g) {
 
   const mesh = new THREE.Mesh(geom, mat);
   mesh.name = `${holder.name}__solid`;
+  mesh.userData._origMat = {
+    opacity: mat.opacity,
+    transparent: mat.transparent,
+    depthWrite: mat.depthWrite,
+    wireframe: Boolean(mat.wireframe),
+    hasWireOverlay: Boolean(matSpec.wireframe_overlay),
+    baseColor: matSpec.color || g.color || "#38bdf8",
+    hasVertexColors: hasColors,
+  };
   holder.add(mesh);
 
   if (matSpec.wireframe_overlay) {
@@ -269,7 +278,109 @@ export function buildOrUpdateDynamicGroup(existingGroup, payload) {
     else if (g.kind === "vectors") root.add(buildVectorsNode(g));
     else if (g.kind === "particles") root.add(buildParticlesNode(g));
   }
+  if (payload?.representation_mode) {
+    applyRepresentationMode(root, payload.representation_mode);
+  }
   return { group: root, updatedInPlace: false };
+}
+
+const VALID_REP_MODES = new Set(["solid", "wireframe", "points", "lines", "transparent"]);
+
+/**
+ * Cambia dinámicamente el modo de representación visual de todas las mallas del grupo
+ * (`solid` | `wireframe` | `points` | `lines` | `transparent`) in-place, conservando
+ * trayectorias, partículas, vectores y geometría original.
+ */
+export function applyRepresentationMode(group, mode = "solid") {
+  if (!group) return "solid";
+  const m = VALID_REP_MODES.has(String(mode || "").toLowerCase()) ? String(mode).toLowerCase() : "solid";
+  if (group.userData) group.userData.representationMode = m;
+
+  for (const child of group.children) {
+    if (child.userData?.kind !== "mesh") continue;
+    const solid = child.children.find((c) => c.isMesh && String(c.name).endsWith("__solid")) || child.children[0];
+    if (!solid || !solid.isMesh || !solid.geometry || !solid.material) continue;
+    const wire = child.children.find((c) => String(c.name).endsWith("__wire")) || null;
+    let pts = child.children.find((c) => String(c.name).endsWith("__pts")) || null;
+    let edges = child.children.find((c) => String(c.name).endsWith("__edges")) || null;
+
+    const orig = solid.userData._origMat || {
+      opacity: solid.material.opacity ?? 1.0,
+      transparent: Boolean(solid.material.transparent),
+      depthWrite: solid.material.depthWrite !== false,
+      wireframe: Boolean(solid.material.wireframe),
+      hasWireOverlay: Boolean(wire),
+      baseColor: "#38bdf8",
+      hasVertexColors: Boolean(solid.geometry.getAttribute?.("color")),
+    };
+    solid.userData._origMat = orig;
+
+    if (m === "solid") {
+      solid.visible = true;
+      solid.material.wireframe = false;
+      solid.material.transparent = orig.transparent;
+      solid.material.opacity = orig.opacity;
+      solid.material.depthWrite = orig.depthWrite;
+      solid.material.needsUpdate = true;
+      if (wire) wire.visible = orig.hasWireOverlay;
+      if (pts) pts.visible = false;
+      if (edges) edges.visible = false;
+    } else if (m === "wireframe") {
+      solid.visible = true;
+      solid.material.wireframe = true;
+      solid.material.transparent = false;
+      solid.material.opacity = 1.0;
+      solid.material.depthWrite = true;
+      solid.material.needsUpdate = true;
+      if (wire) wire.visible = false;
+      if (pts) pts.visible = false;
+      if (edges) edges.visible = false;
+    } else if (m === "transparent") {
+      solid.visible = true;
+      solid.material.wireframe = false;
+      solid.material.transparent = true;
+      solid.material.opacity = 0.34;
+      solid.material.depthWrite = false;
+      solid.material.needsUpdate = true;
+      if (wire) wire.visible = true;
+      if (pts) pts.visible = false;
+      if (edges) edges.visible = false;
+    } else if (m === "points") {
+      solid.visible = false;
+      if (wire) wire.visible = false;
+      if (edges) edges.visible = false;
+      if (!pts) {
+        const pMat = new THREE.PointsMaterial({
+          size: 0.085,
+          vertexColors: orig.hasVertexColors,
+          color: orig.hasVertexColors ? 0xffffff : new THREE.Color(orig.baseColor),
+          transparent: true,
+          opacity: 0.92,
+        });
+        pts = new THREE.Points(solid.geometry, pMat);
+        pts.name = `${child.name}__pts`;
+        child.add(pts);
+      }
+      pts.visible = true;
+    } else if (m === "lines") {
+      solid.visible = false;
+      if (wire) wire.visible = false;
+      if (pts) pts.visible = false;
+      if (!edges) {
+        const eGeom = new THREE.EdgesGeometry(solid.geometry, 14);
+        const eMat = new THREE.LineBasicMaterial({
+          color: new THREE.Color(orig.baseColor || "#38bdf8"),
+          transparent: true,
+          opacity: 0.88,
+        });
+        edges = new THREE.LineSegments(eGeom, eMat);
+        edges.name = `${child.name}__edges`;
+        child.add(edges);
+      }
+      edges.visible = true;
+    }
+  }
+  return m;
 }
 
 /**

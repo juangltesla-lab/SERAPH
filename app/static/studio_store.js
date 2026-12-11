@@ -33,6 +33,15 @@ class StudioStore {
     this.activeNarrationIndex = -1;
     this.presentationMode = false;
 
+    // Estado unificado compartido para Laboratorio 3D (Cálculo -> Simulación 3D y Laboratorio -> Simulación)
+    this.activeSci3DScene = null;
+    this.sci3DCameraState = null;            // { position:[x,y,z], target:[x,y,z], quaternion:[x,y,z,w] }
+    this.sci3DRepresentationMode = "solid";  // solid | wireframe | points | lines | transparent
+    this.sci3DTimeNorm = 0.0;
+    this.sci3DPlaying = true;
+    this.sci3DPreferredView = "sim3d";       // sim3d | sim
+    this._sci3DListeners = new Set();
+
     // Cola persistente de comandos pendientes antes del montaje del lienzo
     this.pendingQueue = [];
     this.commandSeq = 0;
@@ -41,6 +50,66 @@ class StudioStore {
     this._studioReceiver = null;
     this._wsEmitter = null;
     this._restoreFromSession();
+  }
+
+  onSci3DChange(fn) {
+    if (typeof fn === "function") this._sci3DListeners.add(fn);
+    return () => this._sci3DListeners.delete(fn);
+  }
+
+  setSci3DScene(payload, { source = "", preferredView = null } = {}) {
+    if (!payload || typeof payload !== "object") return;
+    this.activeSci3DScene = payload;
+    if (payload.representation_mode) {
+      this.sci3DRepresentationMode = String(payload.representation_mode);
+    }
+    if (payload.camera_state && typeof payload.camera_state === "object") {
+      this.sci3DCameraState = { ...(this.sci3DCameraState || {}), ...payload.camera_state };
+    }
+    if (preferredView === "sim" || preferredView === "sim3d") {
+      this.sci3DPreferredView = preferredView;
+    }
+    const snap = this.getSci3DState();
+    for (const fn of this._sci3DListeners) {
+      try { fn({ kind: "scene", source, state: snap }); } catch {}
+    }
+    this._persistToSession();
+  }
+
+  setSci3DViewState(partial = {}, { source = "" } = {}) {
+    if (partial.camera !== undefined) this.sci3DCameraState = partial.camera ? { ...partial.camera } : null;
+    if (partial.representationMode) this.sci3DRepresentationMode = String(partial.representationMode);
+    if (partial.timeNorm !== undefined && Number.isFinite(Number(partial.timeNorm))) {
+      this.sci3DTimeNorm = Math.max(0, Math.min(1, Number(partial.timeNorm)));
+    }
+    if (partial.playing !== undefined) this.sci3DPlaying = Boolean(partial.playing);
+    if (partial.preferredView === "sim" || partial.preferredView === "sim3d") {
+      this.sci3DPreferredView = partial.preferredView;
+    }
+    const snap = this.getSci3DState();
+    for (const fn of this._sci3DListeners) {
+      try { fn({ kind: "view", source, state: snap }); } catch {}
+    }
+  }
+
+  clearSci3DScene() {
+    this.activeSci3DScene = null;
+    this.sci3DCameraState = null;
+    this.sci3DTimeNorm = 0.0;
+    this._persistToSession();
+  }
+
+  getSci3DState() {
+    return {
+      scene: this.activeSci3DScene,
+      sceneId: this.activeSci3DScene?.scene_id || "",
+      revision: Number(this.activeSci3DScene?.revision || 0),
+      camera: this.sci3DCameraState ? { ...this.sci3DCameraState } : null,
+      representationMode: this.sci3DRepresentationMode || "solid",
+      timeNorm: this.sci3DTimeNorm,
+      playing: this.sci3DPlaying,
+      preferredView: this.sci3DPreferredView || "sim3d",
+    };
   }
 
   setWsEmitter(fn) {
@@ -180,6 +249,13 @@ class StudioStore {
       presentationMode: this.presentationMode,
       pendingQueueCount: this.pendingQueue.length,
       hasActiveScene: Boolean(this.activeScene),
+      sci3D: {
+        hasScene: Boolean(this.activeSci3DScene),
+        sceneId: this.activeSci3DScene?.scene_id || "",
+        revision: Number(this.activeSci3DScene?.revision || 0),
+        representationMode: this.sci3DRepresentationMode,
+        preferredView: this.sci3DPreferredView,
+      },
       recentLifecycle: this.lifecycleLog.slice(-16),
     };
   }
@@ -198,6 +274,9 @@ class StudioStore {
         camera: this.camera,
         presentationMode: this.presentationMode,
         activeScene: this.activeScene,
+        sci3DRepresentationMode: this.sci3DRepresentationMode,
+        sci3DPreferredView: this.sci3DPreferredView,
+        sci3DCameraState: this.sci3DCameraState,
       };
       sessionStorage.setItem(STORAGE_KEY, JSON.stringify(compact));
     } catch {}
@@ -223,6 +302,9 @@ class StudioStore {
       if (Number.isFinite(Number(d.playbackSpeed))) this.playbackSpeed = Number(d.playbackSpeed);
       if (d.camera && typeof d.camera === "object") this.camera = { ...this.camera, ...d.camera };
       if (typeof d.presentationMode === "boolean") this.presentationMode = d.presentationMode;
+      if (typeof d.sci3DRepresentationMode === "string") this.sci3DRepresentationMode = d.sci3DRepresentationMode;
+      if (d.sci3DPreferredView === "sim" || d.sci3DPreferredView === "sim3d") this.sci3DPreferredView = d.sci3DPreferredView;
+      if (d.sci3DCameraState && typeof d.sci3DCameraState === "object") this.sci3DCameraState = d.sci3DCameraState;
     } catch {}
   }
 }

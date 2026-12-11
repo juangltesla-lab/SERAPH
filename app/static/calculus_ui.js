@@ -1109,7 +1109,7 @@ const CALC_DOMAINS = [
   { id: "sim3d", label: "Simulación 3D", ready: true },
 ];
 
-export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync, onNotice, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended, onBack, onMountSim3D, onAudioInterrupt, onDomainChange } = {}) {
+export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync, onNotice, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended, onBack, onMountSim3D, onSwitchSim3DToSim, onAudioInterrupt, onDomainChange } = {}) {
   const wb = el("div", undefined, "calc-workbench");
   let payload = initialPayload || null;
   let state = {
@@ -1467,9 +1467,20 @@ export function renderCalculusWorkbench(root, { api, initialPayload, onStateSync
         sim3DCtrl = onMountSim3D(sim3DSlot, {
           expr: state.expr,
           onSetRendererSuspended,
+          viewId: "sim3d",
+          onSwitchLabView: onSwitchSim3DToSim,
         });
       } else if (sim3DCtrl) {
         sim3DCtrl.setActive?.(true);
+        const shared = studioStore.getSci3DState?.();
+        if (shared?.scene) {
+          const cur = sim3DCtrl.getDynamicScene?.();
+          if (!cur || cur.scene_id !== shared.scene.scene_id || (cur.revision || 0) !== (shared.scene.revision || 0)) {
+            sim3DCtrl.loadDynamicScene?.(shared.scene, { preserveCamera: true });
+          }
+          if (shared.camera) sim3DCtrl.setCamera?.(shared.camera);
+          if (shared.representationMode) sim3DCtrl.changeRepresentation?.(shared.representationMode, { syncBackend: false });
+        }
       } else if (!onMountSim3D && !sim3DSlot.childElementCount) {
         // Visor 3D de respaldo usando el motor multivariable mientras se conecta el módulo 3D/gestual
         wb.classList.remove("calc-mode-sim3d");

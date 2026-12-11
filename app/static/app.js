@@ -1228,15 +1228,39 @@ async function handleUiCommand(cmd) {
       labLockedForTurn = true;
       setMode("lab");
     }
-    const simCtrl = lab.openSim3D?.();
-    const ok = Boolean(simCtrl?.loadDynamicScene?.(cmd.scene, { preserveCamera: Boolean(cmd.preserve_camera) }));
-    syncUniversalGestureContext({ mode: "lab", tab: "calculus", calcDomain: "sim3d", objectId: cmd.scene.scene_id });
+    const explicitTarget = String(cmd.target_module || "").toLowerCase().trim();
+    const targetView = explicitTarget === "sim"
+      ? "sim"
+      : (explicitTarget === "sim3d" ? "sim3d" : (lab.getActiveTab?.() === "sim" ? "sim" : "sim3d"));
+    const simCtrl = lab.openUnified3D?.(targetView, cmd.scene, { preserveCamera: Boolean(cmd.preserve_camera) }) || lab.openSim3D?.();
+    const ok = Boolean(simCtrl);
+    if (ok && simCtrl?.getDynamicScene?.()?.scene_id !== incomingId) {
+      simCtrl.loadDynamicScene?.(cmd.scene, { preserveCamera: Boolean(cmd.preserve_camera) });
+    }
+    if (targetView === "sim") {
+      syncUniversalGestureContext({ mode: "lab", tab: "sim", objectId: cmd.scene.scene_id });
+    } else {
+      syncUniversalGestureContext({ mode: "lab", tab: "calculus", calcDomain: "sim3d", objectId: cmd.scene.scene_id });
+    }
     ackOk = ok;
-    ackDetail = `${cmd.scene.scene_id || "sci3d"}:rev${incomingRev}`;
+    ackDetail = `${cmd.scene.scene_id || "sci3d"}:rev${incomingRev}:${targetView}`;
+    return;
+  }
+  if (action === "sci3d_representation") {
+    const simCtrl = lab.getActive3DStageCtrl?.() || window.__SERAPH_UNIFIED_3D__ || lab.openSim3D?.();
+    const applied = simCtrl?.changeRepresentation?.(cmd.mode || "solid", { syncBackend: false });
+    ackOk = Boolean(applied);
+    ackDetail = `representation:${applied || "unknown"}`;
+    return;
+  }
+  if (action === "sci3d_camera") {
+    const simCtrl = lab.getActive3DStageCtrl?.() || window.__SERAPH_UNIFIED_3D__ || lab.openSim3D?.();
+    ackOk = Boolean(simCtrl?.setCamera?.(cmd.camera || cmd));
+    ackDetail = ackOk ? "camera_updated" : "camera_update_failed";
     return;
   }
   if (action === "sci3d_set_time") {
-    const simCtrl = lab.openSim3D?.();
+    const simCtrl = lab.getActive3DStageCtrl?.() || window.__SERAPH_UNIFIED_3D__ || lab.openSim3D?.();
     if (simCtrl?.setSceneTime) {
       simCtrl.setSceneTime(Number(cmd.t) || 0, cmd.playing);
     }
@@ -2736,16 +2760,19 @@ gestureManager.registerAdapter("fluids", { label: "Mecánica de fluidos (2D)", i
 gestureManager.registerAdapter("hil", { label: "Robótica HIL (vídeo 2D)", is3DEngine: false, primaryDrag: "pan" });
 gestureManager.registerAdapter("astro", { label: "Astronomía (2D)", is3DEngine: false, primaryDrag: "pan" });
 gestureManager.registerAdapter("sim", {
-  label: "Simulaciones científicas (3D automático / 2D filtrado)",
+  label: "Simulaciones científicas (3D unificado / 2D filtrado)",
   is3DEngine: () => Boolean(lab.isActiveSimulation3D?.()),
   primaryDrag: "rotate",
   supportsTimeline: true,
   handleEvent(ev) {
-    const s3 = lab.getSimScene3DCtrl?.();
+    const s3 = lab.getActive3DStageCtrl?.() || lab.getSimScene3DCtrl?.();
     if (!s3 || !lab.isActiveSimulation3D?.()) return { handled: false, reason: "requires_3d_engine" };
-    if (ev.type === GESTURE_EVENTS.ROTATE) { s3.applyRotation?.({ dYaw: ev.dYaw, dPitch: ev.dPitch, dRoll: ev.dRoll || 0 }); return { handled: true, detail: "rotate_sim_scene3d" }; }
+    if (ev.type === GESTURE_EVENTS.ROTATE) { (s3.applyManualRotation || s3.applyRotation)?.({ dYaw: ev.dYaw, dPitch: ev.dPitch, dRoll: ev.dRoll || 0 }); return { handled: true, detail: "rotate_sim_scene3d" }; }
     if (ev.type === GESTURE_EVENTS.ZOOM) { s3.applyZoom?.(ev.factor); return { handled: true, detail: "zoom_sim_scene3d" }; }
-    if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE) { s3.seekTimeline?.(ev.deltaNorm); return { handled: true, detail: "seek_sim_scene3d" }; }
+    if (ev.type === GESTURE_EVENTS.PAN) { s3.applyPan?.({ dx: ev.dx, dy: ev.dy }); return { handled: true, detail: "pan_sim_scene3d" }; }
+    if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE) { s3.seekTimeline?.(ev.deltaSec ?? ev.deltaNorm); return { handled: true, detail: "seek_sim_scene3d" }; }
+    if (ev.type === GESTURE_EVENTS.PAUSE) { s3.setAnimationPaused?.(true); return { handled: true, detail: "pause_sim_scene3d" }; }
+    if (ev.type === GESTURE_EVENTS.RESUME) { s3.setAnimationPaused?.(false); return { handled: true, detail: "resume_sim_scene3d" }; }
     return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.SELECT || ev.type === GESTURE_EVENTS.HIGHLIGHT };
   },
 });
@@ -2756,10 +2783,11 @@ gestureManager.registerAdapter("sim3d", {
   primaryDrag: "rotate",
   supportsTimeline: true,
   handleEvent(ev) {
-    const s3 = lab.getCalculusCtrl?.()?.getSim3DCtrl?.() || window.__SERAPH_SIM3D__;
+    const s3 = lab.getActive3DStageCtrl?.() || lab.getCalculusCtrl?.()?.getSim3DCtrl?.() || window.__SERAPH_UNIFIED_3D__ || window.__SERAPH_SIM3D__;
     if (!s3) return { handled: false, reason: "sim3d_not_mounted" };
     if (ev.type === GESTURE_EVENTS.ROTATE) { s3.applyManualRotation?.({ dYaw: ev.dYaw, dPitch: ev.dPitch, dRoll: ev.dRoll || 0 }); return { handled: true, detail: "rotate_3d" }; }
     if (ev.type === GESTURE_EVENTS.ZOOM) { s3.applyZoom?.(ev.factor); return { handled: true, detail: "zoom_3d" }; }
+    if (ev.type === GESTURE_EVENTS.PAN) { s3.applyPan?.({ dx: ev.dx, dy: ev.dy }); return { handled: true, detail: "pan_3d" }; }
     if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE) { s3.seekTimeline?.(ev.deltaSec ?? ev.deltaNorm); return { handled: true, detail: "seek_3d" }; }
     if (ev.type === GESTURE_EVENTS.PAUSE) { s3.setAnimationPaused?.(true); return { handled: true, detail: "pause_3d" }; }
     if (ev.type === GESTURE_EVENTS.RESUME) { s3.setAnimationPaused?.(false); return { handled: true, detail: "resume_3d" }; }
