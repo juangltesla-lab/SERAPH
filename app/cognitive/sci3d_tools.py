@@ -184,6 +184,21 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
                 summary=f"Escena científica generada y validada: {compiled.get('title', 'Escena 3D')} (rev.{compiled.get('revision', 1)}).",
                 preserve_camera=False,
             )
+        except UnresolvedScientificSceneError as exc:
+            return {
+                "ok": False,
+                "summary": str(exc),
+                "data": {
+                    "error": str(exc),
+                    "reason": exc.reason,
+                    "missing_info": exc.missing_info,
+                    "request_analysis": exc.analysis,
+                    "requires_clarification": exc.reason in {"needs_clarification", "undefined_physical_field"},
+                    "requires_analogy_authorization": exc.reason == "analogy_authorization_required",
+                    "preserved_previous": store.active_payload is not None,
+                },
+                "ui_events": [],
+            }
         except Exception as exc:
             return {
                 "ok": False,
@@ -820,6 +835,20 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
                 summary=f"Modelo científico ejecutado en sandbox aislado{rep_note}: {scene.get('title', 'Escena 3D')} (rev.{scene.get('revision', 1)}).",
                 preserve_camera=False,
             )
+        except UnresolvedScientificSceneError as exc:
+            return {
+                "ok": False,
+                "summary": str(exc),
+                "data": {
+                    "error": str(exc),
+                    "reason": exc.reason,
+                    "missing_info": exc.missing_info,
+                    "request_analysis": exc.analysis,
+                    "requires_clarification": exc.reason in {"needs_clarification", "undefined_physical_field"},
+                    "requires_analogy_authorization": exc.reason == "analogy_authorization_required",
+                },
+                "ui_events": [],
+            }
         except Exception as exc:
             return {
                 "ok": False,

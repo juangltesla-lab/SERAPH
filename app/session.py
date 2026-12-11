@@ -1936,9 +1936,12 @@ class Session:
                 try:
                     req_id = f"sci3d-{uuid4().hex[:10]}"
                     if action == "sci3d_build":
-                        compiled = await build_scene_from_prompt_async(str(cmd.get("prompt") or ""))
+                        compiled = await build_scene_from_prompt_async(
+                            str(cmd.get("prompt") or ""),
+                            existing_scene=store.active_payload,
+                        )
                         store.set_scene(compiled)
-                        reply = f"{compiled['title']} lista en el Laboratorio 3D."
+                        reply = f"{compiled['title']} lista en el Laboratorio."
                     elif action == "sci3d_mutate":
                         if cmd.get("tangent_point") is not None or cmd.get("gradient_point") is not None or cmd.get("show_normals") is not None or cmd.get("show_level_curves") is not None:
                             if not store.active_payload or not isinstance(store.active_payload.get("spec"), dict):

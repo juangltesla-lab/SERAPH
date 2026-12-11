@@ -670,6 +670,8 @@ class FastCommandRouter:
             r"\b(?:genera|construye|grafica|muestra(?:me)?|crea|dibuja|simula|representa)\b.*"
             r"(?:\b(?:superficie\s+(?:parametrica|implicita|3d|matematica|minimal|de\s+enneper|explicita)|"
             r"cinta\s+de\s+m[oö]bius|m[oö]bius|helicoide|giroide|hiperboloide|sombrero\s+mexicano|"
+            r"(?:excitacion\s+del\s+|potencial\s+(?:del?\s+)?)?(?:campo\s+de\s+)?higgs|"
+            r"campo\s+(?:escalar\s+)?phi|campo\s+fi|"
             r"atractor\s+de\s+lorenz|toro(?:\s+parametrico)?|toroide|esfera|elipsoide|cilindro|cono|"
             r"paraboloide|silla\s+de\s+montar|botella\s+de\s+klein|enneper|"
             r"(?:un\s+)anillo(?:\s+(?:3d|geometrico|matematico|toroidal))?|"

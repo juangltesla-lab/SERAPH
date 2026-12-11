@@ -34,7 +34,12 @@ from .scientific_sandbox import (
     run_with_controlled_debug,
     validate_sandbox_ast,
 )
-from .scientific_scene import SCHEMA_VERSION, UnresolvedScientificSceneError, _is_undefined_physical_field_request
+from .scientific_scene import (
+    SCHEMA_VERSION,
+    UnresolvedScientificSceneError,
+    _is_undefined_physical_field_request,
+    classify_scientific_request,
+)
 
 
 _VALID_CLASSIFICATIONS = {
@@ -43,6 +48,7 @@ _VALID_CLASSIFICATIONS = {
     "numerical_solution",
     "physical_simulation",
     "provisional_model",
+    "pedagogical_analogy",
 }
 
 _VALID_EPISTEMIC = {"established_physics", "provisional_model", "pure_math"}
@@ -783,16 +789,28 @@ class ScientificRuntime:
         inputs: dict[str, Any] | None = None,
         max_attempts: int = 3,
         timeout_s: float = 12.0,
+        allow_analogy: bool = False,
     ) -> dict[str, Any]:
-        """Flujo autónomo completo: Prompt -> Código Python científico -> Sandbox aislado -> Depuración -> Escena 3D."""
+        """Flujo autónomo completo: Clasificación física -> Código Python científico -> Sandbox aislado -> Depuración -> Escena 3D."""
         raw = str(prompt or "").strip()
         if not raw:
             raise ValueError("Se requiere una descripción científica o matemática para generar el modelo.")
         low = raw.lower()
-        if _is_undefined_physical_field_request(low):
+        analysis = classify_scientific_request(raw, allow_analogy=allow_analogy)
+        if analysis["selected_route"] == "authorize_analogy":
             raise UnresolvedScientificSceneError(
-                f"No se generó una sustitución para «{raw}»: el campo físico solicitado todavía no tiene una ecuación matemática explícita definida.",
-                reason="undefined_physical_field",
+                analysis["clarification_question"],
+                reason="analogy_authorization_required",
+                missing_info="autorización explícita para analogía clásica",
+                analysis=analysis,
+            )
+        if analysis["selected_route"] == "clarify":
+            reason = "undefined_physical_field" if analysis["physical_system"] == "undefined_physical_field" else "needs_clarification"
+            raise UnresolvedScientificSceneError(
+                analysis["clarification_question"],
+                reason=reason,
+                missing_info="; ".join(analysis.get("missing_requirements") or []),
+                analysis=analysis,
             )
 
         existing_code = ""
@@ -810,12 +828,17 @@ class ScientificRuntime:
                 scene_id = str(existing_scene.get("scene_id") or "") or None
                 next_rev = int(existing_scene.get("revision") or 1) + 1
 
+        analysis_note = (
+            f"Clasificación física previa: sistema={analysis['physical_system']}, "
+            f"observable={analysis['observable']}, dimensiones={analysis['dimensions']}, "
+            f"evolución={analysis['evolution_requested']}, analogía_autorizada={analysis['analogy_authorized']}."
+        )
         code = await generate_scientific_code_with_llm(
             raw,
             existing_code=existing_code if scene_id else "",
-            existing_scene_summary=existing_summary,
+            existing_scene_summary=f"{existing_summary}\n{analysis_note}".strip(),
         )
-        return await self.execute_code_to_scene(
+        res = await self.execute_code_to_scene(
             code,
             inputs=inputs,
             prompt=raw,
@@ -825,6 +848,9 @@ class ScientificRuntime:
             timeout_s=timeout_s,
             use_llm_fixer=True,
         )
+        if res.get("ok") and isinstance(res.get("scene"), dict):
+            res["scene"]["request_analysis"] = analysis
+        return res
 
     async def recompute_scene_with_params(
         self,

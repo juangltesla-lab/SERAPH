@@ -2115,10 +2115,441 @@ def compile_scientific_scene(spec: dict[str, Any], *, resolution: str = "standar
     }
 
 
-def build_scene_from_prompt(prompt: str) -> dict[str, Any]:
-    """Construye una especificación científica declarativa nueva a partir de lenguaje natural."""
+class UnresolvedScientificSceneError(ValueError):
+    """Error explícito cuando una solicitud requiere aclaración, autorización de analogía o no puede resolverse sin sustitución."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "unrecognized_geometry",
+        missing_info: str = "",
+        analysis: dict[str, Any] | None = None,
+    ):
+        super().__init__(message)
+        self.reason = reason
+        self.missing_info = missing_info
+        self.analysis = dict(analysis or {})
+
+
+_ANALOGY_AUTH_RE = re.compile(
+    r"\b(autoriz\w*\s+(?:la\s+)?analog[ií]a|usa(?:r)?\s+(?:la\s+|una\s+)?analog[ií]a|"
+    r"como\s+analog[ií]a(?:\s+cl[aá]sica|\s+pedag[oó]gica)?|acepto\s+(?:la\s+)?analog[ií]a|"
+    r"con\s+analog[ií]a\s+autorizada|si,?\s*analog[ií]a)\b",
+    re.I,
+)
+
+
+def classify_scientific_request(prompt: str, *, allow_analogy: bool = False) -> dict[str, Any]:
+    """Analiza una solicitud científica ANTES de elegir plantilla, especificación o Python generado.
+
+    Identifica:
+      - `physical_system`: sistema físico o matemático solicitado.
+      - `observable`: observable principal (`field_evolution`, `potential_graph`, `particle_trajectory`,
+        `temperature_field`, `vector_field`, `static_geometry`, `implicit_isosurface`, `dynamical_evolution`, `unspecified`).
+      - `dimensions`: dimensión espacial/espaciotemporal (`1D`, `2D`, `3D`, `1+1D`, `2+1D`, `3+1D`, `field_space_2d`).
+      - `evolution_requested`: si pide evolución temporal, dinámica, ondas o trayectorias.
+      - `template_covers_full_request`: True SOLO si una plantilla existente cubre el 100% de la solicitud sin omitir física ni observables.
+      - `selected_route`: `template` | `declarative_spec` | `python_runtime` | `clarify` | `authorize_analogy`.
+    """
     raw = str(prompt or "").strip()
     low = _fold(raw)
+    analogy_authorized = bool(allow_analogy or _ANALOGY_AUTH_RE.search(low))
+
+    # Detección de dimensiones declaradas
+    if re.search(r"\b3\s*\+\s*1\s*d\b", low):
+        dims = "3+1D"
+    elif re.search(r"\b2\s*\+\s*1\s*d\b", low):
+        dims = "2+1D"
+    elif re.search(r"\b1\s*\+\s*1\s*d\b", low):
+        dims = "1+1D"
+    elif re.search(r"\b1\s*d\b|unidimensional", low):
+        dims = "1D"
+    elif re.search(r"\b2\s*d\b|bidimensional|plano\b", low) and not re.search(r"\b3\s*d\b|esfera|toro|cilindro|cono|superficie", low):
+        dims = "2D"
+    else:
+        dims = "3D"
+
+    evolution_requested = bool(
+        re.search(
+            r"\b(evolucion\w*|dinamic\w*|excitacion\w*|fluctuacion\w*|propag\w*|onda\w*|transitori\w*|"
+            r"temporal\w*|en\s+el\s+tiempo|dependiente\s+del\s+tiempo|trayectori\w*|particul\w*|"
+            r"orbit\w*|geodesic\w*|difusion|ecuacion\s+de\s+calor|klein[\s\-]*gordon|schrodinger|"
+            r"tres\s+cuerpos|3\s+cuerpos|n[\s\-]*cuerpos|lorenz|halvorsen|rossler|pendulo|rodando|oscil\w*)\b",
+            low,
+        )
+        or re.search(r"\(\s*x\s*,\s*y\s*,\s*t\s*\)|\bt\s*∈|\bt\s*=", low)
+    )
+
+    # ---- Caso especial obligatorio: CAMPO / POTENCIAL DE HIGGS ----
+    is_higgs = bool(re.search(r"\b(higgs|sombrero\s+mexicano|doble\s+pozo)\b", low))
+    if is_higgs:
+        wants_field_excitation = bool(
+            re.search(
+                r"\b(excitacion\w*|fluctuacion\w*|evolucion\w*|propag\w*|dinamica\s+del\s+campo|"
+                r"onda\s+del\s+campo|modo\s+de\s+higgs|modo\s+(?:radial|de\s+goldstone)|klein[\s\-]*gordon|"
+                r"campo\s+cuantico)\b",
+                low,
+            )
+        )
+        wants_particle = bool(
+            re.search(r"\b(particul\w*|bolita|esfera\s+rodando|rodando|trayectori\w*|moviendose\s+sobre)\b", low)
+        )
+        wants_potential_only = bool(
+            re.search(r"\b(potencial|sombrero\s+mexicano|grafica\s+del\s+potencial|superficie\s+del\s+potencial|v\s*\(\s*phi)\b", low)
+        ) and not wants_field_excitation and not wants_particle
+        has_explicit_pde_or_ic = bool(
+            re.search(r"\b(klein[\s\-]*gordon|d2\s*phi|box\s*phi|laplacian\w*|ecuacion\s+de\s+onda)\b", low)
+            and re.search(r"\b(condicion\w*\s+inicial\w*|perturbacion\s+inicial|gaussiana|1\s*\+\s*1\s*d|2\s*\+\s*1\s*d|dominio)\b", low)
+        )
+
+        # 1) Trayectoria de partícula / bolita en el potencial de Higgs -> exige autorización explícita de analogía clásica
+        if wants_particle:
+            if not analogy_authorized:
+                q = (
+                    "Una excitación del campo de Higgs es una perturbación cuántica del campo, no una partícula clásica "
+                    "rodando sobre la gráfica del potencial V(φ₁, φ₂). Si deseas visualizar una trayectoria clásica sobre "
+                    "el potencial únicamente como analogía pedagógica (no literal), dime «autorizo la analogía clásica»; "
+                    "o indícame si prefieres la evolución del campo φ(x, t) o la gráfica estática del potencial V(φ₁, φ₂)."
+                )
+                return {
+                    "physical_system": "higgs_field",
+                    "observable": "particle_trajectory",
+                    "dimensions": "field_space_2d",
+                    "evolution_requested": True,
+                    "uncovered_requirements": ["analogy_authorization"],
+                    "template_covers_full_request": False,
+                    "analogy_authorized": False,
+                    "requires_clarification": False,
+                    "requires_analogy_authorization": True,
+                    "missing_requirements": ["autorización explícita de analogía clásica"],
+                    "clarification_question": q,
+                    "selected_route": "authorize_analogy",
+                }
+            return {
+                "physical_system": "higgs_field",
+                "observable": "particle_trajectory",
+                "dimensions": "field_space_2d",
+                "evolution_requested": True,
+                "uncovered_requirements": ["pedagogical_analogy_particle"],
+                "template_covers_full_request": False,
+                "analogy_authorized": True,
+                "requires_clarification": False,
+                "requires_analogy_authorization": False,
+                "missing_requirements": [],
+                "clarification_question": "",
+                "selected_route": "declarative_spec",
+            }
+
+        # 2) Excitación / evolución del campo de Higgs -> nunca reducir silenciosamente al potencial estático
+        if wants_field_excitation:
+            if has_explicit_pde_or_ic:
+                return {
+                    "physical_system": "higgs_field",
+                    "observable": "field_evolution",
+                    "dimensions": "2+1D" if "2+1" in dims or "3D" == dims else dims,
+                    "evolution_requested": True,
+                    "uncovered_requirements": ["nonlinear_field_pde_evolution"],
+                    "template_covers_full_request": False,
+                    "analogy_authorized": analogy_authorized,
+                    "requires_clarification": False,
+                    "requires_analogy_authorization": False,
+                    "missing_requirements": [],
+                    "clarification_question": "",
+                    "selected_route": "python_runtime",
+                }
+            q = (
+                "Para representar una excitación del campo de Higgs sin confundir niveles físicos, aclárame qué deseas ver:\n"
+                "1) Evolución clásica del campo φ(x, t) (ecuación de Klein–Gordon no lineal con modo radial de Higgs y modo de Goldstone; indica dimensión 1+1D o 2+1D y perturbación inicial).\n"
+                "2) Gráfica estática del potencial V(φ₁, φ₂) = −μ²|φ|² + λ|φ|⁴ en espacio interno de campos.\n"
+                "3) Trayectoria efectiva de un punto sobre V(φ₁, φ₂) únicamente como analogía clásica pedagógica (requiere tu autorización explícita: «autorizo la analogía clásica»)."
+            )
+            return {
+                "physical_system": "higgs_field",
+                "observable": "field_evolution",
+                "dimensions": "2+1D",
+                "evolution_requested": True,
+                "uncovered_requirements": ["field_evolution_equation_and_ic"],
+                "template_covers_full_request": False,
+                "analogy_authorized": analogy_authorized,
+                "requires_clarification": True,
+                "requires_analogy_authorization": False,
+                "missing_requirements": [
+                    "distinción entre evolución del campo φ(x,t), gráfica del potencial V(φ₁,φ₂) o analogía autorizada",
+                    "dimensión (1+1D o 2+1D) y perturbación/condición inicial si se elige evolución del campo",
+                ],
+                "clarification_question": q,
+                "selected_route": "clarify",
+            }
+
+        # 3) Gráfica explícita del potencial V(φ₁, φ₂) / Sombrero Mexicano
+        if wants_potential_only:
+            return {
+                "physical_system": "higgs_potential",
+                "observable": "potential_graph",
+                "dimensions": "field_space_2d",
+                "evolution_requested": False,
+                "uncovered_requirements": [],
+                "template_covers_full_request": True,
+                "analogy_authorized": analogy_authorized,
+                "requires_clarification": False,
+                "requires_analogy_authorization": False,
+                "missing_requirements": [],
+                "clarification_question": "",
+                "selected_route": "template",
+            }
+
+        # 4) Petición ambigua ("simula el campo de Higgs" sin decir potencial ni evolución)
+        q = (
+            "¿Qué representación exacta del campo de Higgs quieres construir?\n"
+            "1) La gráfica estática del potencial V(φ₁, φ₂) (sombrero mexicano en espacio interno de campos).\n"
+            "2) La evolución dinámica del campo φ(x, t) (indica dimensión 1+1D o 2+1D y condición inicial).\n"
+            "3) Una trayectoria ilustrativa sobre el potencial como analogía clásica (requiere «autorizo la analogía clásica»)."
+        )
+        return {
+            "physical_system": "higgs_field",
+            "observable": "unspecified",
+            "dimensions": dims,
+            "evolution_requested": evolution_requested,
+            "uncovered_requirements": ["observable_selection"],
+            "template_covers_full_request": False,
+            "analogy_authorized": analogy_authorized,
+            "requires_clarification": True,
+            "requires_analogy_authorization": False,
+            "missing_requirements": ["observable (potencial estático vs evolución del campo vs analogía autorizada)"],
+            "clarification_question": q,
+            "selected_route": "clarify",
+        }
+
+    # ---- Campo físico sin ecuación definida (p. ej. "simula mi campo Phi") ----
+    if _is_undefined_physical_field_request(low):
+        q = (
+            f"No voy a sustituir «{raw}» por un modelo preestablecido (como Yukawa). "
+            "Para simular este campo físico necesito su ecuación explícita (por ejemplo z = f(x,y), F(x,y,z) = 0, "
+            "potencial V(φ) o EDP de evolución) junto con las condiciones iniciales o de frontera y el dominio."
+        )
+        return {
+            "physical_system": "undefined_physical_field",
+            "observable": "field_evolution" if evolution_requested else "unspecified",
+            "dimensions": dims,
+            "evolution_requested": evolution_requested,
+            "uncovered_requirements": ["governing_equation", "boundary_or_initial_conditions"],
+            "template_covers_full_request": False,
+            "analogy_authorized": analogy_authorized,
+            "requires_clarification": True,
+            "requires_analogy_authorization": False,
+            "missing_requirements": ["ecuación gobernante del campo", "condiciones iniciales/frontera o dominio"],
+            "clarification_question": q,
+            "selected_route": "clarify",
+        }
+
+    # ---- Detectar modificadores físicos/compuestos que INVALIDAN una plantilla geométrica simple ----
+    uncovered: list[str] = []
+    if re.search(r"\b(temperatura|calor|termic\w*|flujo\s+de\s+calor|isoterm\w*|laplace|difusion)\b", low):
+        uncovered.append("temperature_field")
+    if re.search(r"\b(geodesic\w*|schwarzschild|agujero\s+negro|horizonte\s+de\s+eventos|foton|curvatura\s+espacio)\b", low):
+        uncovered.append("relativistic_geodesic")
+    if re.search(r"\b(taza|asa|jarra|vaso|botella\s+de\s+agua|carcasa|engranaje|soporte|brazo\s+robotic\w*|modelo\s+compuesto)\b", low):
+        uncovered.append("composite_object")
+    if re.search(r"\b(particul\w*|trayectori\w*|orbit\w*|bolita)\b", low) and not re.search(r"\b(tres\s+cuerpos|3\s+cuerpos|n[\s\-]*cuerpos)\b", low):
+        uncovered.append("particle_motion")
+    if re.search(r"\b(campo\s+electrico|campo\s+magnetico|maxwell|dipolo|carga\s+puntual|fluido|navier|vorticidad|ecuacion\s+de\s+onda|ecuacion\s+de\s+calor|schrodinger|halvorsen|rossler)\b", low):
+        uncovered.append("custom_physics_solver")
+    if re.search(r"\b(gravedad|gravitacional|campo\s+de\s+fuerzas?|fuerza\s+central)\b", low) and not re.search(r"\b(tres\s+cuerpos|3\s+cuerpos|n[\s\-]*cuerpos)\b", low):
+        uncovered.append("force_field_dynamics")
+
+    # Ecuaciones matemáticas explícitas (z=f(x,y), F=(fx,fy,fz), F(x,y,z)=c) -> especificación declarativa
+    has_explicit_z = bool(re.search(r"(?:z\s*(?:\(\s*x\s*,\s*y(?:\s*,\s*t)?\s*\))?|f\s*\(\s*x\s*,\s*y(?:\s*,\s*t)?\s*\))\s*=", raw, re.I))
+    has_explicit_vf = bool(re.search(r"(?:campo\s+vectorial(?:\s+3d)?|F\s*(?:\(\s*x\s*,\s*y(?:\s*,\s*z)?\s*\))?\s*=)\s*\(", raw, re.I))
+    has_explicit_imp = bool(
+        re.search(r"([xyz0-9\s\+\-\*\/\^\(\)\._]+)\s*=\s*([+-]?\d+(?:\.\d+)?)\b", raw, re.I)
+        and all(v in raw.lower() for v in ("x", "y", "z"))
+    )
+
+    if uncovered:
+        phys_sys = (
+            "thermal_field" if "temperature_field" in uncovered else
+            "schwarzschild_spacetime" if "relativistic_geodesic" in uncovered else
+            "composite_object" if "composite_object" in uncovered else
+            "custom_physical_system"
+        )
+        obs = (
+            "temperature_field" if "temperature_field" in uncovered else
+            "particle_trajectory" if ("relativistic_geodesic" in uncovered or "particle_motion" in uncovered) else
+            "field_evolution" if evolution_requested else
+            "static_geometry"
+        )
+        return {
+            "physical_system": phys_sys,
+            "observable": obs,
+            "dimensions": dims,
+            "evolution_requested": evolution_requested,
+            "uncovered_requirements": uncovered,
+            "template_covers_full_request": False,
+            "analogy_authorized": analogy_authorized,
+            "requires_clarification": False,
+            "requires_analogy_authorization": False,
+            "missing_requirements": [],
+            "clarification_question": "",
+            "selected_route": "python_runtime",
+        }
+
+    if has_explicit_z or has_explicit_vf or has_explicit_imp:
+        return {
+            "physical_system": "mathematical_expression",
+            "observable": "vector_field" if has_explicit_vf else ("implicit_isosurface" if has_explicit_imp else "scalar_field"),
+            "dimensions": dims,
+            "evolution_requested": evolution_requested,
+            "uncovered_requirements": [],
+            "template_covers_full_request": True,
+            "analogy_authorized": analogy_authorized,
+            "requires_clarification": False,
+            "requires_analogy_authorization": False,
+            "missing_requirements": [],
+            "clarification_question": "",
+            "selected_route": "declarative_spec",
+        }
+
+    # Plantillas puras solo si NO se pidió evolución temporal no soportada por la plantilla geométrica
+    is_dynamic_template = bool(
+        re.search(r"\b(tres\s+cuerpos|3\s+cuerpos|three[\s\-]*body|n[\s\-]*cuerpos|lorenz|interferencia\s+armonica|onda\s+armonica|onda\s+amortiguada|onda\s+radial)\b", low)
+    )
+    is_static_geom_template = bool(
+        re.search(r"\b(esfera|elipsoide|cilindro|cono|paraboloide|silla\s+de\s+montar|giroide|gyroid|hiperboloide|mobius|moebius|helicoide|helicoid|enneper|klein|toro|torus|toroide|anillo)\b", low)
+    )
+
+    if is_dynamic_template:
+        return {
+            "physical_system": "gravitational_nbody" if re.search(r"cuerpo|body", low) else ("lorenz_system" if "lorenz" in low else "harmonic_wave"),
+            "observable": "dynamical_evolution",
+            "dimensions": dims,
+            "evolution_requested": True,
+            "uncovered_requirements": [],
+            "template_covers_full_request": True,
+            "analogy_authorized": analogy_authorized,
+            "requires_clarification": False,
+            "requires_analogy_authorization": False,
+            "missing_requirements": [],
+            "clarification_question": "",
+            "selected_route": "template",
+        }
+
+    if is_static_geom_template and not evolution_requested:
+        return {
+            "physical_system": "geometric_surface",
+            "observable": "static_geometry",
+            "dimensions": dims,
+            "evolution_requested": False,
+            "uncovered_requirements": [],
+            "template_covers_full_request": True,
+            "analogy_authorized": analogy_authorized,
+            "requires_clarification": False,
+            "requires_analogy_authorization": False,
+            "missing_requirements": [],
+            "clarification_question": "",
+            "selected_route": "template",
+        }
+
+    return {
+        "physical_system": "custom_scientific_model",
+        "observable": "field_evolution" if evolution_requested else "static_geometry",
+        "dimensions": dims,
+        "evolution_requested": evolution_requested,
+        "uncovered_requirements": ["evolution_or_custom_model"] if evolution_requested else ["custom_geometry"],
+        "template_covers_full_request": False,
+        "analogy_authorized": analogy_authorized,
+        "requires_clarification": False,
+        "requires_analogy_authorization": False,
+        "missing_requirements": [],
+        "clarification_question": "",
+        "selected_route": "python_runtime",
+    }
+
+
+def _build_authorized_higgs_analogy_scene() -> dict[str, Any]:
+    """Construye la analogía clásica pedagógica autorizada: potencial V(φ₁, φ₂) + trayectoria efectiva."""
+    spec = {
+        "title": "Analogía clásica autorizada sobre el potencial de Higgs V(φ₁, φ₂)",
+        "description": (
+            "Analogía pedagógica clásica (autorizada explícitamente por el usuario): trayectoria efectiva "
+            "en el espacio interno de campos (φ₁, φ₂) sobre el potencial sombrero mexicano. "
+            "No representa una partícula clásica real moviéndose en el espacio-tiempo."
+        ),
+        "representation_type": "explicit_surface",
+        "classification": "pedagogical_analogy",
+        "epistemic_status": "provisional_model",
+        "assumptions": [
+            "ANALOGÍA CLÁSICA AUTORIZADA: las excitaciones reales del campo de Higgs son modos cuánticos del campo, no una bolita rodando en el espacio físico.",
+            "Los ejes horizontales representan componentes internas del campo (φ₁, φ₂), no coordenadas espaciales (x, y).",
+            "Trayectoria integrada por fuerza efectiva −∇V(φ₁, φ₂) con amortiguamiento suave en espacio de campos.",
+        ],
+        "equations": {
+            "latex": r"V(\phi_1, \phi_2) = -\mu^2(\phi_1^2+\phi_2^2) + \lambda(\phi_1^2+\phi_2^2)^2"
+        },
+        "parameters": {
+            "mu": {"value": 1.35, "min": 0.3, "max": 2.5, "step": 0.05, "label": "μ"},
+            "lam": {"value": 0.28, "min": 0.05, "max": 1.0, "step": 0.02, "label": "λ"},
+            "particle_speed": {"value": 1.0, "min": 0.2, "max": 3.0, "step": 0.1, "label": "Velocidad analogía"},
+        },
+        "objects": [
+            {
+                "id": "mexican_hat_0",
+                "type": "explicit_surface",
+                "name": "Potencial V(φ₁, φ₂)",
+                "expr": "-(mu**2)*(x**2 + y**2) + lam*((x**2 + y**2)**2)",
+                "domain_x": [-2.6, 2.6],
+                "domain_y": [-2.6, 2.6],
+            },
+            {
+                "id": "higgs_analogy_point",
+                "type": "particle_motion",
+                "name": "Punto representativo en espacio de campos (analogía clásica)",
+                "motion_regime": "surface_constrained",
+                "parent_object_id": "mexican_hat_0",
+                "path_radius": 1.55,
+                "speed": 1.0,
+                "color": "#fbbf24",
+            },
+        ],
+    }
+    return compile_scientific_scene(spec)
+
+
+def build_scene_from_prompt(prompt: str, *, allow_analogy: bool = False) -> dict[str, Any]:
+    """Construye una especificación científica declarativa verificando primero cobertura completa y rigor físico."""
+    raw = str(prompt or "").strip()
+    low = _fold(raw)
+    analysis = classify_scientific_request(raw, allow_analogy=allow_analogy)
+
+    if analysis["selected_route"] == "authorize_analogy":
+        raise UnresolvedScientificSceneError(
+            analysis["clarification_question"],
+            reason="analogy_authorization_required",
+            missing_info="autorización explícita para usar una analogía clásica",
+            analysis=analysis,
+        )
+    if analysis["selected_route"] == "clarify":
+        reason = "undefined_physical_field" if analysis["physical_system"] == "undefined_physical_field" else "needs_clarification"
+        raise UnresolvedScientificSceneError(
+            analysis["clarification_question"],
+            reason=reason,
+            missing_info="; ".join(analysis.get("missing_requirements") or []),
+            analysis=analysis,
+        )
+    if analysis["physical_system"] == "higgs_field" and analysis["observable"] == "particle_trajectory" and analysis["analogy_authorized"]:
+        out = _build_authorized_higgs_analogy_scene()
+        out["request_analysis"] = analysis
+        return out
+
+    # Si una plantilla NO cubre la solicitud completa (p. ej. esfera + campo de temperatura,
+    # excitación del campo de Higgs 2+1D, taza con asa, geodésica relativista), NO entrar a plantillas estáticas.
+    if not analysis["template_covers_full_request"]:
+        raise UnresolvedScientificSceneError(
+            f"La solicitud «{raw}» requiere generación científica programable (no está cubierta por una plantilla fija: {', '.join(analysis.get('uncovered_requirements') or [])}).",
+            reason="requires_python_runtime",
+            missing_info=", ".join(analysis.get("uncovered_requirements") or []),
+            analysis=analysis,
+        )
 
     # 1. Simulación gravitacional de tres cuerpos en 3D (con Hamiltoniano formal completo)
     # Solo añadir perturbación Yukawa cuando se solicite explícitamente (jamás asumir que campo Phi == Yukawa)
@@ -2476,10 +2907,15 @@ def build_scene_from_prompt(prompt: str) -> dict[str, Any]:
         }
         return compile_scientific_scene(spec)
 
-    if re.search(r"\b(sombrero\s+mexicano|potencial\s+higgs|higgs|doble\s+pozo)\b", low):
+    if re.search(r"\b(sombrero\s+mexicano|potencial\s+(?:de\s+)?higgs|doble\s+pozo)\b", low):
         spec = {
-            "title": "Potencial escalar «Sombrero Mexicano» (ruptura espontánea de simetría)",
+            "title": "Potencial escalar de Higgs «Sombrero Mexicano» V(φ₁, φ₂)",
+            "description": "Gráfica estática del potencial en el espacio interno de campos (φ₁, φ₂), no en espacio-tiempo físico.",
             "epistemic_status": "established_physics",
+            "assumptions": [
+                "Los ejes horizontales corresponden a las componentes internas del campo (φ₁, φ₂), no a coordenadas espaciales.",
+                "Gráfica estática del potencial de ruptura espontánea de simetría; no es una evolución dinámica del campo.",
+            ],
             "equations": {"latex": r"V(\phi_1, \phi_2) = -\mu^2(\phi_1^2+\phi_2^2) + \lambda(\phi_1^2+\phi_2^2)^2"},
             "parameters": {
                 "mu": {"value": 1.35, "min": 0.3, "max": 2.5, "step": 0.05, "label": "μ"},
@@ -2491,24 +2927,18 @@ def build_scene_from_prompt(prompt: str) -> dict[str, Any]:
                 "domain_x": [-2.6, 2.6], "domain_y": [-2.6, 2.6],
             }],
         }
-        return compile_scientific_scene(spec)
+        out = compile_scientific_scene(spec)
+        out["request_analysis"] = analysis
+        return out
 
     explicit_wave = _build_explicit_wave_only_if_requested(low)
     if explicit_wave is not None:
+        explicit_wave["request_analysis"] = analysis
         return explicit_wave
 
     # 5. PROHIBIDO sustituir silenciosamente una solicitud no reconocida por otra figura o Yukawa
     _reject_unresolved_scene(raw, low)
-    raise UnresolvedScientificSceneError("Escena no resuelta.")
-
-
-class UnresolvedScientificSceneError(ValueError):
-    """Error explícito cuando una solicitud no puede resolverse sin sustituirla silenciosamente."""
-
-    def __init__(self, message: str, *, reason: str = "unrecognized_geometry", missing_info: str = ""):
-        super().__init__(message)
-        self.reason = reason
-        self.missing_info = missing_info
+    raise UnresolvedScientificSceneError("Escena no resuelta.", analysis=analysis)
 
 
 def _is_undefined_physical_field_request(low: str) -> bool:
@@ -2600,23 +3030,25 @@ async def build_scene_from_prompt_async(
     resolution: str = "standard",
     use_ai: bool = True,
     existing_scene: dict[str, Any] | None = None,
+    allow_analogy: bool = False,
 ) -> dict[str, Any]:
-    """Construye una escena científica 3D sin sustituciones silenciosas.
+    """Construye una escena científica 3D aplicando primero clasificación física y cobertura de plantillas.
 
     Jerarquía de ejecución:
-    1. Analizador matemático seguro (expresiones explícitas/implícitas/paramétricas exactas).
-    2. Si es un modelo inédito, compuesto, físico, ODE, geodésico o no contemplado:
-       - Invoca `SERAPH Scientific Runtime` (generación de código Python científico + sandbox OS aislado + depuración controlada).
-       - Como respaldo declarativo si no requiere código complejo, intenta `_synthesize_spec_with_ai`.
-    3. Si el campo físico carece de ecuación (ej. «campo Phi» abierto), rechaza honestamente sin sustituir.
+    1. `classify_scientific_request`: identifica sistema físico, observable, dimensiones y evolución.
+       - Si faltan ecuaciones/condiciones o se requiere autorización explícita para analogía -> `UnresolvedScientificSceneError` sin sustituir.
+    2. Plantilla / especificación declarativa SOLO cuando cubre el 100% de la solicitud.
+    3. `SERAPH Scientific Runtime` (Python en sandbox OS aislado + depuración controlada) para modelos inéditos/compuestos/EDP/EDO.
     """
+    analysis = classify_scientific_request(prompt, allow_analogy=allow_analogy)
     try:
-        payload = build_scene_from_prompt(prompt)
+        payload = build_scene_from_prompt(prompt, allow_analogy=allow_analogy)
         if resolution != "standard":
             payload = compile_scientific_scene(payload["spec"], resolution=resolution)
+        payload["request_analysis"] = analysis
         return payload
     except UnresolvedScientificSceneError as exc:
-        if exc.reason == "undefined_physical_field" or not use_ai:
+        if exc.reason in {"undefined_physical_field", "needs_clarification", "analogy_authorization_required"} or not use_ai:
             raise
         # Intentar primero el Scientific Runtime programable (código Python aislado + autodepuración)
         try:
@@ -2627,8 +3059,10 @@ async def build_scene_from_prompt_async(
                 existing_scene=existing_scene,
                 max_attempts=3,
                 timeout_s=12.0,
+                allow_analogy=allow_analogy,
             )
             if rt_res.get("ok") and isinstance(rt_res.get("scene"), dict):
+                rt_res["scene"]["request_analysis"] = analysis
                 return rt_res["scene"]
         except UnresolvedScientificSceneError:
             raise
@@ -2636,7 +3070,9 @@ async def build_scene_from_prompt_async(
             pass
         ai_spec = await _synthesize_spec_with_ai(prompt)
         if ai_spec is not None:
-            return compile_scientific_scene(ai_spec, resolution=resolution)
+            comp = compile_scientific_scene(ai_spec, resolution=resolution)
+            comp["request_analysis"] = analysis
+            return comp
         raise
 
 
