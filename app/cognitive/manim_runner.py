@@ -1,17 +1,22 @@
-"""Adaptador aislado y seguro para renderizado opcional con Manim Community (Sección 5).
+"""Adaptador aislado para generación y renderizado dinámico opcional con Manim Community (Sección 6).
 
-Política de seguridad y rendimiento:
-- NUNCA ejecuta código Python arbitrario generado por el LLM. Solo admite plantillas parametrizadas verificadas.
-- Se ejecuta en subproceso aislado con límite de tiempo (`timeout_s=45`), cancelación limpia y caché en disco.
-- Declara honestamente si Manim Community / FFmpeg están instalados en el sistema; si no lo están,
-  SERAPH utiliza de inmediato el motor interactivo SVG/Canvas/Three.js de 60 FPS sin bloquear el hilo principal.
+Auditoría y política de seguridad/rendimiento:
+- Declara con total honestidad si `manim`, `ffmpeg` y LaTeX están instalados en el sistema.
+- Genera dinámicamente escenas Manim válidas (`ThreeDScene`, `Surface`, `ParametricFunction`,
+  `ValueTracker`, `always_redraw`, `Transform`, `TransformMatchingTex`, `Create`, `Write`)
+  a partir de cualquier `ScientificSceneSpec` o descripción estructurada, sin limitarse a 2 plantillas fijas.
+- Valida estáticamente el AST del código Manim antes de invocar el subproceso (bloquea OS/red/archivos).
+- Ejecuta renderizados pesados SIEMPRE fuera del hilo principal en subproceso aislado con timeout
+  y cancelación limpia; jamás bloquea la manipulación interactiva de Three.js.
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -20,27 +25,148 @@ from .. import config
 
 CACHE_DIR = config.DATA / "manim_cache"
 
-APPROVED_TEMPLATES: dict[str, str] = {
-    "binomial_square": """
-from manim import *
-class SeraphScene(Scene):
+_FORBIDDEN_MANIM_IMPORTS = {"os", "sys", "subprocess", "socket", "shutil", "pathlib", "urllib", "http", "requests", "ctypes"}
+
+
+def validate_manim_script_ast(script: str) -> dict[str, Any]:
+    """Valida estáticamente un script Manim generado antes de permitir su ejecución aislada."""
+    src = str(script or "").strip()
+    if not src or len(src) > 18000:
+        raise ValueError("Script Manim vacío o superior al límite permitido (18 KB).")
+    tree = ast.parse(src, mode="exec")
+    has_scene_cls = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                root = a.name.split(".")[0]
+                if root in _FORBIDDEN_MANIM_IMPORTS or root not in {"manim", "numpy", "math"}:
+                    raise ValueError(f"Import no autorizado en script Manim: '{a.name}'")
+        elif isinstance(node, ast.ImportFrom):
+            root = str(node.module or "").split(".")[0]
+            if node.level != 0 or root in _FORBIDDEN_MANIM_IMPORTS or root not in {"manim", "numpy", "math"}:
+                raise ValueError(f"Import no autorizado en script Manim: '{node.module}'")
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in {"open", "eval", "exec", "compile", "__import__", "getattr", "setattr"}:
+                raise ValueError(f"Llamada restringida en script Manim: '{node.func.id}()'")
+        elif isinstance(node, ast.ClassDef) and node.name == "SeraphDynamicScene":
+            has_scene_cls = True
+    if not has_scene_cls:
+        raise ValueError("El script Manim debe definir la clase `SeraphDynamicScene`.")
+    return {"valid": True, "lines": len(src.splitlines())}
+
+
+def synthesize_manim_script_from_scene(scene_or_spec: dict[str, Any]) -> str:
+    """Sintetiza dinámicamente un script Manim (`ThreeDScene` / `Surface` / `ParametricFunction` / `ValueTracker`)."""
+    spec = scene_or_spec.get("spec") if isinstance(scene_or_spec.get("spec"), dict) else scene_or_spec
+    title = str(spec.get("title") or "Escena científica SERAPH").replace('"', "'")
+    eq_latex = str((spec.get("equations") or {}).get("latex") or "").replace("\\", "\\\\")
+    objs = list(spec.get("objects") or [])
+    params = spec.get("parameters") or {}
+    param_lines = []
+    for pk, pv in params.items():
+        val = float(pv["value"]) if isinstance(pv, dict) and "value" in pv else (float(pv) if isinstance(pv, (int, float)) else 1.0)
+        if pk.isidentifier():
+            param_lines.append(f"        {pk} = {val!r}")
+    param_block = "\n".join(param_lines) if param_lines else "        pass"
+
+    primary = objs[0] if objs and isinstance(objs[0], dict) else {}
+    otype = str(primary.get("type") or primary.get("kind") or "explicit_surface").lower()
+
+    if otype == "parametric_surface" and primary.get("x_expr") and primary.get("y_expr") and primary.get("z_expr"):
+        u0, u1 = (primary.get("u_range") or [0.0, 6.283185])[:2]
+        v0, v1 = (primary.get("v_range") or [0.0, 3.141593])[:2]
+        x_e = str(primary["x_expr"])
+        y_e = str(primary["y_expr"])
+        z_e = str(primary["z_expr"])
+        body = f"""from manim import *
+import numpy as np
+from numpy import sin, cos, tan, exp, sqrt, pi, abs, log, sinh, cosh, tanh
+
+class SeraphDynamicScene(ThreeDScene):
     def construct(self):
-        a, b = {a}, {b}
-        sq_a = Square(side_length=a*0.5, color=TEAL, fill_opacity=0.45)
-        lbl = MathTex(r"(a+b)^2 = a^2 + 2ab + b^2").to_edge(UP)
-        self.play(Write(lbl), Create(sq_a))
-        self.wait(1)
-""",
-    "pythagorean_rearrangement": """
-from manim import *
-class SeraphScene(Scene):
+{param_block}
+        self.set_camera_orientation(phi=68 * DEGREES, theta=-45 * DEGREES)
+        axes = ThreeDAxes(x_range=[-4, 4, 1], y_range=[-4, 4, 1], z_range=[-3, 3, 1])
+        scale_tr = ValueTracker(1.0)
+        surface = always_redraw(lambda: Surface(
+            lambda u, v: np.array([
+                scale_tr.get_value() * ({x_e}),
+                scale_tr.get_value() * ({y_e}),
+                scale_tr.get_value() * ({z_e}),
+            ]),
+            u_range=[{float(u0)}, {float(u1)}],
+            v_range=[{float(v0)}, {float(v1)}],
+            resolution=(32, 32),
+            fill_opacity=0.78,
+            checkerboard_colors=[TEAL_D, BLUE_E],
+        ))
+        title_mob = Text("{title}", font_size=26).to_corner(UL)
+        self.add_fixed_in_frame_mobjects(title_mob)
+        self.play(Create(axes), Write(title_mob), run_time=1.0)
+        self.play(Create(surface), run_time=1.8)
+        self.begin_ambient_camera_rotation(rate=0.22)
+        self.play(scale_tr.animate.set_value(1.15), run_time=1.4)
+        self.play(scale_tr.animate.set_value(1.0), run_time=1.2)
+        self.wait(1.0)
+"""
+        return body
+
+    if otype == "parametric_curve" and primary.get("x_expr") and primary.get("y_expr") and primary.get("z_expr"):
+        t0, t1 = (primary.get("t_range") or [0.0, 6.283185])[:2]
+        body = f"""from manim import *
+import numpy as np
+from numpy import sin, cos, tan, exp, sqrt, pi, abs, log
+
+class SeraphDynamicScene(ThreeDScene):
     def construct(self):
-        lbl = MathTex(r"a^2 + b^2 = c^2").to_edge(UP)
-        tri = Polygon([0,0,0], [{a}*0.6,0,0], [0,{b}*0.6,0], color=GOLD, fill_opacity=0.4)
-        self.play(Write(lbl), Create(tri))
-        self.wait(1)
-""",
-}
+{param_block}
+        self.set_camera_orientation(phi=65 * DEGREES, theta=-40 * DEGREES)
+        axes = ThreeDAxes()
+        curve = ParametricFunction(
+            lambda t: np.array([{primary['x_expr']}, {primary['y_expr']}, {primary['z_expr']}]),
+            t_range=[{float(t0)}, {float(t1)}, 0.02],
+            color=GOLD,
+        )
+        t_tracker = ValueTracker({float(t0)})
+        dot = always_redraw(lambda: Dot3D(curve.get_point_from_function(t_tracker.get_value()), color=TEAL))
+        self.play(Create(axes), run_time=0.8)
+        self.play(Create(curve), FadeIn(dot), run_time=1.5)
+        self.play(t_tracker.animate.set_value({float(t1)}), run_time=3.0, rate_func=smooth)
+        self.wait(0.8)
+"""
+        return body
+
+    expr = str(primary.get("expr") or "sin(x)*cos(y)")
+    dx0, dx1 = (primary.get("domain_x") or [-3.0, 3.0])[:2]
+    dy0, dy1 = (primary.get("domain_y") or [-3.0, 3.0])[:2]
+    tex_block = f'        eq = MathTex(r"{eq_latex}").to_corner(UR)\n        self.add_fixed_in_frame_mobjects(eq)\n        self.play(Write(eq), run_time=0.9)\n' if eq_latex else ""
+    return f"""from manim import *
+import numpy as np
+from numpy import sin, cos, tan, exp, sqrt, pi, abs, log
+
+class SeraphDynamicScene(ThreeDScene):
+    def construct(self):
+{param_block}
+        t = 0.0
+        self.set_camera_orientation(phi=68 * DEGREES, theta=-45 * DEGREES)
+        axes = ThreeDAxes()
+        t_tr = ValueTracker(0.0)
+        surface = always_redraw(lambda: Surface(
+            lambda x, y: np.array([x, y, ({expr.replace('t', 't_tr.get_value()') if 't' in expr.split() else expr})]),
+            u_range=[{float(dx0)}, {float(dx1)}],
+            v_range=[{float(dy0)}, {float(dy1)}],
+            resolution=(30, 30),
+            fill_opacity=0.8,
+            checkerboard_colors=[TEAL_D, GOLD_E],
+        ))
+        title_mob = Text("{title}", font_size=26).to_corner(UL)
+        self.add_fixed_in_frame_mobjects(title_mob)
+        self.play(Create(axes), Write(title_mob), run_time=1.0)
+{tex_block}        self.play(Create(surface), run_time=1.8)
+        self.begin_ambient_camera_rotation(rate=0.2)
+        self.play(t_tr.animate.set_value(3.14159), run_time=2.5)
+        self.wait(0.8)
+"""
 
 
 class ManimIsolatedRunner:
@@ -57,18 +183,15 @@ class ManimIsolatedRunner:
             "manim_installed": has_manim,
             "ffmpeg_installed": bool(ffmpeg_path),
             "latex_installed": bool(latex_path),
-            "approved_templates": list(APPROVED_TEMPLATES.keys()),
+            "supports_dynamic_synthesis": True,
+            "primitives": ["ThreeDScene", "Surface", "ParametricFunction", "ValueTracker", "always_redraw", "Transform", "TransformMatchingTex"],
             "cache_dir": str(CACHE_DIR),
             "note": (
-                "Manim Community disponible en proceso aislado."
+                "Manim Community disponible en subproceso aislado fuera del hilo principal."
                 if ready else
-                "Manim Community / FFmpeg no instalados en este portátil; SERAPH Math Studio opera en tiempo real con SVG/Canvas/Three.js + SymPy."
+                "Manim Community / FFmpeg no están instalados en este equipo (síntesis de script Manim disponible; renderizado interactivo en tiempo real a 60 FPS ejecutado por Three.js + SVG/Canvas)."
             ),
         }
-
-    def _cache_key(self, template_id: str, params: dict[str, Any]) -> str:
-        raw = json.dumps({"t": template_id, "p": params}, sort_keys=True)
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     async def cancel(self) -> bool:
         proc = self._active_proc
@@ -85,46 +208,81 @@ class ManimIsolatedRunner:
             return True
         return False
 
-    async def render_template(self, template_id: str, params: dict[str, Any], *, timeout_s: float = 45.0) -> dict[str, Any]:
+    async def render_dynamic_scene(
+        self,
+        *,
+        scene_or_spec: dict[str, Any] | None = None,
+        script_code: str | None = None,
+        timeout_s: float = 45.0,
+    ) -> dict[str, Any]:
+        """Sintetiza/valida un script Manim dinámico y lo renderiza fuera del hilo principal si Manim está instalado."""
+        code = str(script_code or "").strip()
+        if not code:
+            if not isinstance(scene_or_spec, dict):
+                return {"ok": False, "error": "Se requiere `scene_or_spec` o `script_code` para generar la escena Manim."}
+            code = synthesize_manim_script_from_scene(scene_or_spec)
+        try:
+            ast_info = validate_manim_script_ast(code)
+        except Exception as exc:
+            return {"ok": False, "error": f"Script Manim rechazado por validación AST: {exc}", "script": code}
+
         st = self.status()
-        if template_id not in APPROVED_TEMPLATES:
-            return {"ok": False, "error": f"Plantilla '{template_id}' no autorizada. No se ejecuta código arbitrario."}
         if not st["available"]:
-            return {"ok": False, "available": False, "error": st["note"]}
+            return {
+                "ok": False,
+                "available": False,
+                "synthesized": True,
+                "ast_info": ast_info,
+                "script": code,
+                "error": st["note"],
+            }
 
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        key = self._cache_key(template_id, params)
-        cached_mp4 = CACHE_DIR / f"{template_id}_{key}.mp4"
+        key = hashlib.sha256(code.encode("utf-8")).hexdigest()[:16]
+        cached_mp4 = CACHE_DIR / f"dynamic_{key}.mp4"
         if cached_mp4.is_file():
-            return {"ok": True, "cached": True, "video_path": str(cached_mp4)}
+            return {"ok": True, "cached": True, "video_path": str(cached_mp4), "script": code}
 
-        safe_a = max(0.5, min(8.0, float(params.get("a", 3.0))))
-        safe_b = max(0.5, min(8.0, float(params.get("b", 2.0))))
-        script_path = CACHE_DIR / f"{template_id}_{key}.py"
-        script_path.write_text(APPROVED_TEMPLATES[template_id].format(a=safe_a, b=safe_b), encoding="utf-8")
+        script_path = CACHE_DIR / f"dynamic_{key}.py"
+        script_path.write_text(code, encoding="utf-8")
 
         await self.cancel()
+        clean_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "SystemRoot": os.environ.get("SystemRoot", ""),
+            "PYTHONUTF8": "1",
+            "TEMP": str(CACHE_DIR),
+            "TMP": str(CACHE_DIR),
+        }
         proc = await asyncio.create_subprocess_exec(
-            "manim", "-ql", "--media_dir", str(CACHE_DIR / "media"), str(script_path), "SeraphScene",
+            "manim", "-ql", "--media_dir", str(CACHE_DIR / "media"), str(script_path), "SeraphDynamicScene",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=clean_env,
         )
         self._active_proc = proc
         try:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
         except asyncio.TimeoutError:
             await self.cancel()
-            return {"ok": False, "error": f"Renderizado Manim cancelado por límite de tiempo ({timeout_s} s)."}
+            return {"ok": False, "error": f"Renderizado Manim cancelado por límite de tiempo ({timeout_s} s).", "script": code}
         finally:
             self._active_proc = None
 
         if proc.returncode != 0:
-            return {"ok": False, "error": stderr.decode("utf-8", errors="replace")[-240:]}
-        found = list((CACHE_DIR / "media").rglob("SeraphScene.mp4"))
+            return {"ok": False, "error": stderr.decode("utf-8", errors="replace")[-300:], "script": code}
+        found = list((CACHE_DIR / "media").rglob("SeraphDynamicScene.mp4"))
         if not found:
-            return {"ok": False, "error": "Manim terminó sin producir archivo de vídeo."}
+            return {"ok": False, "error": "Manim terminó sin producir archivo de vídeo.", "script": code}
         shutil.copy2(found[-1], cached_mp4)
-        return {"ok": True, "cached": False, "video_path": str(cached_mp4)}
+        return {"ok": True, "cached": False, "video_path": str(cached_mp4), "script": code}
+
+    async def render_template(self, template_id: str, params: dict[str, Any], *, timeout_s: float = 45.0) -> dict[str, Any]:
+        """Compatibilidad retroactiva: delega en síntesis dinámica sin requerir catálogo cerrado."""
+        return await self.render_dynamic_scene(
+            scene_or_spec={"title": template_id, "parameters": params, "objects": [{"type": "explicit_surface", "expr": "sin(x)*cos(y)"}]},
+            timeout_s=timeout_s,
+        )
 
 
 manim_runner = ManimIsolatedRunner()

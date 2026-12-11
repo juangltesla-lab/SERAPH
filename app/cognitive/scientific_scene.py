@@ -2146,8 +2146,22 @@ async def _synthesize_spec_with_ai(prompt: str, *, timeout_s: float = 12.0) -> d
         return None
 
 
-async def build_scene_from_prompt_async(prompt: str, *, resolution: str = "standard", use_ai: bool = True) -> dict[str, Any]:
-    """Construye una escena científica 3D sin sustituciones silenciosas; usa síntesis declarativa IA solo si es una geometría novedosa."""
+async def build_scene_from_prompt_async(
+    prompt: str,
+    *,
+    resolution: str = "standard",
+    use_ai: bool = True,
+    existing_scene: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Construye una escena científica 3D sin sustituciones silenciosas.
+
+    Jerarquía de ejecución:
+    1. Analizador matemático seguro (expresiones explícitas/implícitas/paramétricas exactas).
+    2. Si es un modelo inédito, compuesto, físico, ODE, geodésico o no contemplado:
+       - Invoca `SERAPH Scientific Runtime` (generación de código Python científico + sandbox OS aislado + depuración controlada).
+       - Como respaldo declarativo si no requiere código complejo, intenta `_synthesize_spec_with_ai`.
+    3. Si el campo físico carece de ecuación (ej. «campo Phi» abierto), rechaza honestamente sin sustituir.
+    """
     try:
         payload = build_scene_from_prompt(prompt)
         if resolution != "standard":
@@ -2156,6 +2170,22 @@ async def build_scene_from_prompt_async(prompt: str, *, resolution: str = "stand
     except UnresolvedScientificSceneError as exc:
         if exc.reason == "undefined_physical_field" or not use_ai:
             raise
+        # Intentar primero el Scientific Runtime programable (código Python aislado + autodepuración)
+        try:
+            from .scientific_runtime import scientific_runtime
+
+            rt_res = await scientific_runtime.synthesize_and_execute(
+                prompt,
+                existing_scene=existing_scene,
+                max_attempts=3,
+                timeout_s=12.0,
+            )
+            if rt_res.get("ok") and isinstance(rt_res.get("scene"), dict):
+                return rt_res["scene"]
+        except UnresolvedScientificSceneError:
+            raise
+        except Exception:
+            pass
         ai_spec = await _synthesize_spec_with_ai(prompt)
         if ai_spec is not None:
             return compile_scientific_scene(ai_spec, resolution=resolution)

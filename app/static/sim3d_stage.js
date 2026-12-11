@@ -353,7 +353,27 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   const sciMetaBox = el("div", "Listo para generar cualquier superficie explícita, paramétrica, implícita, campo vectorial o simulación ODE 3D.", "sim3d-sci-meta");
   sciMetaBox.id = "sim3d-sci-meta";
 
-  genSec.append(genRow, presetSel, ctxHeader, dynOpsRow, tpRow, dynParamsWrap, timelineWrap, eqPanel, sciMetaBox);
+  // 5b. Panel técnico plegable opcional: código científico generado, intentos y salida del sandbox
+  const codeDrawer = document.createElement("details");
+  codeDrawer.className = "sim3d-advanced-drawer";
+  codeDrawer.id = "sim3d-code-drawer";
+  codeDrawer.hidden = true;
+  const codeSummary = el("summary", "💻 Código científico generado (sandbox aislado)", "sim3d-adv-summary");
+  const codeMetaLine = el("div", "", "sim3d-sci-meta");
+  codeMetaLine.id = "sim3d-code-meta";
+  const codePre = document.createElement("pre");
+  codePre.id = "sim3d-generated-code";
+  codePre.className = "sim3d-diag-out";
+  codePre.style.maxHeight = "220px";
+  codePre.style.overflow = "auto";
+  codePre.style.whiteSpace = "pre";
+  const ggbLinkBtn = el("button", "Abrir puente GeoGebra 3D", "sim3d-seg");
+  ggbLinkBtn.type = "button";
+  ggbLinkBtn.id = "sim3d-geogebra-btn";
+  ggbLinkBtn.onclick = () => window.open("/geogebra-3d", "seraph_geogebra_3d", "width=1120,height=740");
+  codeDrawer.append(codeSummary, codeMetaLine, codePre, ggbLinkBtn);
+
+  genSec.append(genRow, presetSel, ctxHeader, dynOpsRow, tpRow, dynParamsWrap, timelineWrap, eqPanel, sciMetaBox, codeDrawer);
 
   // Compatibilidad interna silenciosa para callers legacy (sin botones redundantes en el DOM)
   const btnSurface = { classList: { add() {}, remove() {} }, click() { sceneKind = "surface"; rebuildActiveObject(); } };
@@ -684,6 +704,18 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     sciMetaBox.textContent =
       `${payload.title} [${clsTag}] · rev.${payload.revision || 1} ` +
       `(${dynamicUpdatedInPlace ? "in-place" : "nueva malla"} · ${diag.compute_ms ?? 0} ms${extraDiag})`;
+
+    const rtCode = payload.runtime_meta?.code || payload.spec?.runtime_code || "";
+    if (rtCode) {
+      codeDrawer.hidden = false;
+      const attN = Array.isArray(payload.runtime_meta?.attempts) ? payload.runtime_meta.attempts.length : 1;
+      const repLbl = payload.runtime_meta?.repaired ? " · autodepurado" : "";
+      codeMetaLine.textContent = `Motor: ${payload.runtime_meta?.engine || "python_sandbox"} · intentos: ${attN}${repLbl} · aislado (sin red/credenciales)`;
+      codePre.textContent = rtCode;
+    } else {
+      codeDrawer.hidden = true;
+      codePre.textContent = "";
+    }
   }
 
   function loadDynamicScene(payload, { preserveCamera = true } = {}) {
@@ -729,6 +761,10 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       const dPrev = await rPrev.json();
       if (!rPrev.ok || !dPrev?.scene) throw new Error(dPrev?.detail || "Error al generar la escena 3D.");
       loadDynamicScene(dPrev.scene, { preserveCamera: false });
+
+      if (dPrev.scene.runtime_meta?.code || dPrev.scene.spec?.runtime_code) {
+        return dPrev.scene;
+      }
 
       const rStd = await fetch("/api/sci3d/build", {
         method: "POST",

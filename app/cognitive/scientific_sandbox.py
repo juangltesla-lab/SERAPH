@@ -111,6 +111,23 @@ def detect_scientific_backends() -> dict[str, Any]:
             "ready": bool(_pkg_version("numpy") and _pkg_version("sympy")),
         },
         "optional_backends": {
+            "threejs": {
+                "installed": True,
+                "role": "primary_interactive_3d_renderer",
+                "active": True,
+            },
+            "geogebra_3d": {
+                "applet_url": "/geogebra-3d",
+                "api": "GeoGebra Apps API (deployggb.js · evalCommand)",
+                "active": True,
+                "license": "Gratis para uso educativo/no comercial (https://www.geogebra.org/license)",
+            },
+            "manim": {
+                "installed": importlib.util.find_spec("manim") is not None,
+                "ffmpeg_detected": bool(shutil.which("ffmpeg")),
+                "active": bool(importlib.util.find_spec("manim") is not None and shutil.which("ffmpeg")),
+                "dynamic_script_synthesis": True,
+            },
             "matlab": {
                 "binary_detected": bool(matlab_bin),
                 "binary_path": matlab_bin or "",
@@ -221,6 +238,9 @@ _WORKER_HARNESS = textwrap.dedent(
             import scipy.integrate
             import scipy.optimize
             import scipy.linalg
+            import scipy.special
+            import scipy.interpolate
+            import scipy.spatial
         except Exception:
             scipy = None
 
@@ -237,10 +257,11 @@ _WORKER_HARNESS = textwrap.dedent(
     safe_builtins = {
         k: getattr(builtins, k)
         for k in (
-            "abs", "all", "any", "bool", "dict", "enumerate", "float", "int",
-            "isinstance", "len", "list", "max", "min", "pow", "range", "round",
+            "abs", "all", "any", "bool", "complex", "dict", "divmod", "enumerate", "float", "int",
+            "isinstance", "len", "list", "max", "min", "pow", "range", "reversed", "round",
             "set", "sorted", "str", "sum", "tuple", "zip", "map", "filter",
             "Exception", "ValueError", "ZeroDivisionError", "TypeError", "ArithmeticError",
+            "RuntimeError", "IndexError", "KeyError",
             "print", "__import__",
         )
     }

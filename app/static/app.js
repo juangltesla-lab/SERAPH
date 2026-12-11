@@ -1347,6 +1347,23 @@ async function handleUiCommand(cmd) {
     ackDetail = "hologram_opened";
     return;
   }
+  if (action === "geogebra_eval" && cmd.batch) {
+    try {
+      const ch = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("seraph-geogebra-3d") : null;
+      if (cmd.open_window !== false) {
+        window.open("/geogebra-3d", "seraph_geogebra_3d", "width=1120,height=740");
+      }
+      setTimeout(() => {
+        try { ch?.postMessage({ type: "geogebra_eval", batch: cmd.batch }); ch?.close(); } catch {}
+      }, 650);
+      ackOk = true;
+      ackDetail = `geogebra:${(cmd.batch.commands || []).length}_cmds`;
+    } catch (err) {
+      ackOk = false;
+      ackDetail = String(err?.message || "geogebra_error");
+    }
+    return;
+  }
   if (action === "math_studio_open" && cmd.payload) {
     toggleSheet(null, false);
     if (cmd.open_lab !== false) {

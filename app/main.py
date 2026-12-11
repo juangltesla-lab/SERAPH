@@ -183,17 +183,28 @@ async def local_browser(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Cache-Control"] = "no-store"
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; "
-        "script-src 'self' 'wasm-unsafe-eval'; "
-        "style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' blob: data: https://*.cds.unistra.fr https://cds.unistra.fr https://alasky.cds.unistra.fr https://alaskybis.cds.unistra.fr https://irsa.ipac.caltech.edu https://hips.astron.nl; "
-        "media-src 'self' blob:; "
-        "worker-src 'self' blob:; "
-        "connect-src 'self' data: blob: ws://127.0.0.1:* ws://localhost:* https://*.cds.unistra.fr https://cds.unistra.fr https://alasky.cds.unistra.fr https://alaskybis.cds.unistra.fr https://irsa.ipac.caltech.edu https://hips.astron.nl; "
-        "frame-src https: http:; "
-        "object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
-    )
+    if request.url.path == "/geogebra-3d":
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self' https://www.geogebra.org https://cdn.geogebra.org; "
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' https://www.geogebra.org https://cdn.geogebra.org; "
+            "style-src 'self' 'unsafe-inline' https://www.geogebra.org https://cdn.geogebra.org; "
+            "img-src 'self' blob: data: https://www.geogebra.org https://cdn.geogebra.org; "
+            "connect-src 'self' blob: data: https://www.geogebra.org https://cdn.geogebra.org; "
+            "worker-src 'self' blob: https://www.geogebra.org https://cdn.geogebra.org; "
+            "object-src 'none'; frame-ancestors 'self'; base-uri 'none'"
+        )
+    else:
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "script-src 'self' 'wasm-unsafe-eval'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' blob: data: https://*.cds.unistra.fr https://cds.unistra.fr https://alasky.cds.unistra.fr https://alaskybis.cds.unistra.fr https://irsa.ipac.caltech.edu https://hips.astron.nl; "
+            "media-src 'self' blob:; "
+            "worker-src 'self' blob:; "
+            "connect-src 'self' data: blob: ws://127.0.0.1:* ws://localhost:* https://*.cds.unistra.fr https://cds.unistra.fr https://alasky.cds.unistra.fr https://alaskybis.cds.unistra.fr https://irsa.ipac.caltech.edu https://hips.astron.nl; "
+            "frame-src https: http:; "
+            "object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+        )
     return response
 
 
@@ -205,6 +216,11 @@ async def index():
 @app.get("/hologram")
 async def hologram_output():
     return FileResponse(static / "hologram.html")
+
+
+@app.get("/geogebra-3d")
+async def geogebra_3d_poc():
+    return FileResponse(static / "geogebra_3d.html")
 
 
 @app.get("/api/status")
@@ -1622,13 +1638,23 @@ async def build_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
 
 
 @app.post("/api/sci3d/mutate")
-def mutate_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
+async def mutate_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
     store = getattr(request.app.state, "sci3d_store", None)
     if store is None or store.active_payload is None:
         raise HTTPException(404, "No hay una escena 3D dinámica activa para modificar.")
     try:
+        param_updates = body.get("parameters") or body.get("param_updates")
+        has_runtime_code = bool(
+            (store.active_payload.get("runtime_meta") or {}).get("code")
+            or (store.active_payload.get("spec") or {}).get("runtime_code")
+        )
+        if has_runtime_code and isinstance(param_updates, dict) and param_updates:
+            from .cognitive.scientific_runtime import scientific_runtime
+            payload = await scientific_runtime.recompute_scene_with_params(store.active_payload, param_updates)
+            store.set_scene(payload)
+            return {"ok": True, "scene": payload}
         payload = store.mutate(
-            param_updates=body.get("parameters") or body.get("param_updates"),
+            param_updates=param_updates,
             show_gradient=body.get("show_gradient"),
             gradient_point=body.get("gradient_point"),
             show_tangent_plane=body.get("show_tangent_plane"),
@@ -1672,6 +1698,108 @@ async def run_sci3d_sandbox_endpoint(body: dict[str, Any]):
         inputs=inputs,
         timeout_s=timeout_s,
         max_attempts=max_attempts,
+    )
+    return res
+
+
+# --- SERAPH Scientific Runtime, GeoGebra 3D PoC y Manim Dinámico (Secciones 5 y 6) ---
+@app.get("/api/runtime/status")
+def runtime_status_endpoint():
+    from .cognitive.geogebra_bridge import geogebra_bridge
+    from .cognitive.manim_runner import manim_runner
+    from .cognitive.scientific_runtime import scientific_runtime
+
+    return {
+        "ok": True,
+        "runtime": scientific_runtime.status(),
+        "geogebra": geogebra_bridge.status(),
+        "manim": manim_runner.status(),
+        "backends": detect_scientific_backends(),
+    }
+
+
+@app.get("/api/runtime/code")
+def runtime_code_endpoint(scene_id: str | None = None, limit: int = 10):
+    from .cognitive.scientific_runtime import scientific_runtime
+
+    return {
+        "ok": True,
+        "latest": scientific_runtime.get_latest_record(scene_id),
+        "history": scientific_runtime.list_records(limit=limit),
+    }
+
+
+@app.post("/api/runtime/execute")
+async def runtime_execute_endpoint(body: dict[str, Any], request: Request):
+    from .cognitive.scientific_runtime import scientific_runtime
+
+    store = getattr(request.app.state, "sci3d_store", None)
+    if store is None:
+        store = request.app.state.sci3d_store = ScientificSceneSessionStore()
+    b = body or {}
+    code = str(b.get("code") or "").strip()
+    prompt = str(b.get("prompt") or "").strip()
+    inputs = b.get("inputs") if isinstance(b.get("inputs"), dict) else {}
+    max_attempts = min(3, max(1, int(b.get("max_attempts") or 3)))
+    try:
+        if code:
+            res = await scientific_runtime.execute_code_to_scene(
+                code,
+                inputs=inputs,
+                prompt=prompt or "Código científico directo",
+                max_attempts=max_attempts,
+                use_llm_fixer=bool(b.get("use_llm_fixer", True)),
+            )
+        elif prompt:
+            res = await scientific_runtime.synthesize_and_execute(
+                prompt,
+                existing_scene=store.active_payload,
+                inputs=inputs,
+                max_attempts=max_attempts,
+            )
+        else:
+            raise ValueError("Se requiere `prompt` o `code` para ejecutar en SERAPH Scientific Runtime.")
+        if res.get("ok") and isinstance(res.get("scene"), dict):
+            store.set_scene(res["scene"])
+        return res
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/runtime/geogebra/eval")
+def runtime_geogebra_eval_endpoint(body: dict[str, Any]):
+    from .cognitive.geogebra_bridge import geogebra_bridge
+
+    b = body or {}
+    cmds = b.get("commands") if isinstance(b.get("commands"), list) else ([b["command"]] if b.get("command") else [])
+    try:
+        batch = geogebra_bridge.queue_commands(cmds, reset_first=bool(b.get("reset_first", False)), title=str(b.get("title") or ""))
+        return {"ok": True, "batch": batch, "status": geogebra_bridge.status()}
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/runtime/geogebra/inspect")
+def runtime_geogebra_inspect_endpoint(body: dict[str, Any]):
+    from .cognitive.geogebra_bridge import geogebra_bridge
+
+    b = body or {}
+    res = geogebra_bridge.record_inspection(
+        request_id=str(b.get("request_id") or ""),
+        objects=b.get("objects") if isinstance(b.get("objects"), list) else [],
+    )
+    return {"ok": True, **res}
+
+
+@app.post("/api/runtime/manim/generate")
+async def runtime_manim_generate_endpoint(body: dict[str, Any], request: Request):
+    from .cognitive.manim_runner import manim_runner
+
+    store = getattr(request.app.state, "sci3d_store", None)
+    b = body or {}
+    res = await manim_runner.render_dynamic_scene(
+        scene_or_spec=b.get("spec") or (store.active_payload if store else None),
+        script_code=b.get("script_code"),
     )
     return res
 

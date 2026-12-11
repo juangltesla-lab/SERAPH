@@ -805,5 +805,197 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
             family="sci3d",
         ),
     ]
+
+    # --- Herramientas del SERAPH Scientific Runtime y motores externos (Secciones 5 y 6) ---
+    async def h_runtime_execute_model(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        from .scientific_runtime import scientific_runtime
+
+        store = get_shared_sci3d_store(ctx)
+        prompt = str(args.get("prompt") or args.get("description") or "").strip()
+        if not prompt:
+            return {"ok": False, "summary": "Se requiere la descripción del modelo científico a programar y ejecutar.", "ui_events": []}
+        try:
+            res = await scientific_runtime.synthesize_and_execute(
+                prompt,
+                existing_scene=store.active_payload,
+                inputs=args.get("inputs") if isinstance(args.get("inputs"), dict) else None,
+                max_attempts=min(3, max(1, int(args.get("max_attempts") or 3))),
+            )
+            if not res.get("ok") or not isinstance(res.get("scene"), dict):
+                return {
+                    "ok": False,
+                    "summary": f"La ejecución científica falló tras {len(res.get('attempts') or [])} intento(s): {res.get('error', 'error desconocido')}. No se inventaron resultados ni se sustituyó la escena.",
+                    "data": {"error": res.get("error"), "attempts": res.get("attempts"), "code": res.get("code", "")},
+                    "ui_events": [],
+                }
+            scene = res["scene"]
+            store.set_scene(scene)
+            rep_note = " (reparado automáticamente tras error inicial)" if res.get("repaired") else ""
+            return _wrap_scene_result(
+                scene,
+                summary=f"Modelo científico ejecutado en sandbox aislado{rep_note}: {scene.get('title', 'Escena 3D')} (rev.{scene.get('revision', 1)}).",
+                preserve_camera=False,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "summary": f"No se pudo formular o ejecutar el modelo científico: {exc}. Se conserva la escena anterior.",
+                "data": {"error": str(exc)},
+                "ui_events": [],
+            }
+
+    async def h_runtime_execute_code(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        from .scientific_runtime import scientific_runtime
+
+        store = get_shared_sci3d_store(ctx)
+        code = str(args.get("code") or "").strip()
+        if not code:
+            return {"ok": False, "summary": "Se requiere código Python científico que asigne el diccionario `RESULT`.", "ui_events": []}
+        res = await scientific_runtime.execute_code_to_scene(
+            code,
+            inputs=args.get("inputs") if isinstance(args.get("inputs"), dict) else None,
+            prompt=str(args.get("prompt") or "Ejecución directa de código científico"),
+            max_attempts=min(3, max(1, int(args.get("max_attempts") or 2))),
+        )
+        if not res.get("ok") or not isinstance(res.get("scene"), dict):
+            return {
+                "ok": False,
+                "summary": f"Error en sandbox aislado ({res.get('error_type', 'Error')}): {res.get('error', '')}",
+                "data": {"error": res.get("error"), "attempts": res.get("attempts"), "code": res.get("code", "")},
+                "ui_events": [],
+            }
+        scene = res["scene"]
+        store.set_scene(scene)
+        return _wrap_scene_result(
+            scene,
+            summary=f"Código científico validado y renderizado en 3D: {scene.get('title', 'Modelo 3D')}.",
+            preserve_camera=False,
+        )
+
+    async def h_runtime_get_code(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        from .scientific_runtime import scientific_runtime
+
+        store = get_shared_sci3d_store(ctx)
+        sid = str(args.get("scene_id") or (store.active_payload.get("scene_id") if store.active_payload else "") or "")
+        rec = scientific_runtime.get_latest_record(sid or None)
+        if not rec:
+            return {"ok": False, "summary": "No hay código científico registrado todavía en esta sesión.", "data": {"record": None}, "ui_events": []}
+        return {
+            "ok": True,
+            "summary": f"Código registrado ({rec['run_id']}, motor={rec['engine']}, ok={rec['ok']}, {len(rec['code'].splitlines())} líneas).",
+            "data": {"record": rec},
+            "ui_events": [],
+        }
+
+    async def h_runtime_geogebra_eval(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        from .geogebra_bridge import geogebra_bridge
+
+        raw_cmds = args.get("commands")
+        if isinstance(raw_cmds, str):
+            cmds = [c.strip() for c in raw_cmds.splitlines() if c.strip()]
+        elif isinstance(raw_cmds, list):
+            cmds = [str(c).strip() for c in raw_cmds if str(c).strip()]
+        elif args.get("command"):
+            cmds = [str(args["command"]).strip()]
+        else:
+            cmds = []
+        try:
+            batch = geogebra_bridge.queue_commands(
+                cmds,
+                reset_first=bool(args.get("reset_first", False)),
+                title=str(args.get("title") or "Construcción GeoGebra 3D"),
+            )
+            return {
+                "ok": True,
+                "summary": f"Comandos enviados a GeoGebra 3D ({len(batch['commands'])} comandos): {', '.join(batch['commands'][:3])}.",
+                "data": {"batch": batch, "status": geogebra_bridge.status()},
+                "ui_events": [{"action": "geogebra_eval", "batch": batch, "open_window": bool(args.get("open_window", True)), "require_ack": True}],
+            }
+        except Exception as exc:
+            return {"ok": False, "summary": f"Comando GeoGebra 3D rechazado: {exc}", "ui_events": []}
+
+    async def h_runtime_manim_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        from .manim_runner import manim_runner
+
+        store = get_shared_sci3d_store(ctx)
+        res = await manim_runner.render_dynamic_scene(
+            scene_or_spec=store.active_payload if not args.get("script_code") else None,
+            script_code=args.get("script_code"),
+        )
+        ok = bool(res.get("ok") or res.get("synthesized"))
+        note = res.get("video_path") or res.get("error") or "Script Manim generado."
+        return {
+            "ok": ok,
+            "summary": f"Manim: {note}",
+            "data": res,
+            "ui_events": [],
+        }
+
+    specs.extend([
+        ToolSpec(
+            "runtime.execute_scientific_model",
+            "Formula, programa en Python (NumPy/SciPy/SymPy), ejecuta en sandbox aislado, autodepura y muestra en 3D CUALQUIER modelo científico o geométrico nuevo sin depender de plantillas.",
+            "reversible",
+            {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "Descripción completa del modelo geométrico, físico, ODE, geodésico o de partículas."},
+                    "inputs": {"type": "object", "description": "Parámetros iniciales opcionales."},
+                    "max_attempts": {"type": "integer"},
+                },
+                "required": ["prompt"],
+            },
+            h_runtime_execute_model,
+            family="sci3d",
+        ),
+        ToolSpec(
+            "runtime.execute_python_code",
+            "Ejecuta código Python científico directo (NumPy/SciPy/SymPy) dentro del sandbox OS aislado y visualiza `RESULT` en el laboratorio 3D.",
+            "reversible",
+            {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "Código Python que asigna `RESULT` en formato `seraph.sci3d.v1`."},
+                    "inputs": {"type": "object"},
+                    "prompt": {"type": "string"},
+                },
+                "required": ["code"],
+            },
+            h_runtime_execute_code,
+            family="sci3d",
+        ),
+        ToolSpec(
+            "runtime.get_generated_code",
+            "Consulta el código científico Python generado, sus parámetros, intentos de depuración y resultados registrados.",
+            "reversible",
+            {"type": "object", "properties": {"scene_id": {"type": "string"}}},
+            h_runtime_get_code,
+            family="sci3d",
+        ),
+        ToolSpec(
+            "runtime.geogebra_eval",
+            "Ejecuta comandos geométricos en GeoGebra 3D (`ggbApplet.evalCommand`) e inspecciona los objetos resultantes.",
+            "reversible",
+            {
+                "type": "object",
+                "properties": {
+                    "commands": {"type": "array", "items": {"type": "string"}},
+                    "command": {"type": "string"},
+                    "reset_first": {"type": "boolean"},
+                    "open_window": {"type": "boolean"},
+                },
+            },
+            h_runtime_geogebra_eval,
+            family="sci3d",
+        ),
+        ToolSpec(
+            "runtime.manim_generate",
+            "Sintetiza dinámicamente un script Manim (`ThreeDScene`, `Surface`, `ParametricFunction`, `ValueTracker`) y lo renderiza fuera del hilo principal si Manim está instalado.",
+            "reversible",
+            {"type": "object", "properties": {"script_code": {"type": "string"}}},
+            h_runtime_manim_generate,
+            family="sci3d",
+        ),
+    ])
     for s in specs:
         registry.register(s)

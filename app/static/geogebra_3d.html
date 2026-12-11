@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SERAPH · GeoGebra 3D Bridge (PoC)</title>
+  <style>
+    body{margin:0;background:#071016;color:#e2f3f5;font:14px/1.4 system-ui,Segoe UI,sans-serif;display:flex;flex-direction:column;height:100vh}
+    header{display:flex;align-items:center;justify-content:space-between;gap:.75rem;padding:.55rem .9rem;background:#0c1b24;border-bottom:1px solid #1e3a48;flex-wrap:wrap}
+    header strong{color:#67e8f9;letter-spacing:.04em}
+    .bar{display:flex;gap:.45rem;align-items:center;flex:1;min-width:260px}
+    input{flex:1;padding:.4rem .6rem;border-radius:8px;border:1px solid #264859;background:#08141c;color:#f0f9ff;font-family:ui-monospace,Consolas,monospace}
+    button{padding:.4rem .75rem;border-radius:8px;border:1px solid #2b6478;background:#103444;color:#e0f2fe;cursor:pointer}
+    button:hover{background:#15485e}
+    main{display:grid;grid-template-columns:1fr 300px;flex:1;min-height:0}
+    #ggb-element{width:100%;height:100%;min-height:420px;background:#09151d}
+    aside{border-left:1px solid #1e3a48;padding:.65rem;overflow:auto;background:#09151d;font-size:.8rem}
+    pre{margin:.4rem 0 0;padding:.45rem;border-radius:8px;background:#061017;border:1px solid #17303d;white-space:pre-wrap;color:#93c5fd;font-size:.73rem}
+    .note{color:#94a3b8;font-size:.72rem;margin:.3rem 0}
+  </style>
+  <script src="https://www.geogebra.org/apps/deployggb.js"></script>
+</head>
+<body>
+  <header>
+    <div>
+      <strong>SERAPH · GeoGebra 3D</strong>
+      <span id="ggb-status" class="note" style="margin-left:.5rem">Inicializando applet 3D…</span>
+    </div>
+    <div class="bar">
+      <input id="ggb-cmd" type="text" placeholder="Ej: Surface((2 + 0.5*cos(v))*cos(u), (2 + 0.5*cos(v))*sin(u), 0.5*sin(v), u, 0, 2*pi, v, 0, 2*pi)">
+      <button id="btn-eval" type="button">evalCommand</button>
+      <button id="btn-inspect" type="button">Inspeccionar</button>
+      <button id="btn-clear" type="button">Limpiar</button>
+    </div>
+  </header>
+  <main>
+    <div id="ggb-element"></div>
+    <aside>
+      <strong>Objetos en escena GeoGebra 3D</strong>
+      <p class="note">Uso educativo/no comercial según licencia de GeoGebra GmbH. Sincronizado con SERAPH vía BroadcastChannel + API REST.</p>
+      <pre id="ggb-objects">Esperando inicialización del applet…</pre>
+    </aside>
+  </main>
+  <script>
+    const statusEl = document.getElementById("ggb-status");
+    const cmdInput = document.getElementById("ggb-cmd");
+    const outEl = document.getElementById("ggb-objects");
+    const chan = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("seraph-geogebra-3d") : null;
+    let api = null;
+    const pendingQueue = [];
+
+    function inspectObjects(requestId = "") {
+      if (!api) return [];
+      const names = api.getAllObjectNames() || [];
+      const objs = names.map((name) => ({
+        name,
+        type: api.getObjectType(name),
+        value: api.getValueString(name),
+        definition: api.getDefinitionString ? api.getDefinitionString(name) : "",
+        visible: api.getVisible ? Boolean(api.getVisible(name)) : true,
+      }));
+      outEl.textContent = objs.length ? JSON.stringify(objs, null, 2) : "(Sin objetos todavía)";
+      fetch("/api/runtime/geogebra/inspect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ request_id: requestId, objects: objs }),
+      }).catch(() => {});
+      return objs;
+    }
+
+    function runBatch(batch) {
+      if (!batch || !Array.isArray(batch.commands)) return;
+      if (!api) { pendingQueue.push(batch); return; }
+      if (batch.reset_first && api.reset) api.reset();
+      const results = [];
+      for (const cmd of batch.commands) {
+        const ok = Boolean(api.evalCommand(cmd));
+        results.push({ cmd, ok });
+      }
+      statusEl.textContent = `Ejecutados ${results.filter(r => r.ok).length}/${results.length} comandos`;
+      inspectObjects(batch.request_id || "");
+    }
+
+    document.getElementById("btn-eval").onclick = () => {
+      const c = cmdInput.value.trim();
+      if (c) runBatch({ commands: [c], reset_first: false });
+    };
+    document.getElementById("btn-inspect").onclick = () => inspectObjects();
+    document.getElementById("btn-clear").onclick = () => { if (api?.reset) { api.reset(); inspectObjects(); } };
+
+    if (chan) {
+      chan.onmessage = (ev) => {
+        if (ev.data?.type === "geogebra_eval") runBatch(ev.data.batch);
+      };
+    }
+
+    if (typeof GGBApplet === "function") {
+      const params = {
+        appName: "3d",
+        width: Math.max(640, window.innerWidth - 310),
+        height: Math.max(420, window.innerHeight - 64),
+        showToolBar: true,
+        showAlgebraInput: true,
+        showMenuBar: false,
+        enable3d: true,
+        appletOnLoad(applet) {
+          api = applet;
+          statusEl.textContent = "GeoGebra 3D listo (API activa)";
+          while (pendingQueue.length) runBatch(pendingQueue.shift());
+          inspectObjects();
+        },
+      };
+      const ggb = new GGBApplet(params, true);
+      ggb.inject("ggb-element");
+    } else {
+      statusEl.textContent = "No se pudo cargar deployggb.js (sin conexión a www.geogebra.org).";
+      outEl.textContent = "GeoGebra 3D requiere conexión a https://www.geogebra.org/apps/deployggb.js. El motor local Three.js + NumPy/SciPy/SymPy sigue 100% operativo offline.";
+    }
+  </script>
+</body>
+</html>
