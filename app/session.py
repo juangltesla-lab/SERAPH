@@ -3133,24 +3133,37 @@ class Session:
 
                         if chunk.kind == "tool_call":
                             fc_index += 1
+                            tool_call_id = f"{self.turn}-fc-{fc_index}"
                             res = await tool_registry.execute(
                                 chunk.tool_name,
                                 chunk.tool_args,
                                 self._tool_ctx(),
-                                execution_id=f"{self.turn}-fc-{fc_index}",
+                                execution_id=tool_call_id,
                             )
-                            if res.get("ok"):
+                            confs = await self._dispatch_ui_events(res.get("ui_events", []))
+                            failed_confs = [c for c in confs if not c.get("ok")]
+                            effective_ok = bool(res.get("ok")) and not failed_confs
+                            summary_txt = str(res.get("summary") or res.get("error", ""))
+                            if failed_confs:
+                                fail_reasons = ", ".join(f"{c.get('action')}:{c.get('detail') or 'sin_confirmacion'}" for c in failed_confs)
+                                summary_txt = f"No se confirmó la acción en la interfaz ({fail_reasons})."
+                            if effective_ok:
                                 executed_tools_in_turn.append(res.get("tool") or chunk.tool_name)
+                            res_data = res.get("data", {}) if isinstance(res.get("data"), dict) else {}
                             executed_tool_records.append({
                                 "tool": res.get("tool") or chunk.tool_name,
-                                "ok": bool(res.get("ok")),
-                                "summary": res.get("summary") or res.get("error", ""),
-                                "data": res.get("data", {}),
+                                "tool_call_id": tool_call_id,
+                                "request_id": res_data.get("request_id") or self.turn,
+                                "scene_id": res_data.get("scene_id"),
+                                "revision_id": res_data.get("revision"),
+                                "ok": effective_ok,
+                                "frontend_confirmations": confs,
+                                "summary": summary_txt,
+                                "data": res_data,
                                 "sipe": res.get("sipe"),
                             })
-                            await self._dispatch_ui_events(res.get("ui_events", []))
-                            if res.get("summary"):
-                                executed_summaries.append(res["summary"])
+                            if summary_txt:
+                                executed_summaries.append(summary_txt)
                             elif res.get("error"):
                                 await self.emit_system_notice(res["error"], level="warn", code="tool_error")
                             continue
@@ -3356,6 +3369,48 @@ class Session:
                                 await self._dispatch_ui_events(ares.get("ui_events", []))
                                 if ares.get("summary"):
                                     executed_summaries.append(ares["summary"])
+                    elif re.search(
+                        r"\b(taza|asa|m[oö]bius|esfera|elipsoide|toro|anillo|helicoide|giroide|geod[eé]sic\w*|"
+                        r"schwarzschild|temperatura|calor|part[ií]cula|trayectoria|superficie\s+3d|modelo\s+3d|"
+                        r"simula(?:r|ci[oó]n)?\s+(?:3d|en\s+3d)|campo\s+vectorial|campo\s+escalar)\b",
+                        text,
+                        re.I,
+                    ):
+                        # Recuperación autónoma de bucle obligatorio para modelos 3D/físicos/partículas:
+                        # JAMÁS terminar el turno con una promesa vacía («Voy a construir…»).
+                        has_active_3d = bool(getattr(getattr(self, "_sci3d_store", None), "active_payload", None))
+                        if has_active_3d and re.search(r"\b(a[nñ]ade|agrega|pon|coloca)\s+(?:una\s+)?part[ií]cula\b", text, re.I):
+                            rec_tool, rec_args = "scene.add_particle", {"motion_regime": "surface_constrained", "speed": 1.0}
+                        else:
+                            rec_tool, rec_args = "runtime.execute_scientific_model", {"prompt": text.strip()}
+                        fc_index += 1
+                        rec_call_id = f"{self.turn}-sci3drec-{fc_index}"
+                        ares = await tool_registry.execute(
+                            rec_tool,
+                            rec_args,
+                            self._tool_ctx(),
+                            execution_id=rec_call_id,
+                        )
+                        confs = await self._dispatch_ui_events(ares.get("ui_events", []))
+                        failed_confs = [c for c in confs if not c.get("ok")]
+                        eff_ok = bool(ares.get("ok")) and not failed_confs
+                        if eff_ok:
+                            executed_tools_in_turn.append(rec_tool)
+                        rdata = ares.get("data", {}) if isinstance(ares.get("data"), dict) else {}
+                        executed_tool_records.append({
+                            "tool": rec_tool,
+                            "tool_call_id": rec_call_id,
+                            "request_id": rdata.get("request_id") or self.turn,
+                            "scene_id": rdata.get("scene_id"),
+                            "revision_id": rdata.get("revision"),
+                            "ok": eff_ok,
+                            "frontend_confirmations": confs,
+                            "summary": ares.get("summary") or ares.get("error", ""),
+                            "data": rdata,
+                            "sipe": ares.get("sipe"),
+                        })
+                        if ares.get("summary"):
+                            executed_summaries.append(ares["summary"])
                     elif self.astro_viewport_state or re.search(
                         r"\b(estrella|regi[oó]n|zona|seleccion|se[nñ]al|espectr|gr[aá]fic|gaia|simbad|aladin|spherex)\b",
                         text,

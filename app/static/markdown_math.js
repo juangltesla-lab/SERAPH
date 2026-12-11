@@ -47,6 +47,24 @@ export function formatReadableMathFallback(rawLatex) {
   return s.replace(/\s{2,}/g, " ").trim();
 }
 
+const _INLINE_LATEX_RE = /(\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|\$(?![\s$])[^$\n]+?(?<![\s\\])\$|\\(?:d|t)?frac\{[^{}]+\}\{[^{}]+\}|\\sqrt\{[^{}]+\}|\\(?:alpha|beta|gamma|Gamma|delta|Delta|varepsilon|epsilon|theta|Theta|lambda|Lambda|mu|nu|pi|Pi|rho|sigma|Sigma|tau|varphi|phi|Phi|psi|Psi|omega|Omega|partial|nabla|infty|hbar|cdot|times|pm|leq|le|geq|ge|neq|ne|approx|equiv|to|rightarrow|Rightarrow|int|sum|prod)\b)/g;
+
+/**
+ * Limpia delimitadores Markdown/LaTeX para contextos de texto plano estricto (<option>, title="", badges).
+ * Garantiza cero `$`, `$$`, `\(`, `\[`, `\frac` o `**` crudos en títulos o etiquetas planas.
+ */
+export function sanitizePlainCardText(raw) {
+  let s = String(raw ?? "").trim();
+  if (!s) return "";
+  s = s.replace(_INLINE_LATEX_RE, (tok) => formatReadableMathFallback(tok));
+  s = s.replace(/\*\*([^*\n]+?)\*\*/g, "$1");
+  s = s.replace(/(?<!\*)\*([^*\n]+?)\*(?!\*)/g, "$1");
+  s = s.replace(/`([^`\n]+?)`/g, "$1");
+  s = s.replace(/^#{1,6}\s+/gm, "");
+  s = s.replace(/\*\*/g, "");
+  return s.replace(/\s{2,}/g, " ").trim();
+}
+
 export function appendSafeMathML(container, mathml, fallbackText = "") {
   if (mathml) {
     const xml = new DOMParser().parseFromString(mathml, "application/xml");
@@ -93,16 +111,25 @@ export function appendSafeSvg(container, svgText) {
   return false;
 }
 
-function appendInlineMarkdown(parent, text) {
-  // Tokenizar enlaces Markdown [etiqueta](https://...), negrita (**...**), cursiva (*...*) y código en línea (`...`)
-  const pattern = /(\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*\n]+?\*\*|`[^`\n]+?`|\*[^*\n]+?\*)/g;
+export function appendInlineMarkdown(parent, text) {
+  // Tokenizar LaTeX residual (\(...\), \[...\], $$...$$, $...$, \frac, griegas), enlaces, negrita, cursiva y código
+  const pattern = /(\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|\$(?![\s$])[^$\n]+?(?<![\s\\])\$|\\(?:d|t)?frac\{[^{}]+\}\{[^{}]+\}|\\sqrt\{[^{}]+\}|\\(?:alpha|beta|gamma|Gamma|delta|Delta|varepsilon|epsilon|theta|Theta|lambda|Lambda|mu|nu|pi|Pi|rho|sigma|Sigma|tau|varphi|phi|Phi|psi|Psi|omega|Omega|partial|nabla|infty|hbar|cdot|times|pm|leq|le|geq|ge|neq|ne|approx|equiv|to|rightarrow|Rightarrow|int|sum|prod)\b|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*\n]+?\*\*|`[^`\n]+?`|\*[^*\n]+?\*)/g;
+  const cleanSrc = String(text ?? "");
   let last = 0;
-  for (const match of text.matchAll(pattern)) {
+  for (const match of cleanSrc.matchAll(pattern)) {
     if (match.index > last) {
-      parent.append(document.createTextNode(text.slice(last, match.index)));
+      parent.append(document.createTextNode(cleanSrc.slice(last, match.index).replace(/\*\*/g, "")));
     }
     const token = match[0];
-    if (token.startsWith("[") && token.includes("](") && token.endsWith(")")) {
+    if (
+      token.startsWith("\\(") || token.startsWith("\\[") || token.startsWith("$$") ||
+      (token.startsWith("$") && token.endsWith("$")) || token.startsWith("\\")
+    ) {
+      const mSpan = document.createElement("span");
+      mSpan.className = "math-inline";
+      appendSafeMathML(mSpan, "", token);
+      parent.append(mSpan);
+    } else if (token.startsWith("[") && token.includes("](") && token.endsWith(")")) {
       const mLink = token.match(/^\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)$/);
       if (mLink) {
         try {
@@ -113,20 +140,20 @@ function appendInlineMarkdown(parent, text) {
             a.href = parsedUrl.href;
             a.target = "_blank";
             a.rel = "noopener noreferrer";
-            a.textContent = mLink[1];
+            a.textContent = sanitizePlainCardText(mLink[1]);
             parent.append(a);
           } else {
-            parent.append(document.createTextNode(mLink[1]));
+            parent.append(document.createTextNode(sanitizePlainCardText(mLink[1])));
           }
         } catch {
-          parent.append(document.createTextNode(mLink[1]));
+          parent.append(document.createTextNode(sanitizePlainCardText(mLink[1])));
         }
       } else {
         parent.append(document.createTextNode(token));
       }
     } else if (token.startsWith("**") && token.endsWith("**")) {
       const strong = document.createElement("strong");
-      strong.textContent = token.slice(2, -2);
+      appendInlineMarkdown(strong, token.slice(2, -2));
       parent.append(strong);
     } else if (token.startsWith("`") && token.endsWith("`")) {
       const code = document.createElement("code");
@@ -135,13 +162,13 @@ function appendInlineMarkdown(parent, text) {
       parent.append(code);
     } else if (token.startsWith("*") && token.endsWith("*")) {
       const em = document.createElement("em");
-      em.textContent = token.slice(1, -1);
+      appendInlineMarkdown(em, token.slice(1, -1));
       parent.append(em);
     }
     last = match.index + token.length;
   }
-  if (last < text.length) {
-    parent.append(document.createTextNode(text.slice(last)));
+  if (last < cleanSrc.length) {
+    parent.append(document.createTextNode(cleanSrc.slice(last).replace(/\*\*/g, "")));
   }
 }
 

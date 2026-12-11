@@ -2,7 +2,7 @@
  * Modo Pedagógico (1 tarjeta principal por paso con navegación, pausa, repetición,
  * expansión y sincronización con voz) + Modo Memoria (búsqueda y tarjetas guardadas).
  */
-import { appendSafeSvg, renderDefinitionSymbol, renderRichMath } from "./markdown_math.js";
+import { appendInlineMarkdown, appendSafeSvg, renderDefinitionSymbol, renderRichMath, sanitizePlainCardText } from "./markdown_math.js";
 
 const byId = (name) => document.getElementById(name);
 
@@ -127,7 +127,7 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
 
     // Encabezado compacto: etapa + progreso + estado de seguimiento + verificación
     const topMeta = node("div", undefined, "step-card-top");
-    const sectionTitle = step.title || ROLE_LABELS[step.role] || "DESARROLLO";
+    const sectionTitle = sanitizePlainCardText(step.title || ROLE_LABELS[step.role] || "DESARROLLO");
     const roleTag = `${sectionTitle.toUpperCase()} · ${stepIndex + 1} / ${steps.length}`;
     topMeta.append(node("span", roleTag, "eyebrow"));
 
@@ -161,14 +161,16 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
     // Pregunta / título compacto (acotado a 2 líneas por defecto para proteger el área de la pizarra) + índice desplegable
     const headRow = node("div", undefined, "step-head-row");
     const qText = String(activeCard.question || "").trim();
-    const isLongPrompt = qText.length > 110 || qText.includes("\n");
+    const qPlain = sanitizePlainCardText(qText);
+    const isLongPrompt = qPlain.length > 110 || qText.includes("\n");
     const titleWrap = node("div", undefined, "step-title-wrap");
     const titleEl = node(
       "h2",
-      qText,
+      undefined,
       "step-card-title" + (isLongPrompt ? (promptExpanded ? " is-expanded" : " is-clamped") : "")
     );
-    titleEl.title = isLongPrompt && !promptExpanded ? qText : "";
+    appendInlineMarkdown(titleEl, qText);
+    titleEl.title = isLongPrompt && !promptExpanded ? qPlain : "";
     titleWrap.append(titleEl);
     if (isLongPrompt) {
       const promptBtn = node(
@@ -193,7 +195,7 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
       steps.forEach((st, idx) => {
         const opt = document.createElement("option");
         opt.value = String(idx);
-        opt.textContent = `${idx + 1}. ${st.title || ROLE_LABELS[st.role] || "Sección"}`;
+        opt.textContent = `${idx + 1}. ${sanitizePlainCardText(st.title || ROLE_LABELS[st.role] || "Sección")}`;
         if (idx === stepIndex) opt.selected = true;
         select.append(opt);
       });
@@ -232,7 +234,7 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
         const prevBox = document.createElement("details");
         prevBox.className = "prev-step-context";
         const sum = document.createElement("summary");
-        sum.textContent = `Referencia etapa anterior (${stepIndex}. ${prevStep.title || "Paso previo"})`;
+        sum.textContent = `Referencia etapa anterior (${stepIndex}. ${sanitizePlainCardText(prevStep.title || "Paso previo")})`;
         prevBox.append(sum);
         const prevInner = node("div", undefined, "prev-step-inner");
         if (prevEq) {
@@ -240,7 +242,9 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
           renderRichMath(mathWrap, { parts: [prevEq] });
           prevInner.append(mathWrap);
         } else {
-          prevInner.append(node("p", (prevStep.brief || prevStep.spoken || "").slice(0, 180)));
+          const prevP = node("p");
+          appendInlineMarkdown(prevP, (prevStep.brief || prevStep.spoken || "").slice(0, 180));
+          prevInner.append(prevP);
         }
         prevBox.append(prevInner);
         bodyScroll.append(prevBox);
@@ -251,7 +255,9 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
       steps.forEach((st, idx) => {
         const sub = node("div", undefined, "expanded-step" + (idx === stepIndex ? " reading" : ""));
         sub.dataset.step = st.id;
-        sub.append(node("h4", `Etapa ${idx + 1} · ${st.title || ROLE_LABELS[st.role] || "Desarrollo"}`));
+        const h4 = node("h4");
+        appendInlineMarkdown(h4, `Etapa ${idx + 1} · ${st.title || ROLE_LABELS[st.role] || "Desarrollo"}`);
+        sub.append(h4);
         renderRichMath(sub, st, { onExpandEquation: (eq) => onOpenLab(activeCard, eq) });
         if (st.structured_card) renderStructuredScientificCard(sub, st.structured_card);
         bodyScroll.append(sub);
@@ -274,9 +280,13 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
         const item = node("div", undefined, "def-item");
         const head = node("div", undefined, "def-head");
         renderDefinitionSymbol(head, def);
-        head.append(node("strong", def.name || "", "def-name"), node("span", def.kind || "escalar", "def-kind"));
+        head.append(node("strong", sanitizePlainCardText(def.name || ""), "def-name"), node("span", def.kind || "escalar", "def-kind"));
         item.append(head);
-        if (def.meaning) item.append(node("p", def.meaning, "def-meaning"));
+        if (def.meaning) {
+          const mp = node("p", undefined, "def-meaning");
+          appendInlineMarkdown(mp, def.meaning);
+          item.append(mp);
+        }
         if (def.units) item.append(node("small", "SI: " + def.units, "def-units"));
         grid.append(item);
       }
@@ -403,7 +413,7 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
       const row = node("div", undefined, "memory-row");
       const openBtn = node("button", undefined, "memory-row-main");
       openBtn.type = "button";
-      openBtn.append(node("span", item.title, "memory-row-title"), node("span", "›", "memory-row-arrow"));
+      openBtn.append(node("span", sanitizePlainCardText(item.title), "memory-row-title"), node("span", "›", "memory-row-arrow"));
       openBtn.onclick = async () => {
         try {
           const card = await api("/api/cards/" + item.id);
@@ -460,7 +470,9 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
       const grid = node("div", undefined, "sipe-mag-grid");
       for (const m of sc.physical_magnitudes) {
         const chip = node("div", undefined, "sipe-mag-chip");
-        chip.append(node("span", m.label || "", "sipe-mag-label"), node("strong", m.value || "—", "sipe-mag-val"));
+        const valEl = node("strong", undefined, "sipe-mag-val");
+        appendInlineMarkdown(valEl, m.value || "—");
+        chip.append(node("span", sanitizePlainCardText(m.label || ""), "sipe-mag-label"), valEl);
         grid.append(chip);
       }
       sec.append(grid);
@@ -501,7 +513,11 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
         const tbody = document.createElement("tbody");
         for (const row of tb.rows) {
           const tr = document.createElement("tr");
-          for (const cell of row) tr.append(node("td", cell === null || cell === undefined ? "—" : String(cell)));
+          for (const cell of row) {
+            const td = node("td");
+            appendInlineMarkdown(td, cell === null || cell === undefined ? "—" : String(cell));
+            tr.append(td);
+          }
           tbody.append(tr);
         }
         table.append(thead, tbody);
@@ -515,13 +531,21 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
     const hasMeta = Boolean(sc.methodology) || (Array.isArray(sc.sources) && sc.sources.length) || (Array.isArray(sc.limitations) && sc.limitations.length);
     if (hasMeta) {
       const metaBox = node("section", undefined, "sipe-section sipe-meta-box");
-      if (sc.methodology) metaBox.append(node("p", `Metodología: ${sc.methodology}`, "sipe-meta-line"));
+      if (sc.methodology) {
+        const mp = node("p", undefined, "sipe-meta-line");
+        appendInlineMarkdown(mp, `Metodología: ${sc.methodology}`);
+        metaBox.append(mp);
+      }
       if (Array.isArray(sc.sources) && sc.sources.length) {
         metaBox.append(node("p", `Fuentes: ${sc.sources.join(" · ")}`, "sipe-meta-line"));
       }
       if (Array.isArray(sc.limitations) && sc.limitations.length) {
         const limUl = node("ul", undefined, "sipe-lim-list");
-        for (const lm of sc.limitations) limUl.append(node("li", lm));
+        for (const lm of sc.limitations) {
+          const li = node("li");
+          appendInlineMarkdown(li, lm);
+          limUl.append(li);
+        }
         metaBox.append(node("strong", "Limitaciones y alcance científico:", "sipe-lim-head"), limUl);
       }
       wrap.append(metaBox);
@@ -590,8 +614,8 @@ export function notebook({ onReplay, onTogglePause, onOpenLab, onStepChange, onM
       const item = node("article", undefined, "message assistant memory-history-item");
       item.append(
         node("div", "SERAPH", "who"),
-        node("p", (card.question || "").slice(0, 120), "memory-q"),
-        node("p", (card.speech_text || card.steps[0]?.spoken || "").slice(0, 170), "memory-preview")
+        node("p", sanitizePlainCardText(card.question || "").slice(0, 120), "memory-q"),
+        node("p", sanitizePlainCardText(card.speech_text || card.steps[0]?.spoken || "").slice(0, 170), "memory-preview")
       );
       const btns = node("div", undefined, "memory-item-actions");
       const openBtn = node("button", "Abrir paso a paso", "secondary");

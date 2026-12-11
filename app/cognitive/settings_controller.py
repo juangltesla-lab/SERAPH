@@ -181,6 +181,26 @@ def parse_settings_fast_command(text: str) -> dict[str, Any] | None:
             "reply": "Cámara apagada.",
         }
 
+    # 1b. Micrófono ON / OFF
+    if re.fullmatch(r"(?:activa(?:r)?|enciende|encender|prende|habilita(?:r)?)\s+(?:el\s+)?microfono", q):
+        return {
+            "action": "settings_apply",
+            "setting": "mic",
+            "value": True,
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Micrófono activado.",
+        }
+    if re.fullmatch(r"(?:apaga(?:r)?|desactiva(?:r)?|silencia(?:r)?|deshabilita(?:r)?)\s+(?:el\s+)?microfono", q):
+        return {
+            "action": "settings_apply",
+            "setting": "mic",
+            "value": False,
+            "intent_class": "ACTION",
+            "requires_ack": True,
+            "reply": "Micrófono desactivado.",
+        }
+
     # 2. Gestos 3D ON / OFF
     if re.search(r"^(?:activa(?:r)?|enciende|habilita(?:r)?)\s+(?:los\s+|el\s+(?:control\s+de\s+|control\s+)?)?gestos?(?:\s+3d|\s+gestual(?:es)?)?$", q):
         return {
@@ -271,10 +291,10 @@ def parse_settings_fast_command(text: str) -> dict[str, Any] | None:
             "reply": "Volumen de SERAPH al cien por ciento (el volumen del navegador y del sistema operativo no se modifican).",
         }
 
-    # 5. Abrir módulo concreto del laboratorio
+    # 5. Abrir módulo concreto del laboratorio (respetando Simulación vs Simulación 3D sin desviar a Diferencial)
     m_mod = re.search(
         r"^(?:abre|abrir|ve\s+a|ir\s+a|muestra(?:me)?|entra\s+a)\s+(?:el\s+|la\s+)?"
-        r"(?:modulo\s+(?:de\s+)?)?(simulacion\s+3d|laboratorio\s+3d|cad\s+studio|cad|math\s+studio|"
+        r"(?:modulo\s+(?:de\s+)?)?(simulacion\s+3d|laboratorio\s+3d|simulacion|cad\s+studio|cad|math\s+studio|"
         r"calculo\s+multivariable|multivariable|calculo\s+diferencial|diferencial|fluidos|astronomia|observatorio|robotica)$",
         q,
     )
@@ -307,9 +327,27 @@ def register_settings_tools(registry: Any, ToolSpec: Any) -> None:
         enabled = bool(args.get("enabled", True))
         return {
             "ok": True,
-            "summary": "Solicitud de activación de cámara enviada (sujeta a permiso del navegador)." if enabled else "Cámara apagada.",
+            "summary": "Solicitud de activación de cámara enviada (sujeta a permiso real del navegador)." if enabled else "Cámara apagada (confirmación solicitada).",
             "data": {"setting": "camera", "enabled": enabled},
             "ui_events": [{"action": "settings_apply", "setting": "camera", "value": enabled, "require_ack": True}],
+        }
+
+    async def h_set_microphone(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        enabled = bool(args.get("enabled", True))
+        return {
+            "ok": True,
+            "summary": "Micrófono activado." if enabled else "Micrófono desactivado.",
+            "data": {"setting": "mic", "enabled": enabled},
+            "ui_events": [{"action": "settings_apply", "setting": "mic", "value": enabled, "require_ack": True}],
+        }
+
+    async def h_set_animations(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        paused = bool(args.get("paused", False))
+        return {
+            "ok": True,
+            "summary": "Animaciones pausadas." if paused else "Animaciones reanudadas.",
+            "data": {"setting": "animations", "paused": paused},
+            "ui_events": [{"action": "settings_apply", "setting": "animations", "paused": paused, "require_ack": True}],
         }
 
     async def h_set_gestures(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -436,6 +474,10 @@ def register_settings_tools(registry: Any, ToolSpec: Any) -> None:
                  {"type": "object", "properties": {"enabled": {"type": "boolean"}}, "required": ["enabled"]}, h_set_silent_listening, family="settings"),
         ToolSpec("settings.set_teaching_mode", "Activa o desactiva el modo docente.", "reversible",
                  {"type": "object", "properties": {"enabled": {"type": "boolean"}}, "required": ["enabled"]}, h_set_teaching_mode, family="settings"),
+        ToolSpec("settings.set_microphone", "Activa o desactiva la captura de micrófono respetando permisos reales del navegador.", "reversible",
+                 {"type": "object", "properties": {"enabled": {"type": "boolean"}}, "required": ["enabled"]}, h_set_microphone, family="settings"),
+        ToolSpec("settings.set_animations", "Pausa o reanuda las animaciones activas en 3D y Math Studio.", "reversible",
+                 {"type": "object", "properties": {"paused": {"type": "boolean"}}, "required": ["paused"]}, h_set_animations, family="settings"),
         ToolSpec("settings.open_module", "Abre un módulo específico del laboratorio (diferencial, multivariable, math_studio, sim3d, cad, sim, fluids, astro).", "reversible",
                  {"type": "object", "properties": {"module": {"type": "string"}}, "required": ["module"]}, h_open_module, family="settings"),
         ToolSpec("settings.get_runtime_status", "Consulta el estado real de sensores, cámara, gestos, tareas activas y modos de escucha.", "reversible",

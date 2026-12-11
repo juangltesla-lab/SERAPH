@@ -8,7 +8,7 @@
  * - Permite guardar, reiniciar, pausar/reanudar, limpiar o eliminar simulaciones, y ofrece
  *   acceso secundario al catálogo de modelos científicos.
  */
-import { appendSafeMathML, appendSafeSvg, renderDefinitionSymbol } from "./markdown_math.js";
+import { appendSafeMathML, appendSafeSvg, renderDefinitionSymbol, renderUniversalMath, sanitizePlainCardText } from "./markdown_math.js";
 import { renderFluidsWorkbench } from "./fluids_ui.js";
 import { renderCalculusWorkbench } from "./calculus_ui.js";
 import { mountCadStudio } from "./cad_studio_ui.js";
@@ -204,10 +204,14 @@ function mountScene3D(host, sceneData) {
     rotOpsCount++;
     if ((rotOpsCount % 16) === 0) R = orthonormalize(R);
   }
+  let panX = 0;
+  let panY = 0;
   function resetView() {
     R = [1, 0, 0, 0, 1, 0, 0, 0, 1];
     applyIncrementalRotation(0.72, 0.48, 0);
     zoom = 1.0;
+    panX = 0;
+    panY = 0;
     draw();
   }
   applyIncrementalRotation(0.72, 0.48, 0);
@@ -224,7 +228,7 @@ function mountScene3D(host, sceneData) {
     const rz = R[6] * nx + R[7] * ny + R[8] * nz;
     const dist = 4.6;
     const persp = (dist / Math.max(0.8, dist - ry)) * zoom * (Math.min(canvas.width, canvas.height) * 0.36);
-    return { x: canvas.width * 0.5 + rx * persp, y: canvas.height * 0.52 - rz * persp, depth: ry };
+    return { x: canvas.width * 0.5 + panX + rx * persp, y: canvas.height * 0.52 + panY - rz * persp, depth: ry };
   }
 
   function draw() {
@@ -382,6 +386,11 @@ function mountScene3D(host, sceneData) {
     applyZoom(factor = 1.0) {
       const f = Math.max(0.75, Math.min(1.35, Number(factor) || 1.0));
       zoom = Math.max(0.45, Math.min(2.4, zoom / f));
+      draw();
+    },
+    applyPan({ dx = 0, dy = 0 } = {}) {
+      panX = Math.max(-220, Math.min(220, panX + (Number(dx) || 0) * 180));
+      panY = Math.max(-160, Math.min(160, panY + (Number(dy) || 0) * 180));
       draw();
     },
     seekTimeline(deltaNorm = 0) {
@@ -2484,7 +2493,14 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         appendSafeMathML(mathSpan, item.mathml, item.expr || item.latex || "");
         exprWrap.append(mathSpan);
       } else {
-        exprWrap.append(el("code", item.expr || item.latex || "", "lab-eq-code"));
+        const mathSpan = el("div", undefined, "lab-eq-math");
+        const exprTxt = item.latex || item.expr || "";
+        if (/[\\^_{}$]/.test(exprTxt)) {
+          void renderUniversalMath(mathSpan, exprTxt, { block: false, fallbackText: exprTxt });
+        } else {
+          mathSpan.textContent = sanitizePlainCardText(exprTxt);
+        }
+        exprWrap.append(mathSpan);
       }
       tile.append(exprWrap);
       eqGrid.append(tile);

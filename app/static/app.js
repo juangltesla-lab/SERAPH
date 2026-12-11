@@ -1284,13 +1284,13 @@ async function handleUiCommand(cmd) {
       const wantOn = Boolean(cmd.value);
       try {
         if (wantOn) {
-          const started = await cameraControl.start?.();
-          ackOk = Boolean(started !== false && cameraControl.isActive());
+          const opened = cameraControl.isActive() ? true : await cameraControl.open();
+          ackOk = Boolean(opened && cameraControl.isActive());
           ackDetail = ackOk ? "camera_on" : "camera_permission_or_device_denied";
         } else {
-          cameraControl.stop?.();
+          cameraControl.off("Cámara apagada por comando.");
           ackOk = !cameraControl.isActive();
-          ackDetail = "camera_off";
+          ackDetail = ackOk ? "camera_off" : "camera_still_active";
         }
       } catch (err) {
         ackOk = false;
@@ -1298,12 +1298,37 @@ async function handleUiCommand(cmd) {
       }
       return;
     }
+    if (setting === "mic") {
+      const wantOn = Boolean(cmd.value);
+      try {
+        if (wantOn) {
+          const okMic = stream ? true : await openMic();
+          ackOk = Boolean(okMic && stream);
+          ackDetail = ackOk ? "mic_on" : "mic_permission_or_device_denied";
+        } else {
+          releaseMic();
+          ackOk = !stream;
+          ackDetail = ackOk ? "mic_off" : "mic_still_active";
+        }
+      } catch (err) {
+        ackOk = false;
+        ackDetail = String(err?.message || "mic_error");
+      }
+      return;
+    }
     if (setting === "gestures") {
       const wantOn = Boolean(cmd.value);
       if (gestureManager) {
         const res = await gestureManager.setUniversalEnabled(wantOn, { openCameraIfNeeded: wantOn });
-        ackOk = wantOn ? Boolean(res !== false) : true;
-        ackDetail = wantOn ? "gestures_on" : "gestures_off";
+        const actualOn = Boolean(res?.universalEnabled);
+        if (wantOn) {
+          const camReady = Boolean(cameraControl?.isActive?.());
+          ackOk = actualOn && camReady;
+          ackDetail = ackOk ? "gestures_on" : (camReady ? "gestures_enable_failed" : "camera_inactive_for_gestures");
+        } else {
+          ackOk = !actualOn;
+          ackDetail = ackOk ? "gestures_off" : "gestures_still_on";
+        }
       } else {
         ackOk = false;
         ackDetail = "gesture_manager_unavailable";
@@ -1313,17 +1338,41 @@ async function handleUiCommand(cmd) {
     if (setting === "gesture_params" && cmd.value && typeof cmd.value === "object") {
       const cfg = { ...cmd.value };
       if (cfg.sensitivity_delta !== undefined) {
-        const cur = Number(globalGestureController?.getState?.()?.sensitivity ?? 1.0);
+        const cur = Number(globalReflexCtrl?.getConfig?.()?.sensitivity ?? 1.0);
         cfg.sensitivity = Math.max(0.3, Math.min(2.5, Number((cur + Number(cfg.sensitivity_delta)).toFixed(2))));
         delete cfg.sensitivity_delta;
       }
-      if (window.__SERAPH_SIM3D__?.configureGestures) {
-        window.__SERAPH_SIM3D__.configureGestures(cfg);
+      const s3d = lab.getActive3DStageCtrl?.() || window.__SERAPH_UNIFIED_3D__ || window.__SERAPH_SIM3D__;
+      if (s3d?.configureGestures) {
+        s3d.configureGestures(cfg);
       } else {
-        globalGestureController?.configure?.(cfg);
+        globalReflexCtrl?.configure?.(cfg);
+      }
+      const applied = globalReflexCtrl?.getConfig?.() || {};
+      const verified = Object.entries(cfg).every(([k, v]) => applied[k] === undefined || Math.abs(Number(applied[k]) - Number(v)) < 0.02);
+      ackOk = verified;
+      ackDetail = JSON.stringify({ applied: { sensitivity: applied.sensitivity, smoothing: applied.smoothing, deadzone: applied.deadzone } });
+      return;
+    }
+    if (setting === "teaching_mode") {
+      const wantOn = Boolean(cmd.value);
+      setTeachingMode(wantOn, { switchToLab: wantOn, notifyServer: false });
+      ackOk = Boolean(teachingModeActive) === wantOn;
+      ackDetail = `teaching_mode:${teachingModeActive}`;
+      return;
+    }
+    if (setting === "animations") {
+      const paused = Boolean(cmd.paused);
+      const s3d = lab.getActive3DStageCtrl?.() || window.__SERAPH_UNIFIED_3D__ || window.__SERAPH_SIM3D__;
+      if (paused) {
+        lab.pauseAllAnimations?.();
+        s3d?.setAnimationPaused?.(true);
+      } else {
+        s3d?.setAnimationPaused?.(false);
+        lab.getCalculusCtrl?.()?.getMathStudioCtrl?.()?.playback?.("play");
       }
       ackOk = true;
-      ackDetail = JSON.stringify(cfg);
+      ackDetail = paused ? "animations_paused" : "animations_resumed";
       return;
     }
     if (setting === "volume") {
@@ -2804,6 +2853,7 @@ gestureManager.registerAdapter("cad", {
     if (!cad) return { handled: false, reason: "cad_not_mounted" };
     if (ev.type === GESTURE_EVENTS.ROTATE) { cad.applyRotation?.({ dYaw: ev.dYaw, dPitch: ev.dPitch, dRoll: ev.dRoll || 0 }); return { handled: true, detail: "rotate_cad" }; }
     if (ev.type === GESTURE_EVENTS.ZOOM) { cad.applyZoom?.(ev.factor); return { handled: true, detail: "zoom_cad" }; }
+    if (ev.type === GESTURE_EVENTS.PAN) { cad.applyPan?.({ dx: ev.dx, dy: ev.dy }); return { handled: true, detail: "pan_cad" }; }
     if (ev.type === GESTURE_EVENTS.SEEK_TIMELINE) { cad.nudgeExplode?.(ev.deltaNorm); return { handled: true, detail: "explode_cad" }; }
     if (ev.type === GESTURE_EVENTS.SELECT) { cad.cycleSelection?.(); return { handled: true, detail: "select_part" }; }
     return { handled: ev.type === GESTURE_EVENTS.GRAB || ev.type === GESTURE_EVENTS.RELEASE || ev.type === GESTURE_EVENTS.HIGHLIGHT };
