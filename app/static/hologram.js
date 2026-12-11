@@ -19,6 +19,7 @@ import {
   applyExplodeFactor,
   applyTemporalInterpolation,
   buildOrUpdateDynamicGroup,
+  computeCameraFraming,
   disposeObject3D,
 } from "./sci3d_renderer.js";
 
@@ -107,6 +108,20 @@ function loadScenePayload(payload) {
     targetGroup.add(activeMeshGroup);
   }
   activeScenePayload = payload;
+  if (activeMeshGroup) {
+    const fr = computeCameraFraming(activeMeshGroup, {
+      fovDeg: camera.fov || 42,
+      aspect: camera.aspect || 16 / 10,
+    });
+    camera.near = fr.near;
+    camera.far = fr.far;
+    camera.updateProjectionMatrix();
+    if (!syncCount) {
+      camTarget.set(fr.center[0], fr.center[1], fr.center[2]);
+      camera.position.set(fr.cameraPosition[0], fr.cameraPosition[1], fr.cameraPosition[2]);
+      camera.lookAt(camTarget);
+    }
+  }
   if (payload.timeline?.enabled) {
     applyTemporalInterpolation(activeMeshGroup, simTimeNorm);
   }

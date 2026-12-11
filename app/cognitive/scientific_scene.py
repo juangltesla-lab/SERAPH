@@ -157,9 +157,9 @@ def validate_math_ast(expr: str, allowed_vars: set[str]) -> ast.Expression:
     return tree
 
 
-def _eval_ast_numpy(node: ast.AST, env: dict[str, Any]) -> Any:
+def _eval_ast_numpy(node: ast.AST, env: dict[str, Any], *, preserve_nonfinite: bool = False) -> Any:
     if isinstance(node, ast.Expression):
-        return _eval_ast_numpy(node.body, env)
+        return _eval_ast_numpy(node.body, env, preserve_nonfinite=preserve_nonfinite)
     if isinstance(node, ast.Constant):
         return float(node.value)
     if isinstance(node, ast.Name):
@@ -169,11 +169,11 @@ def _eval_ast_numpy(node: ast.AST, env: dict[str, Any]) -> Any:
             return _SAFE_CONSTS[node.id]
         raise ValueError(f"Variable no definida: {node.id}")
     if isinstance(node, ast.UnaryOp):
-        v = _eval_ast_numpy(node.operand, env)
+        v = _eval_ast_numpy(node.operand, env, preserve_nonfinite=preserve_nonfinite)
         return -v if isinstance(node.op, ast.USub) else +v
     if isinstance(node, ast.BinOp):
-        l = _eval_ast_numpy(node.left, env)
-        r = _eval_ast_numpy(node.right, env)
+        l = _eval_ast_numpy(node.left, env, preserve_nonfinite=preserve_nonfinite)
+        r = _eval_ast_numpy(node.right, env, preserve_nonfinite=preserve_nonfinite)
         if isinstance(node.op, ast.Add):
             return l + r
         if isinstance(node.op, ast.Sub):
@@ -181,26 +181,52 @@ def _eval_ast_numpy(node: ast.AST, env: dict[str, Any]) -> Any:
         if isinstance(node.op, ast.Mult):
             return l * r
         if isinstance(node.op, ast.Div):
-            r_arr = np.asarray(r, dtype=np.float64)
-            safe_r = np.where(np.abs(r_arr) < 1e-9, np.where(r_arr >= 0, 1e-9, -1e-9), r_arr)
-            return np.asarray(l, dtype=np.float64) / safe_r
-        if isinstance(node.op, ast.Pow):
-            # Proteger potencias extremas y raíces negativas
             l_arr = np.asarray(l, dtype=np.float64)
             r_arr = np.asarray(r, dtype=np.float64)
+            if preserve_nonfinite:
+                with np.errstate(all="ignore"):
+                    return np.where(np.abs(r_arr) < 1e-9, np.nan, l_arr / r_arr)
+            safe_r = np.where(np.abs(r_arr) < 1e-9, np.where(r_arr >= 0, 1e-9, -1e-9), r_arr)
+            return l_arr / safe_r
+        if isinstance(node.op, ast.Pow):
+            # Proteger potencias extremas y raíces negativas (o preservar NaN fuera de dominio si se solicita)
+            l_arr = np.asarray(l, dtype=np.float64)
+            r_arr = np.asarray(r, dtype=np.float64)
+            r_clamped = np.clip(r_arr, -12, 12)
             if np.all(np.equal(np.mod(r_arr, 1), 0)):
-                return np.power(l_arr, np.clip(r_arr, -12, 12))
-            return np.power(np.maximum(0.0, l_arr), np.clip(r_arr, -12, 12))
+                if preserve_nonfinite:
+                    with np.errstate(all="ignore"):
+                        out_p = np.power(l_arr, r_clamped)
+                        return np.where((r_clamped < 0) & (np.abs(l_arr) < 1e-9), np.nan, out_p)
+                return np.power(l_arr, r_clamped)
+            if preserve_nonfinite:
+                with np.errstate(all="ignore"):
+                    return np.where(l_arr < 0.0, np.nan, np.power(np.maximum(0.0, l_arr), r_clamped))
+            return np.power(np.maximum(0.0, l_arr), r_clamped)
         if isinstance(node.op, ast.Mod):
             return np.mod(l, r)
     if isinstance(node, ast.Call):
-        fn = _SAFE_NP_FUNCS[node.func.id]
-        args = [_eval_ast_numpy(a, env) for a in node.args]
+        fname = node.func.id
+        fn = _SAFE_NP_FUNCS[fname]
+        args = [_eval_ast_numpy(a, env, preserve_nonfinite=preserve_nonfinite) for a in node.args]
+        if preserve_nonfinite and len(args) == 1:
+            a0 = np.asarray(args[0], dtype=np.float64)
+            with np.errstate(all="ignore"):
+                if fname == "tan":
+                    return np.where(np.abs(np.cos(a0)) < 1e-3, np.nan, np.tan(a0))
+                if fname in {"log", "ln", "log10"}:
+                    return np.where(a0 <= 0.0, np.nan, fn(a0))
+                if fname == "sqrt":
+                    return np.where(a0 < 0.0, np.nan, np.sqrt(np.maximum(0.0, a0)))
+                if fname in {"asin", "acos"}:
+                    return np.where(np.abs(a0) > 1.0, np.nan, fn(np.clip(a0, -1.0, 1.0)))
+                if fname == "atanh":
+                    return np.where(np.abs(a0) >= 1.0, np.nan, np.atanh(np.clip(a0, -0.999999, 0.999999)))
         return fn(*args)
     raise ValueError(f"Nodo AST no soportado: {type(node).__name__}")
 
 
-def compile_safe_numpy_expr(expr: str, allowed_vars: set[str]):
+def compile_safe_numpy_expr(expr: str, allowed_vars: set[str], *, preserve_nonfinite: bool = False):
     """Compila una expresión validada por AST en evaluador NumPy puro."""
     tree = validate_math_ast(expr, allowed_vars)
 
@@ -208,8 +234,10 @@ def compile_safe_numpy_expr(expr: str, allowed_vars: set[str]):
         env = dict(_SAFE_CONSTS)
         env.update(kwargs)
         with np.errstate(all="ignore"):
-            out = _eval_ast_numpy(tree, env)
+            out = _eval_ast_numpy(tree, env, preserve_nonfinite=preserve_nonfinite)
         arr = np.asarray(out, dtype=np.float64)
+        if preserve_nonfinite:
+            return arr
         return np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
 
     return evaluator
@@ -329,10 +357,15 @@ def _extract_level_curves_2d(
     z_scale: float,
     n_levels: int = 7,
     project_y: float | None = None,
+    valid_mask: np.ndarray | None = None,
+    jump_limit: float | None = None,
 ) -> list[float]:
-    """Extrae segmentos de curvas de nivel z = c con Marching Squares en 2D."""
-    zmin = float(np.nanmin(Z))
-    zmax = float(np.nanmax(Z))
+    """Extrae segmentos de curvas de nivel z = c con Marching Squares en 2D respetando discontinuidades."""
+    Z_valid = Z[valid_mask] if (valid_mask is not None and np.any(valid_mask)) else Z[np.isfinite(Z)]
+    if Z_valid.size == 0:
+        return []
+    zmin = float(np.nanmin(Z_valid))
+    zmax = float(np.nanmax(Z_valid))
     if not math.isfinite(zmin) or not math.isfinite(zmax) or (zmax - zmin) < 1e-6:
         return []
     levels = np.linspace(zmin + 0.1 * (zmax - zmin), zmax - 0.1 * (zmax - zmin), n_levels)
@@ -342,10 +375,16 @@ def _extract_level_curves_2d(
         for j in range(ny - 1):
             y0, y1 = float(ys[j]), float(ys[j + 1])
             for i in range(nx - 1):
-                v00 = float(Z[j, i] - c)
-                v10 = float(Z[j, i + 1] - c)
-                v11 = float(Z[j + 1, i + 1] - c)
-                v01 = float(Z[j + 1, i] - c)
+                if valid_mask is not None and not (
+                    valid_mask[j, i] and valid_mask[j, i + 1] and valid_mask[j + 1, i + 1] and valid_mask[j + 1, i]
+                ):
+                    continue
+                z00, z10, z11, z01 = float(Z[j, i]), float(Z[j, i + 1]), float(Z[j + 1, i + 1]), float(Z[j + 1, i])
+                if not (math.isfinite(z00) and math.isfinite(z10) and math.isfinite(z11) and math.isfinite(z01)):
+                    continue
+                if jump_limit is not None and (max(z00, z10, z11, z01) - min(z00, z10, z11, z01)) > jump_limit:
+                    continue
+                v00, v10, v11, v01 = z00 - c, z10 - c, z11 - c, z01 - c
                 if (v00 > 0 and v10 > 0 and v11 > 0 and v01 > 0) or (v00 < 0 and v10 < 0 and v11 < 0 and v01 < 0):
                     continue
                 x0, x1 = float(xs[i]), float(xs[i + 1])
@@ -372,13 +411,24 @@ def _extract_level_curves_2d(
     return segs
 
 
-def _colormap_scientific(vals: np.ndarray, palette: str = "seraph_cyan_gold") -> list[float]:
+def _colormap_scientific(
+    vals: np.ndarray,
+    palette: str = "seraph_cyan_gold",
+    *,
+    valid_mask: np.ndarray | None = None,
+) -> list[float]:
     """Asocia magnitudes físicas normalizadas a colores RGB en espacio lineal [0, 1]."""
     arr = np.asarray(vals, dtype=np.float64).ravel()
-    vmin = float(np.nanmin(arr)) if arr.size else 0.0
-    vmax = float(np.nanmax(arr)) if arr.size else 1.0
+    if valid_mask is not None:
+        vm = np.asarray(valid_mask, dtype=bool).ravel()
+        sample = arr[vm & np.isfinite(arr)] if vm.size == arr.size else arr[np.isfinite(arr)]
+    else:
+        sample = arr[np.isfinite(arr)]
+    vmin = float(np.nanmin(sample)) if sample.size else 0.0
+    vmax = float(np.nanmax(sample)) if sample.size else 1.0
     span = max(1e-9, vmax - vmin)
-    t = np.clip((arr - vmin) / span, 0.0, 1.0)
+    arr_safe = np.nan_to_num(arr, nan=vmin, posinf=vmax, neginf=vmin)
+    t = np.clip((arr_safe - vmin) / span, 0.0, 1.0)
 
     if palette == "thermal":
         c0 = np.array([0.08, 0.14, 0.36])
@@ -401,6 +451,201 @@ def _colormap_scientific(vals: np.ndarray, palette: str = "seraph_cyan_gold") ->
     rgb[low] = c0 * (1.0 - w_low[low]) + c1 * w_low[low]
     rgb[~low] = c1 * (1.0 - w_hi[~low]) + c2 * w_hi[~low]
     return np.round(rgb.ravel(), 4).tolist()
+
+
+def _merge_material_spec(base_mat: dict[str, Any], obj: dict[str, Any]) -> dict[str, Any]:
+    """Respeta propiedades de material y opacidad por objeto sin sobrescribirlas."""
+    mat = dict(base_mat)
+    obj_mat = obj.get("material")
+    if isinstance(obj_mat, dict):
+        for k in ("color", "roughness", "metalness", "opacity", "wireframe_overlay", "double_sided", "depth_write"):
+            if k in obj_mat and obj_mat[k] is not None:
+                mat[k] = obj_mat[k]
+    if obj.get("opacity") is not None:
+        mat["opacity"] = obj["opacity"]
+    if obj.get("color") and "color" not in mat:
+        mat["color"] = str(obj["color"])
+    if "opacity" in mat and mat["opacity"] is not None:
+        mat["opacity"] = round(max(0.02, min(1.0, float(mat["opacity"]))), 4)
+    return mat
+
+
+def _analyze_explicit_discontinuities(
+    Z_raw: np.ndarray,
+    *,
+    z_clip_override: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, float, float, bool]:
+    """Identifica singularidades, polos y huecos de dominio en z = f(x, y) sin conectar paredes falsas.
+
+    Retorna `(Z_safe, valid_mask, pole_clip, jump_limit, is_pole_like)`.
+    """
+    finite_mask = np.isfinite(Z_raw)
+    raw_finite = Z_raw[finite_mask]
+    if raw_finite.size == 0:
+        return np.zeros_like(Z_raw, dtype=np.float64), np.zeros(Z_raw.shape, dtype=bool), 10.0, 5.0, True
+
+    abs_fin = np.abs(raw_finite)
+    p50 = float(np.percentile(abs_fin, 50))
+    p90 = float(np.percentile(abs_fin, 90))
+    p98 = float(np.percentile(abs_fin, 98))
+    raw_max = float(np.max(abs_fin))
+    has_nonfinite = bool(np.any(~finite_mask))
+
+    is_pole_like = bool(
+        has_nonfinite
+        or raw_max > 250.0
+        or (raw_max > max(10.0, 5.0 * max(p90, 0.5)) and raw_max > 2.2 * max(p98, 1.0))
+    )
+    if z_clip_override is not None:
+        pole_clip = max(1.0, float(z_clip_override))
+    elif is_pole_like:
+        pole_clip = float(min(max(8.0, 4.5 * max(p90, 1.0)), 40.0))
+    else:
+        pole_clip = float(max(200.0, raw_max * 1.15 + 1.0))
+
+    valid_mask = finite_mask & (np.abs(Z_raw) <= pole_clip)
+
+    # Estimar salto típico entre celdas adyacentes válidas para detectar acantilados o cambios de signo en polos
+    diffs: list[np.ndarray] = []
+    dx_ok = valid_mask[:, :-1] & valid_mask[:, 1:]
+    if np.any(dx_ok):
+        diffs.append(np.abs(Z_raw[:, 1:][dx_ok] - Z_raw[:, :-1][dx_ok]))
+    dy_ok = valid_mask[:-1, :] & valid_mask[1:, :]
+    if np.any(dy_ok):
+        diffs.append(np.abs(Z_raw[1:, :][dy_ok] - Z_raw[:-1, :][dy_ok]))
+    if diffs:
+        all_d = np.concatenate(diffs)
+        med_step = max(0.08, float(np.percentile(all_d, 65)))
+        p95_step = float(np.percentile(all_d, 95))
+    else:
+        med_step = 0.2
+        p95_step = 0.5
+
+    # Umbral de salto discontinuo: estricto cuando hay polos/asíntotas, amplio en superficies suaves
+    if is_pole_like:
+        jump_limit = max(2.2, min(pole_clip * 0.9, 9.0 * med_step))
+    else:
+        jump_limit = max(6.0, 14.0 * max(med_step, p95_step))
+
+    # Detectar escalones bruscos aunque no alcancen ±∞ (p. ej. sign(x), discontinuidades de salto)
+    if not is_pole_like and diffs:
+        max_step = float(np.max(all_d))
+        if max_step > max(1.5, 16.0 * med_step) and (max_step > 3.5 * max(p95_step, 0.05)):
+            jump_limit = max(1.2, 8.0 * med_step)
+
+    # Vértices seguros y finitos para WebGL (los huecos se garantizan excluyendo sus triángulos)
+    Z_safe = np.where(valid_mask, Z_raw, 0.0)
+    Z_safe = np.clip(np.nan_to_num(Z_safe, nan=0.0, posinf=pole_clip, neginf=-pole_clip), -pole_clip, pole_clip)
+    return Z_safe, valid_mask, pole_clip, jump_limit, is_pole_like
+
+
+def _grid_triangle_indices_masked(
+    ny: int,
+    nx: int,
+    Z: np.ndarray,
+    valid_mask: np.ndarray,
+    jump_limit: float,
+    *,
+    is_pole_like: bool = False,
+) -> tuple[list[int], int]:
+    """Construye índices de triángulos omitiendo huecos de dominio y aristas que cruzan singularidades."""
+    idx: list[int] = []
+    masked = 0
+    sign_jump_limit = max(1.6, jump_limit * 0.65) if is_pole_like else jump_limit
+
+    def _edge_ok(za: float, zb: float) -> bool:
+        dz = abs(za - zb)
+        if dz > jump_limit:
+            return False
+        if is_pole_like and (za * zb < 0.0) and dz > sign_jump_limit:
+            return False
+        return True
+
+    for j in range(ny - 1):
+        row = j * nx
+        nxt = (j + 1) * nx
+        for i in range(nx - 1):
+            a = row + i
+            b = row + i + 1
+            c = nxt + i
+            d = nxt + i + 1
+            va = bool(valid_mask[j, i])
+            vb = bool(valid_mask[j, i + 1])
+            vc = bool(valid_mask[j + 1, i])
+            vd = bool(valid_mask[j + 1, i + 1])
+            za = float(Z[j, i])
+            zb = float(Z[j, i + 1])
+            zc = float(Z[j + 1, i])
+            zd = float(Z[j + 1, i + 1])
+
+            # Triángulo 1: (a, c, b)
+            if va and vc and vb and _edge_ok(za, zc) and _edge_ok(za, zb) and _edge_ok(zc, zb):
+                idx.extend([a, c, b])
+            else:
+                masked += 1
+            # Triángulo 2: (b, c, d)
+            if vb and vc and vd and _edge_ok(zb, zc) and _edge_ok(zb, zd) and _edge_ok(zc, zd):
+                idx.extend([b, c, d])
+            else:
+                masked += 1
+    return idx, masked
+
+
+def _grid_triangle_indices_masked_3d(
+    nv: int,
+    nu: int,
+    X: np.ndarray,
+    Y: np.ndarray,
+    Z: np.ndarray,
+    valid_mask: np.ndarray,
+) -> tuple[list[int], int]:
+    """Omite triángulos que tocan valores no finitos o saltos espaciales extremos en superficies paramétricas."""
+    pts = np.stack([X, Y, Z], axis=-1)
+    du_ok = valid_mask[:, :-1] & valid_mask[:, 1:]
+    dv_ok = valid_mask[:-1, :] & valid_mask[1:, :]
+    lens: list[np.ndarray] = []
+    if np.any(du_ok):
+        lens.append(np.linalg.norm(pts[:, 1:, :][du_ok] - pts[:, :-1, :][du_ok], axis=-1))
+    if np.any(dv_ok):
+        lens.append(np.linalg.norm(pts[1:, :, :][dv_ok] - pts[:-1, :, :][dv_ok], axis=-1))
+    if lens:
+        all_l = np.concatenate(lens)
+        p95_l = float(np.percentile(all_l, 95))
+        med_l = max(1e-3, float(np.median(all_l)))
+        jump_3d = max(4.5, 16.0 * max(med_l, p95_l))
+    else:
+        jump_3d = 1e6
+
+    idx: list[int] = []
+    masked = 0
+    for j in range(nv - 1):
+        row = j * nu
+        nxt = (j + 1) * nu
+        for i in range(nu - 1):
+            a, b, c, d = row + i, row + i + 1, nxt + i, nxt + i + 1
+            va, vb = bool(valid_mask[j, i]), bool(valid_mask[j, i + 1])
+            vc, vd = bool(valid_mask[j + 1, i]), bool(valid_mask[j + 1, i + 1])
+            pa, pb = pts[j, i], pts[j, i + 1]
+            pc, pd = pts[j + 1, i], pts[j + 1, i + 1]
+            if (
+                va and vc and vb
+                and float(np.linalg.norm(pa - pc)) <= jump_3d
+                and float(np.linalg.norm(pa - pb)) <= jump_3d
+                and float(np.linalg.norm(pc - pb)) <= jump_3d
+            ):
+                idx.extend([a, c, b])
+            else:
+                masked += 1
+            if (
+                vb and vc and vd
+                and float(np.linalg.norm(pb - pc)) <= jump_3d
+                and float(np.linalg.norm(pb - pd)) <= jump_3d
+                and float(np.linalg.norm(pc - pd)) <= jump_3d
+            ):
+                idx.extend([b, c, d])
+            else:
+                masked += 1
+    return idx, masked
 
 
 def _compute_grid_normals(X: np.ndarray, Y: np.ndarray, Z: np.ndarray) -> np.ndarray:
@@ -435,45 +680,122 @@ def _build_explicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
     xmin, xmax = float(dom_x[0]), float(dom_x[1])
     ymin, ymax = float(dom_y[0]), float(dom_y[1])
     default_n = 30 if resolution == "preview" else (72 if resolution == "high" else 52)
-    nx = max(12, min(96, int(obj.get("nx") or default_n)))
-    ny = max(12, min(96, int(obj.get("ny") or default_n)))
 
     param_names = list(params.keys())
     allowed = {"x", "y", "r", "t", *param_names}
-    fn = compile_safe_numpy_expr(expr, allowed)
-
-    xs = np.linspace(xmin, xmax, nx)
-    ys = np.linspace(ymin, ymax, ny)
-    X, Y = np.meshgrid(xs, ys)
-    R = np.hypot(X, Y)
+    fn_raw = compile_safe_numpy_expr(expr, allowed, preserve_nonfinite=True)
+    fn_safe = compile_safe_numpy_expr(expr, allowed, preserve_nonfinite=False)
 
     t_range = obj.get("t_range")
     has_t = bool(re.search(r"\bt\b", normalize_math_expr(expr))) or bool(t_range)
     t0 = float(t_range[0]) if isinstance(t_range, (list, tuple)) and len(t_range) >= 2 else 0.0
     t1 = float(t_range[1]) if isinstance(t_range, (list, tuple)) and len(t_range) >= 2 else (6.2832 if has_t else 0.0)
 
-    def eval_at(t_val: float) -> np.ndarray:
-        Z = fn(x=X, y=Y, r=R, t=t_val, **params)
+    # Muestreo adaptativo al detalle (curvatura / oscilación / singularidades)
+    adaptive_info: dict[str, Any] = {
+        "refined": False,
+        "base_grid": [default_n, default_n],
+        "grid": [default_n, default_n],
+        "reason": "explicit_grid" if (obj.get("nx") or obj.get("ny")) else "standard",
+    }
+    if obj.get("nx") or obj.get("ny"):
+        nx = max(12, min(96, int(obj.get("nx") or default_n)))
+        ny = max(12, min(96, int(obj.get("ny") or default_n)))
+        adaptive_info["grid"] = [ny, nx]
+    elif resolution == "preview":
+        nx = ny = default_n
+        adaptive_info["reason"] = "preview"
+    else:
+        p_n = 24
+        pxs = np.linspace(xmin, xmax, p_n)
+        pys = np.linspace(ymin, ymax, p_n)
+        PX, PY = np.meshgrid(pxs, pys)
+        PZ_raw = fn_raw(x=PX, y=PY, r=np.hypot(PX, PY), t=t0, **params)
+        if PZ_raw.shape != PX.shape:
+            PZ_raw = np.broadcast_to(PZ_raw, PX.shape).copy()
+        PZ_safe, p_valid, _pclip, p_jump, p_pole = _analyze_explicit_discontinuities(
+            PZ_raw, z_clip_override=obj.get("z_clip")
+        )
+        _pidx, p_masked = _grid_triangle_indices_masked(
+            p_n, p_n, PZ_safe, p_valid, p_jump, is_pole_like=p_pole
+        )
+        # Medir curvatura / oscilación relativa sobre la zona válida
+        high_detail = False
+        if np.any(p_valid):
+            pv = PZ_safe[p_valid]
+            z_span_p = max(1e-6, float(np.max(pv) - np.min(pv)))
+            d2x = np.abs(np.diff(PZ_safe, n=2, axis=1))
+            d2y = np.abs(np.diff(PZ_safe, n=2, axis=0))
+            m2x = p_valid[:, :-2] & p_valid[:, 1:-1] & p_valid[:, 2:]
+            m2y = p_valid[:-2, :] & p_valid[1:-1, :] & p_valid[2:, :]
+            curv_vals: list[np.ndarray] = []
+            if np.any(m2x):
+                curv_vals.append(d2x[m2x])
+            if np.any(m2y):
+                curv_vals.append(d2y[m2y])
+            curv_ratio = float(np.percentile(np.concatenate(curv_vals), 90)) / z_span_p if curv_vals else 0.0
+            # Cambios de signo en primera derivada (alta frecuencia espacial)
+            dx1 = np.diff(PZ_safe, axis=1)
+            dy1 = np.diff(PZ_safe, axis=0)
+            osc_x = int(np.sum((dx1[:, :-1] * dx1[:, 1:]) < 0)) / max(1, p_n)
+            osc_y = int(np.sum((dy1[:-1, :] * dy1[1:, :]) < 0)) / max(1, p_n)
+            if curv_ratio > 0.045 or max(osc_x, osc_y) >= 3.5:
+                high_detail = True
+
+        if p_masked > 0 or p_pole:
+            nx = ny = 88 if resolution == "high" else 80
+            adaptive_info.update({"refined": True, "grid": [ny, nx], "reason": "discontinuity_refinement"})
+        elif high_detail:
+            nx = ny = 84 if resolution == "high" else 72
+            adaptive_info.update({"refined": True, "grid": [ny, nx], "reason": "curvature_refinement"})
+        else:
+            nx = ny = default_n
+            adaptive_info["grid"] = [ny, nx]
+
+    xs = np.linspace(xmin, xmax, nx)
+    ys = np.linspace(ymin, ymax, ny)
+    X, Y = np.meshgrid(xs, ys)
+    R = np.hypot(X, Y)
+
+    def eval_raw_at(t_val: float) -> np.ndarray:
+        Z = fn_raw(x=X, y=Y, r=R, t=t_val, **params)
         if Z.shape != X.shape:
             Z = np.broadcast_to(Z, X.shape).copy()
-        return np.clip(Z, -25.0, 25.0)
+        return Z.astype(np.float64, copy=False)
 
-    Z0 = eval_at(t0)
-    # En Three.js el eje vertical es Y: mapeamos matemático (x, y, z) -> Three.js (x, z, y)
-    # Normalizamos suavemente la escala visual preservando unidades reales en metadatos
+    Z0_raw = eval_raw_at(t0)
+    Z0, valid_mask, pole_clip, jump_limit, is_pole_like = _analyze_explicit_discontinuities(
+        Z0_raw, z_clip_override=obj.get("z_clip")
+    )
+    if not np.any(valid_mask):
+        raise ValueError(f"La expresión z = {expr} no tiene valores reales finitos en [{xmin}, {xmax}] × [{ymin}, {ymax}].")
+
+    # Conservar coordenadas físicas reales 1:1:1 salvo exageración explícitamente solicitada
     span_xy = max(abs(xmax - xmin), abs(ymax - ymin), 1e-4)
-    vis_scale = 6.2 / span_xy
-    cx = 0.5 * (xmin + xmax)
-    cy = 0.5 * (ymin + ymax)
+    vis_scale = float(obj.get("coord_scale") or 1.0)
+    z_scale = float(obj.get("z_exaggeration") or obj.get("z_scale") or vis_scale)
+    cx = 0.0
+    cy = 0.0
+    scale_exaggerated = bool(abs(vis_scale - 1.0) > 1e-6 or abs(z_scale - 1.0) > 1e-6)
 
+    # En Three.js el eje vertical es Y: mapeamos matemático (x, y, z) -> Three.js (x, z, y)
     vx = (X - cx) * vis_scale
     vz = (Y - cy) * vis_scale
-    vy = Z0 * min(vis_scale, 1.35)
+    vy = Z0 * z_scale
 
     normals = _compute_grid_normals(vx, vy, vz)
     verts = np.stack([vx, vy, vz], axis=-1).reshape(-1)
-    indices = _grid_triangle_indices(ny, nx)
-    colors = _colormap_scientific(Z0, obj.get("palette", "seraph_cyan_gold"))
+    indices, masked_triangles = _grid_triangle_indices_masked(
+        ny, nx, Z0, valid_mask, jump_limit, is_pole_like=is_pole_like
+    )
+    if not indices:
+        raise ValueError(f"La superficie z = {expr} no produjo triángulos continuos válidos en el dominio dado.")
+    colors = _colormap_scientific(Z0, obj.get("palette", "seraph_cyan_gold"), valid_mask=valid_mask)
+    valid_Z = Z0[valid_mask]
+    z_min_v = float(np.min(valid_Z))
+    z_max_v = float(np.max(valid_Z))
+    z_mean_v = float(np.mean(valid_Z))
+    discont_count = int(np.sum(~valid_mask)) + (1 if masked_triangles > 0 and int(np.sum(~valid_mask)) == 0 else 0)
 
     # Frames temporales opcionales para animación continua interpolada en Three.js (sin re-invocar Python cada frame)
     frames: list[dict[str, Any]] = []
@@ -481,13 +803,25 @@ def _build_explicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
         n_frames = 14 if resolution == "preview" else 24
         for fi in range(n_frames):
             tf = t0 + (t1 - t0) * (fi / max(1, n_frames - 1))
-            Zf = eval_at(tf)
-            vy_f = Zf * min(vis_scale, 1.35)
+            Zf_raw = eval_raw_at(tf)
+            Zf_safe = np.where(np.isfinite(Zf_raw) & (np.abs(Zf_raw) <= pole_clip), Zf_raw, 0.0)
+            Zf_safe = np.clip(np.nan_to_num(Zf_safe, nan=0.0, posinf=pole_clip, neginf=-pole_clip), -pole_clip, pole_clip)
+            vy_f = Zf_safe * z_scale
             frames.append({
                 "t": round(tf, 4),
                 "y": np.round(vy_f.ravel(), 4).tolist(),
-                "colors": _colormap_scientific(Zf, obj.get("palette", "seraph_cyan_gold")),
+                "colors": _colormap_scientific(Zf_safe, obj.get("palette", "seraph_cyan_gold"), valid_mask=valid_mask),
             })
+
+    surf_mat = _merge_material_spec(
+        {
+            "roughness": 0.36,
+            "metalness": 0.18,
+            "wireframe_overlay": True,
+            "double_sided": True,
+        },
+        obj,
+    )
 
     geoms: list[dict[str, Any]] = [
         {
@@ -498,15 +832,10 @@ def _build_explicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
             "indices": indices,
             "normals": np.round(normals.reshape(-1), 4).tolist(),
             "colors": colors,
-            "scalar_range": [round(float(np.min(Z0)), 4), round(float(np.max(Z0)), 4)],
+            "scalar_range": [round(z_min_v, 4), round(z_max_v, 4)],
             "scalar_label": str(obj.get("scalar_label") or "z"),
             "scalar_unit": str(obj.get("scalar_unit") or "u"),
-            "material": {
-                "roughness": 0.36,
-                "metalness": 0.18,
-                "wireframe_overlay": True,
-                "double_sided": True,
-            },
+            "material": surf_mat,
             "frames": frames,
             "grid_shape": [ny, nx],
             "metadata": {
@@ -514,22 +843,28 @@ def _build_explicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
                 "domain_x": [xmin, xmax],
                 "domain_y": [ymin, ymax],
                 "vis_scale": round(vis_scale, 4),
+                "z_scale": round(z_scale, 4),
+                "scale_exaggerated": scale_exaggerated,
+                "masked_triangles": masked_triangles,
+                "pole_clip": round(pole_clip, 4) if is_pole_like else None,
                 "has_time": has_t,
             },
         }
     ]
 
-    # Campo gradiente vectorial opcional (∂z/∂x, ∂z/∂y) sobre la superficie
+    # Campo gradiente vectorial opcional (∂z/∂x, ∂z/∂y) sobre la superficie (excluyendo polos/huecos)
     if obj.get("show_gradient"):
         dz_dy, dz_dx = np.gradient(Z0, ys, xs)
         step = max(3, nx // 10)
         arrows: list[dict[str, Any]] = []
         for j in range(2, ny - 2, step):
             for i in range(2, nx - 2, step):
+                if not (valid_mask[j, i] and valid_mask[j - 1, i] and valid_mask[j + 1, i] and valid_mask[j, i - 1] and valid_mask[j, i + 1]):
+                    continue
                 gx = float(dz_dx[j, i])
                 gy = float(dz_dy[j, i])
                 mag = math.hypot(gx, gy)
-                if mag < 1e-4:
+                if not math.isfinite(mag) or mag < 1e-4 or mag > jump_limit * 20.0:
                     continue
                 scale_v = min(0.65, 0.22 + 0.12 * math.log1p(mag)) / mag
                 arrows.append({
@@ -546,38 +881,64 @@ def _build_explicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
             "metadata": {"type": "gradient_field", "count": len(arrows)},
         })
 
-    # Curva de sección transversal opcional (x = c o y = c)
+    # Curva de sección transversal opcional (x = c o y = c), cortando en discontinuidades reales
     cs = obj.get("cross_section")
     if isinstance(cs, dict) and cs.get("enabled"):
         axis = str(cs.get("axis") or "y").lower()
         val = float(cs.get("value") or 0.0)
-        pts_line: list[float] = []
         if axis == "x":
             val_c = max(xmin, min(xmax, val))
-            ys_s = np.linspace(ymin, ymax, 96)
+            ys_s = np.linspace(ymin, ymax, 128)
             xs_s = np.full_like(ys_s, val_c)
-            zs_s = np.clip(fn(x=xs_s, y=ys_s, r=np.hypot(xs_s, ys_s), t=t0, **params), -25.0, 25.0)
-            for xi, yi, zi in zip(xs_s, ys_s, zs_s):
-                pts_line.extend([round(float((xi - cx) * vis_scale), 4), round(float(zi * min(vis_scale, 1.35)) + 0.03, 4), round(float((yi - cy) * vis_scale), 4)])
         else:
             val_c = max(ymin, min(ymax, val))
-            xs_s = np.linspace(xmin, xmax, 96)
+            xs_s = np.linspace(xmin, xmax, 128)
             ys_s = np.full_like(xs_s, val_c)
-            zs_s = np.clip(fn(x=xs_s, y=ys_s, r=np.hypot(xs_s, ys_s), t=t0, **params), -25.0, 25.0)
-            for xi, yi, zi in zip(xs_s, ys_s, zs_s):
-                pts_line.extend([round(float((xi - cx) * vis_scale), 4), round(float(zi * min(vis_scale, 1.35)) + 0.03, 4), round(float((yi - cy) * vis_scale), 4)])
-        geoms.append({
-            "id": f"{obj.get('id') or 'surface_0'}_section",
-            "kind": "line",
-            "name": f"Sección transversal ({axis} = {val:.2f})",
-            "vertices": pts_line,
-            "color": "#fbbf24",
-            "line_width": 3,
-            "metadata": {"axis": axis, "value": val},
-        })
+        zs_raw = fn_raw(x=xs_s, y=ys_s, r=np.hypot(xs_s, ys_s), t=t0, **params)
+        if zs_raw.shape != xs_s.shape:
+            zs_raw = np.broadcast_to(zs_raw, xs_s.shape).copy()
+        valid_s = np.isfinite(zs_raw) & (np.abs(zs_raw) <= pole_clip)
+        has_gap = bool(np.any(~valid_s))
+        if not has_gap and len(zs_raw) > 1:
+            dz_s = np.abs(np.diff(zs_raw))
+            has_gap = bool(np.any(dz_s > jump_limit))
+        if has_gap:
+            segs_cs: list[float] = []
+            for k in range(len(xs_s) - 1):
+                if not (valid_s[k] and valid_s[k + 1]):
+                    continue
+                za, zb = float(zs_raw[k]), float(zs_raw[k + 1])
+                if abs(za - zb) > jump_limit or (is_pole_like and za * zb < 0.0 and abs(za - zb) > jump_limit * 0.65):
+                    continue
+                segs_cs.extend([
+                    round(float((xs_s[k] - cx) * vis_scale), 4), round(float(za * z_scale) + 0.03, 4), round(float((ys_s[k] - cy) * vis_scale), 4),
+                    round(float((xs_s[k + 1] - cx) * vis_scale), 4), round(float(zb * z_scale) + 0.03, 4), round(float((ys_s[k + 1] - cy) * vis_scale), 4),
+                ])
+            geoms.append({
+                "id": f"{obj.get('id') or 'surface_0'}_section",
+                "kind": "line_segments",
+                "name": f"Sección transversal ({axis} = {val:.2f})",
+                "vertices": segs_cs,
+                "color": "#fbbf24",
+                "line_width": 3,
+                "metadata": {"axis": axis, "value": val, "discontinuous": True},
+            })
+        else:
+            pts_line: list[float] = []
+            for xi, yi, zi in zip(xs_s, ys_s, zs_raw):
+                pts_line.extend([round(float((xi - cx) * vis_scale), 4), round(float(zi * z_scale) + 0.03, 4), round(float((yi - cy) * vis_scale), 4)])
+            geoms.append({
+                "id": f"{obj.get('id') or 'surface_0'}_section",
+                "kind": "line",
+                "name": f"Sección transversal ({axis} = {val:.2f})",
+                "vertices": pts_line,
+                "color": "#fbbf24",
+                "line_width": 3,
+                "metadata": {"axis": axis, "value": val},
+            })
 
     sym = sympy_metadata_for_explicit(expr, param_names)
-    z_scale = min(vis_scale, 1.35)
+    fn = fn_safe
 
     def _eval_point_calculus(px: float, py: float) -> dict[str, Any]:
         """Evalúa exactamente f, ∇f y Hessiano en (px, py) vía SymPy con respaldo numérico."""
@@ -729,9 +1090,12 @@ def _build_explicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
                 "metadata": {"type": "tangent_plane", **tangent_plane_diag},
             })
 
-    # Curvas de nivel opcionales (z = c)
+    # Curvas de nivel opcionales (z = c) respetando huecos de discontinuidad
     if obj.get("show_level_curves"):
-        lv_surface = _extract_level_curves_2d(xs, ys, Z0, cx=cx, cy=cy, vis_scale=vis_scale, z_scale=z_scale, n_levels=7)
+        lv_surface = _extract_level_curves_2d(
+            xs, ys, Z0, cx=cx, cy=cy, vis_scale=vis_scale, z_scale=z_scale, n_levels=7,
+            valid_mask=valid_mask, jump_limit=jump_limit,
+        )
         if lv_surface:
             geoms.append({
                 "id": f"{obj.get('id') or 'surface_0'}_level_curves",
@@ -745,12 +1109,20 @@ def _build_explicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
     # Sección transversal horizontal z = c adicional
     if isinstance(cs, dict) and cs.get("enabled") and str(cs.get("axis") or "").lower() == "z":
         z_cut = float(cs.get("value") or 0.0)
-        segs_z = _extract_level_curves_2d(xs, ys, Z0, cx=cx, cy=cy, vis_scale=vis_scale, z_scale=z_scale, n_levels=1)
-        # Re-extraer específicamente al nivel z_cut
+        segs_z = _extract_level_curves_2d(
+            xs, ys, Z0, cx=cx, cy=cy, vis_scale=vis_scale, z_scale=z_scale, n_levels=1,
+            valid_mask=valid_mask, jump_limit=jump_limit,
+        )
+        # Re-extraer específicamente al nivel z_cut omitiendo celdas discontinuas
         segs_exact: list[float] = []
         for j in range(ny - 1):
             for i in range(nx - 1):
-                vals = [float(Z0[j, i] - z_cut), float(Z0[j, i + 1] - z_cut), float(Z0[j + 1, i + 1] - z_cut), float(Z0[j + 1, i] - z_cut)]
+                if not (valid_mask[j, i] and valid_mask[j, i + 1] and valid_mask[j + 1, i + 1] and valid_mask[j + 1, i]):
+                    continue
+                zs_c = [float(Z0[j, i]), float(Z0[j, i + 1]), float(Z0[j + 1, i + 1]), float(Z0[j + 1, i])]
+                if (max(zs_c) - min(zs_c)) > jump_limit:
+                    continue
+                vals = [zv - z_cut for zv in zs_c]
                 if all(v > 0 for v in vals) or all(v < 0 for v in vals):
                     continue
                 x0c, x1c, y0c, y1c = float(xs[i]), float(xs[i + 1]), float(ys[j]), float(ys[j + 1])
@@ -783,16 +1155,22 @@ def _build_explicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
 
     diag = {
         "kind": "explicit_surface",
-        "z_min": round(float(np.min(Z0)), 5),
-        "z_max": round(float(np.max(Z0)), 5),
-        "z_mean": round(float(np.mean(Z0)), 5),
+        "z_min": round(z_min_v, 5),
+        "z_max": round(z_max_v, 5),
+        "z_mean": round(z_mean_v, 5),
         "vis_scale": round(vis_scale, 6),
         "z_scale": round(z_scale, 6),
+        "scale_factors": [round(vis_scale, 6), round(vis_scale, 6), round(z_scale, 6)],
+        "scale_exaggerated": scale_exaggerated,
         "cx": round(cx, 6),
         "cy": round(cy, 6),
         "vertex_count": int(nx * ny),
-        "triangle_count": int(2 * (nx - 1) * (ny - 1)),
-        "finite_ok": bool(np.all(np.isfinite(Z0))),
+        "triangle_count": int(len(indices) // 3),
+        "masked_triangles": int(masked_triangles),
+        "discontinuities_detected": int(discont_count),
+        "pole_clip": round(pole_clip, 4) if is_pole_like else None,
+        "adaptive_sampling": adaptive_info,
+        "finite_ok": bool(np.all(np.isfinite(verts))),
         "has_time_animation": has_t,
         "sympy_latex": sym["latex"],
         "partial_x_latex": sym.get("partial_x_latex", ""),
@@ -817,17 +1195,11 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
     u_dom = obj.get("u_range") or [0.0, 2.0 * math.pi]
     v_dom = obj.get("v_range") or [0.0, 2.0 * math.pi]
     default_n = 28 if resolution == "preview" else (64 if resolution == "high" else 48)
-    nu = max(12, min(96, int(obj.get("nu") or default_n)))
-    nv = max(12, min(96, int(obj.get("nv") or default_n)))
 
     allowed = {"u", "v", "t", *params.keys()}
-    fx = compile_safe_numpy_expr(x_expr, allowed)
-    fy = compile_safe_numpy_expr(y_expr, allowed)
-    fz = compile_safe_numpy_expr(z_expr, allowed)
-
-    us = np.linspace(float(u_dom[0]), float(u_dom[1]), nu)
-    vs = np.linspace(float(v_dom[0]), float(v_dom[1]), nv)
-    U, V = np.meshgrid(us, vs)
+    fx = compile_safe_numpy_expr(x_expr, allowed, preserve_nonfinite=True)
+    fy = compile_safe_numpy_expr(y_expr, allowed, preserve_nonfinite=True)
+    fz = compile_safe_numpy_expr(z_expr, allowed, preserve_nonfinite=True)
 
     t_range = obj.get("t_range")
     has_t = bool(
@@ -839,18 +1211,92 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
     t0 = float(t_range[0]) if isinstance(t_range, (list, tuple)) and len(t_range) >= 2 else 0.0
     t1 = float(t_range[1]) if isinstance(t_range, (list, tuple)) and len(t_range) >= 2 else (6.2832 if has_t else 0.0)
 
+    # Muestreo adaptativo según curvatura, rango paramétrico y discontinuidades
+    adaptive_info: dict[str, Any] = {
+        "refined": False,
+        "base_grid": [default_n, default_n],
+        "grid": [default_n, default_n],
+        "reason": "explicit_grid" if (obj.get("nu") or obj.get("nv")) else "standard",
+    }
+    if obj.get("nu") or obj.get("nv"):
+        nu = max(12, min(96, int(obj.get("nu") or default_n)))
+        nv = max(12, min(96, int(obj.get("nv") or default_n)))
+        adaptive_info["grid"] = [nv, nu]
+    elif resolution == "preview":
+        nu = nv = default_n
+        adaptive_info["reason"] = "preview"
+    else:
+        pn = 20
+        pus = np.linspace(float(u_dom[0]), float(u_dom[1]), pn)
+        pvs = np.linspace(float(v_dom[0]), float(v_dom[1]), pn)
+        PU, PV = np.meshgrid(pus, pvs)
+        PX = np.broadcast_to(fx(u=PU, v=PV, t=t0, **params), PU.shape).astype(np.float64)
+        PY = np.broadcast_to(fy(u=PU, v=PV, t=t0, **params), PU.shape).astype(np.float64)
+        PZ = np.broadcast_to(fz(u=PU, v=PV, t=t0, **params), PU.shape).astype(np.float64)
+        p_valid = np.isfinite(PX) & np.isfinite(PY) & np.isfinite(PZ)
+        p_has_disc = bool(np.any(~p_valid))
+        u_span_abs = abs(float(u_dom[1]) - float(u_dom[0]))
+        v_span_abs = abs(float(v_dom[1]) - float(v_dom[0]))
+        high_turn = False
+        if not p_has_disc:
+            p_nrm = _compute_grid_normals(PX, PZ, PY)
+            dots_u = np.sum(p_nrm[:, :-1, :] * p_nrm[:, 1:, :], axis=-1)
+            dots_v = np.sum(p_nrm[:-1, :, :] * p_nrm[1:, :, :], axis=-1)
+            turn_p90 = float(np.percentile(1.0 - np.clip(np.concatenate([dots_u.ravel(), dots_v.ravel()]), -1.0, 1.0), 90))
+            if turn_p90 > 0.12 or max(u_span_abs, v_span_abs) > 4.1 * math.pi:
+                high_turn = True
+        if p_has_disc:
+            nu = nv = 76 if resolution == "high" else 68
+            adaptive_info.update({"refined": True, "grid": [nv, nu], "reason": "discontinuity_refinement"})
+        elif high_turn:
+            nu = nv = 72 if resolution == "high" else 64
+            adaptive_info.update({"refined": True, "grid": [nv, nu], "reason": "curvature_refinement"})
+        else:
+            nu = nv = default_n
+            adaptive_info["grid"] = [nv, nu]
+
+    us = np.linspace(float(u_dom[0]), float(u_dom[1]), nu)
+    vs = np.linspace(float(v_dom[0]), float(v_dom[1]), nv)
+    U, V = np.meshgrid(us, vs)
+
     def eval_param_t(tv: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         Xe = np.broadcast_to(fx(u=U, v=V, t=tv, **params), U.shape).astype(np.float64)
         Ye = np.broadcast_to(fy(u=U, v=V, t=tv, **params), U.shape).astype(np.float64)
         Ze = np.broadcast_to(fz(u=U, v=V, t=tv, **params), U.shape).astype(np.float64)
         return Xe, Ye, Ze
 
-    X, Y, Z = eval_param_t(t0)
+    X_raw, Y_raw, Z_raw = eval_param_t(t0)
+    valid_mask = np.isfinite(X_raw) & np.isfinite(Y_raw) & np.isfinite(Z_raw)
+    # Descartar polos extremos en coordenadas paramétricas si los hay
+    if np.any(valid_mask):
+        r_raw = np.sqrt(
+            np.where(valid_mask, X_raw * X_raw + Y_raw * Y_raw + Z_raw * Z_raw, 0.0)
+        )
+        r_vals = r_raw[valid_mask]
+        p90_r = float(np.percentile(r_vals, 90))
+        p98_r = float(np.percentile(r_vals, 98))
+        rmax = float(np.max(r_vals))
+        if rmax > max(50.0, 6.0 * max(p90_r, 1.0)) and rmax > 2.5 * max(p98_r, 1.0):
+            r_clip = min(max(12.0, 4.5 * max(p90_r, 1.0)), 80.0)
+            valid_mask = valid_mask & (r_raw <= r_clip)
+    if not np.any(valid_mask):
+        raise ValueError("La superficie paramétrica no produjo puntos finitos válidos en el dominio especificado.")
 
-    # Preservar escala unitaria exacta hasta radio 3.6 para inspección geométrica directa
-    max_abs = float(max(np.max(np.abs(X)), np.max(np.abs(Y)), np.max(np.abs(Z)), 1e-4))
-    vis_scale = min(1.0, 3.2 / max_abs) if max_abs > 3.6 else (2.4 / max_abs if max_abs < 0.7 else 1.0)
-    vx, vy, vz = X * vis_scale, Z * vis_scale, Y * vis_scale
+    X = np.where(valid_mask, X_raw, 0.0)
+    Y = np.where(valid_mask, Y_raw, 0.0)
+    Z = np.where(valid_mask, Z_raw, 0.0)
+
+    # Conservar coordenadas físicas 1:1:1 salvo escala explícitamente declarada
+    vis_scale = float(obj.get("coord_scale") or 1.0)
+    axis_scale = obj.get("axis_scale")
+    if isinstance(axis_scale, (list, tuple)) and len(axis_scale) >= 3:
+        sx, sy_m, sz_m = float(axis_scale[0]), float(axis_scale[1]), float(axis_scale[2])
+    else:
+        sx = sy_m = sz_m = vis_scale
+    scale_exaggerated = bool(
+        abs(sx - 1.0) > 1e-6 or abs(sy_m - 1.0) > 1e-6 or abs(sz_m - 1.0) > 1e-6
+    )
+    vx, vy, vz = X * sx, Z * sz_m, Y * sy_m
 
     # Geometría diferencial real: vectores tangentes r_u, r_v, normales N, área y curvaturas (H, K)
     du_step = (float(u_dom[1]) - float(u_dom[0])) / max(1, nu - 1)
@@ -859,7 +1305,7 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
     r_v_grid, r_u_grid = np.gradient(pts_math, dv_step, du_step, axis=(0, 1))
     cross_uv = np.cross(r_u_grid, r_v_grid)
     dA = np.linalg.norm(cross_uv, axis=-1)
-    surface_area = float(np.sum(dA) * du_step * dv_step)
+    surface_area = float(np.sum(np.where(valid_mask, dA, 0.0)) * du_step * dv_step)
     N_math = np.where(dA[..., None] > 1e-9, cross_uv / np.maximum(dA[..., None], 1e-9), np.array([0.0, 0.0, 1.0]))
 
     # Primera y segunda formas fundamentales para curvatura media y gaussiana en zona interior regular
@@ -880,7 +1326,7 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
 
     # Muestra verificada de marco tangente/normal en el punto regular central (o indicado)
     cj, ci = nv // 2, nu // 2
-    if dA[cj, ci] < 1e-6:
+    if dA[cj, ci] < 1e-6 or not valid_mask[cj, ci]:
         cj, ci = max(1, nv // 3), max(1, nu // 3)
     ru_s = r_u_grid[cj, ci]
     rv_s = r_v_grid[cj, ci]
@@ -898,9 +1344,18 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
 
     normals = _compute_grid_normals(vx, vy, vz)
     verts = np.stack([vx, vy, vz], axis=-1).reshape(-1)
-    indices = _grid_triangle_indices(nv, nu)
+    indices, masked_triangles = _grid_triangle_indices_masked_3d(nv, nu, vx, vy, vz, valid_mask)
+    if not indices:
+        indices = _grid_triangle_indices(nv, nu)
+        masked_triangles = 0
     mag = np.sqrt(X * X + Y * Y + Z * Z)
-    colors = _colormap_scientific(Z if float(np.ptp(Z)) > 1e-5 else mag, obj.get("palette", "seraph_cyan_gold"))
+    Z_valid = Z[valid_mask]
+    colors = _colormap_scientific(
+        Z if float(np.ptp(Z_valid)) > 1e-5 else mag,
+        obj.get("palette", "seraph_cyan_gold"),
+        valid_mask=valid_mask,
+    )
+    discont_count = int(np.sum(~valid_mask)) + (1 if masked_triangles > 0 and int(np.sum(~valid_mask)) == 0 else 0)
 
     frames: list[dict[str, Any]] = []
     if has_t and t1 > t0:
@@ -908,14 +1363,21 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
         for fi in range(n_frames):
             tf = t0 + (t1 - t0) * (fi / max(1, n_frames - 1))
             Xf, Yf, Zf = eval_param_t(tf)
-            vxf, vyf, vzf = Xf * vis_scale, Zf * vis_scale, Yf * vis_scale
+            Xf = np.nan_to_num(Xf, nan=0.0, posinf=0.0, neginf=0.0)
+            Yf = np.nan_to_num(Yf, nan=0.0, posinf=0.0, neginf=0.0)
+            Zf = np.nan_to_num(Zf, nan=0.0, posinf=0.0, neginf=0.0)
+            vxf, vyf, vzf = Xf * sx, Zf * sz_m, Yf * sy_m
             pts_f = np.stack([vxf, vyf, vzf], axis=-1).reshape(-1)
             frames.append({
                 "t": round(tf, 4),
                 "positions": np.round(pts_f, 4).tolist(),
-                "colors": _colormap_scientific(Zf if float(np.ptp(Zf)) > 1e-5 else np.sqrt(Xf * Xf + Yf * Yf + Zf * Zf), obj.get("palette", "seraph_cyan_gold")),
+                "colors": _colormap_scientific(Zf if float(np.ptp(Zf)) > 1e-5 else np.sqrt(Xf * Xf + Yf * Yf + Zf * Zf), obj.get("palette", "seraph_cyan_gold"), valid_mask=valid_mask),
             })
 
+    param_mat = _merge_material_spec(
+        {"roughness": 0.34, "metalness": 0.24, "wireframe_overlay": True, "double_sided": True},
+        obj,
+    )
     geoms: list[dict[str, Any]] = [{
         "id": str(obj.get("id") or "parametric_surface_0"),
         "kind": "mesh",
@@ -924,10 +1386,10 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
         "indices": indices,
         "normals": np.round(normals.reshape(-1), 4).tolist(),
         "colors": colors,
-        "scalar_range": [round(float(np.min(Z)), 4), round(float(np.max(Z)), 4)],
+        "scalar_range": [round(float(np.min(Z_valid)), 4), round(float(np.max(Z_valid)), 4)],
         "scalar_label": "z(u, v)",
         "scalar_unit": str(obj.get("scalar_unit") or "u"),
-        "material": {"roughness": 0.34, "metalness": 0.24, "wireframe_overlay": True, "double_sided": True},
+        "material": param_mat,
         "frames": frames,
         "metadata": {
             "x_expr": x_expr,
@@ -936,37 +1398,43 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
             "u_range": [round(float(u_dom[0]), 4), round(float(u_dom[1]), 4)],
             "v_range": [round(float(v_dom[0]), 4), round(float(v_dom[1]), 4)],
             "vis_scale": round(vis_scale, 4),
+            "scale_factors": [round(sx, 6), round(sy_m, 6), round(sz_m, 6)],
+            "scale_exaggerated": scale_exaggerated,
+            "masked_triangles": masked_triangles,
             "has_time": has_t,
         },
     }]
 
-    # Vectores tangentes y normales locales reales si se solicitan
+    # Vectores tangentes y normales locales reales si se solicitan (escalados proporcionalmente al tamaño de la superficie)
     if obj.get("show_normals"):
+        surf_span = max(1.0, float(max(np.ptp(X[valid_mask]), np.ptp(Y[valid_mask]), np.ptp(Z[valid_mask]))))
+        n_len = max(0.32, min(surf_span * 0.14, 2.5))
+        t_len = n_len * 0.75
         step_u = max(4, nu // 7)
         step_v = max(4, nv // 7)
         vec_list: list[dict[str, Any]] = []
         for j in range(2, nv - 2, step_v):
             for i in range(2, nu - 2, step_u):
-                if dA[j, i] < 1e-6:
+                if dA[j, i] < 1e-6 or not valid_mask[j, i]:
                     continue
                 orig = [round(float(vx[j, i]), 4), round(float(vy[j, i]), 4), round(float(vz[j, i]), 4)]
                 n_m = N_math[j, i]
                 # Mapear vector matemático (nx, ny, nz) -> Three.js (nx, nz, ny)
                 vec_list.append({
                     "origin": orig,
-                    "dir": [round(float(n_m[0] * 0.48), 4), round(float(n_m[2] * 0.48), 4), round(float(n_m[1] * 0.48), 4)],
+                    "dir": [round(float(n_m[0] * n_len), 4), round(float(n_m[2] * n_len), 4), round(float(n_m[1] * n_len), 4)],
                     "color": "#fbbf24",
                 })
                 ru_n = r_u_grid[j, i] / max(1e-6, float(np.linalg.norm(r_u_grid[j, i])))
                 rv_n = r_v_grid[j, i] / max(1e-6, float(np.linalg.norm(r_v_grid[j, i])))
                 vec_list.append({
                     "origin": orig,
-                    "dir": [round(float(ru_n[0] * 0.36), 4), round(float(ru_n[2] * 0.36), 4), round(float(ru_n[1] * 0.36), 4)],
+                    "dir": [round(float(ru_n[0] * t_len), 4), round(float(ru_n[2] * t_len), 4), round(float(ru_n[1] * t_len), 4)],
                     "color": "#38bdf8",
                 })
                 vec_list.append({
                     "origin": orig,
-                    "dir": [round(float(rv_n[0] * 0.36), 4), round(float(rv_n[2] * 0.36), 4), round(float(rv_n[1] * 0.36), 4)],
+                    "dir": [round(float(rv_n[0] * t_len), 4), round(float(rv_n[2] * t_len), 4), round(float(rv_n[1] * t_len), 4)],
                     "color": "#34d399",
                 })
         geoms.append({
@@ -999,17 +1467,22 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
 
     diag = {
         "kind": "parametric_surface",
-        "bbox_min": [round(float(np.min(X)), 4), round(float(np.min(Y)), 4), round(float(np.min(Z)), 4)],
-        "bbox_max": [round(float(np.max(X)), 4), round(float(np.max(Y)), 4), round(float(np.max(Z)), 4)],
+        "bbox_min": [round(float(np.min(X[valid_mask])), 4), round(float(np.min(Y[valid_mask])), 4), round(float(np.min(Z[valid_mask])), 4)],
+        "bbox_max": [round(float(np.max(X[valid_mask])), 4), round(float(np.max(Y[valid_mask])), 4), round(float(np.max(Z[valid_mask])), 4)],
         "vertex_count": int(nu * nv),
-        "triangle_count": int(2 * (nu - 1) * (nv - 1)),
+        "triangle_count": int(len(indices) // 3),
+        "masked_triangles": int(masked_triangles),
+        "discontinuities_detected": int(discont_count),
+        "adaptive_sampling": adaptive_info,
         "surface_area": round(surface_area, 4),
         "gaussian_curvature_median": round(k_median, 5),
         "mean_curvature_median": round(h_median, 5),
         "surface_frame": surface_frame,
         "has_time_animation": has_t,
         "vis_scale": round(vis_scale, 6),
-        "finite_ok": bool(np.all(np.isfinite(X)) and np.all(np.isfinite(Y)) and np.all(np.isfinite(Z))),
+        "scale_factors": [round(sx, 6), round(sy_m, 6), round(sz_m, 6)],
+        "scale_exaggerated": scale_exaggerated,
+        "finite_ok": bool(np.all(np.isfinite(verts))),
     }
     return geoms, diag
 
@@ -1023,7 +1496,7 @@ def _build_implicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
     n = max(10, min(28, int(obj.get("n") or n)))
     iso = float(obj.get("isovalue") or 0.0)
 
-    fn = compile_safe_numpy_expr(expr, {"x", "y", "z", "r", *params.keys()})
+    fn = compile_safe_numpy_expr(expr, {"x", "y", "z", "r", *params.keys()}, preserve_nonfinite=True)
     lin = np.linspace(lo, hi, n)
     X, Y, Z = np.meshgrid(lin, lin, lin, indexing="ij")
     R = np.sqrt(X * X + Y * Y + Z * Z)
@@ -1039,13 +1512,15 @@ def _build_implicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
         (0, 3, 7, 6), (0, 7, 4, 6), (0, 4, 5, 6),
     ]
     step = (hi - lo) / max(1, n - 1)
-    vis_scale = 5.2 / max(1e-4, hi - lo)
-    mid = 0.5 * (lo + hi)
+    vis_scale = float(obj.get("coord_scale") or 1.0)
+    scale_exaggerated = bool(abs(vis_scale - 1.0) > 1e-6)
+    mid = 0.0
 
     verts: list[float] = []
     normals: list[float] = []
     scalars: list[float] = []
     indices: list[int] = []
+    masked_cubes = 0
 
     def interp(p0, p1, v0, v1):
         denom = (v1 - v0)
@@ -1053,7 +1528,7 @@ def _build_implicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
         return p0 + t * (p1 - p0)
 
     def add_tri(a, b, c):
-        # Mapeo matemático (x, y, z) -> Three.js (x, z, y)
+        # Mapeo matemático (x, y, z) -> Three.js (x, z, y) en coordenadas físicas reales
         pA = np.array([(a[0] - mid) * vis_scale, (a[2] - mid) * vis_scale, (a[1] - mid) * vis_scale])
         pB = np.array([(b[0] - mid) * vis_scale, (b[2] - mid) * vis_scale, (b[1] - mid) * vis_scale])
         pC = np.array([(c[0] - mid) * vis_scale, (c[2] - mid) * vis_scale, (c[1] - mid) * vis_scale])
@@ -1073,6 +1548,9 @@ def _build_implicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
         for j in range(n - 1):
             for k in range(n - 1):
                 cvals = [float(F[i + ox, j + oy, k + oz]) for ox, oy, oz in cube_offsets]
+                if not all(math.isfinite(v) for v in cvals):
+                    masked_cubes += 1
+                    continue
                 if all(v > 0 for v in cvals) or all(v < 0 for v in cvals):
                     continue
                 cpts = [np.array([lo + (i + ox) * step, lo + (j + oy) * step, lo + (k + oz) * step]) for ox, oy, oz in cube_offsets]
@@ -1107,6 +1585,10 @@ def _build_implicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
         raise ValueError(f"La superficie implícita F(x,y,z) = {expr} no cruza el nivel {iso} en [{lo}, {hi}]³.")
 
     colors = _colormap_scientific(np.array(scalars), obj.get("palette", "seraph_cyan_gold"))
+    imp_mat = _merge_material_spec(
+        {"roughness": 0.32, "metalness": 0.22, "wireframe_overlay": False, "double_sided": True},
+        obj,
+    )
     geom = {
         "id": str(obj.get("id") or "implicit_surface_0"),
         "kind": "mesh",
@@ -1116,11 +1598,11 @@ def _build_implicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
         "normals": normals,
         "colors": colors,
         "scalar_range": [round(min(scalars), 4), round(max(scalars), 4)],
-        "scalar_label": "y",
-        "scalar_unit": "u",
-        "material": {"roughness": 0.32, "metalness": 0.22, "wireframe_overlay": False, "double_sided": True},
+        "scalar_label": "z",
+        "scalar_unit": str(obj.get("scalar_unit") or "u"),
+        "material": imp_mat,
         "frames": [],
-        "metadata": {"expr": expr, "isovalue": iso, "grid_n": n},
+        "metadata": {"expr": expr, "isovalue": iso, "grid_n": n, "vis_scale": round(vis_scale, 4), "scale_exaggerated": scale_exaggerated},
     }
     geoms: list[dict[str, Any]] = [geom]
 
@@ -1142,6 +1624,7 @@ def _build_implicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
         n_pts_all = len(verts) // 3
         stride = max(3, n_pts_all // 60)
         arrows_imp: list[dict[str, Any]] = []
+        n_scale = max(0.32, (hi - lo) * 0.08 * vis_scale)
         for idx_v in range(0, n_pts_all, stride):
             px_v, py_v, pz_v = verts[idx_v * 3], verts[idx_v * 3 + 1], verts[idx_v * 3 + 2]
             nx_v, ny_v, nz_v = normals[idx_v * 3], normals[idx_v * 3 + 1], normals[idx_v * 3 + 2]
@@ -1150,7 +1633,7 @@ def _build_implicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
                 continue
             arrows_imp.append({
                 "origin": [round(px_v, 4), round(py_v, 4), round(pz_v, 4)],
-                "dir": [round(nx_v / ln_n * 0.42, 4), round(ny_v / ln_n * 0.42, 4), round(nz_v / ln_n * 0.42, 4)],
+                "dir": [round(nx_v / ln_n * n_scale, 4), round(ny_v / ln_n * n_scale, 4), round(nz_v / ln_n * n_scale, 4)],
                 "color": "#fbbf24",
             })
         geoms.append({
@@ -1165,6 +1648,11 @@ def _build_implicit_surface_geom(obj: dict[str, Any], params: dict[str, float], 
         "kind": "implicit_surface",
         "vertex_count": len(verts) // 3,
         "triangle_count": len(indices) // 3,
+        "vis_scale": round(vis_scale, 6),
+        "scale_factors": [round(vis_scale, 6), round(vis_scale, 6), round(vis_scale, 6)],
+        "scale_exaggerated": scale_exaggerated,
+        "masked_triangles": masked_cubes,
+        "discontinuities_detected": masked_cubes,
         "gradient_latex": grad_imp_latex,
         "finite_ok": True,
     }
@@ -1184,8 +1672,10 @@ def _build_vector_field_geom(obj: dict[str, Any], params: dict[str, float], reso
     ffz = compile_safe_numpy_expr(fz_expr, allowed)
 
     lin = np.linspace(lo, hi, n)
-    vis_scale = 5.0 / max(1e-4, hi - lo)
-    mid = 0.5 * (lo + hi)
+    vis_scale = float(obj.get("coord_scale") or 1.0)
+    scale_exaggerated = bool(abs(vis_scale - 1.0) > 1e-6)
+    mid = 0.0
+    cell_step = max(0.25, (hi - lo) / max(1, n - 1))
     arrows: list[dict[str, Any]] = []
     mags: list[float] = []
     for xi in lin:
@@ -1199,7 +1689,8 @@ def _build_vector_field_geom(obj: dict[str, Any], params: dict[str, float], reso
                 if not math.isfinite(mag) or mag < 1e-6:
                     continue
                 mags.append(mag)
-                scale_a = min(0.72, 0.25 + 0.16 * math.log1p(mag)) / mag
+                max_arrow = cell_step * 0.72 * vis_scale
+                scale_a = min(max_arrow, cell_step * (0.25 + 0.16 * math.log1p(mag)) * vis_scale) / mag
                 arrows.append({
                     "origin": [round((xi - mid) * vis_scale, 4), round((zi - mid) * vis_scale, 4), round((yi - mid) * vis_scale, 4)],
                     "dir": [round(vx_m * scale_a, 4), round(vz_m * scale_a, 4), round(vy_m * scale_a, 4)],
@@ -1282,6 +1773,9 @@ def _build_vector_field_geom(obj: dict[str, Any], params: dict[str, float], reso
         "kind": "vector_field",
         "vector_count": len(arrows),
         "max_magnitude": round(max(mags), 4) if mags else 0.0,
+        "vis_scale": round(vis_scale, 6),
+        "scale_factors": [round(vis_scale, 6), round(vis_scale, 6), round(vis_scale, 6)],
+        "scale_exaggerated": scale_exaggerated,
         "divergence_latex": div_latex,
         "curl_latex": curl_latex,
         "finite_ok": True,
@@ -1293,18 +1787,128 @@ def _build_parametric_curve_geom(obj: dict[str, Any], params: dict[str, float]) 
     y_expr = str(obj.get("y_expr") or "sin(t)")
     z_expr = str(obj.get("z_expr") or "0.2*t")
     t_dom = obj.get("t_range") or [0.0, 6.0 * math.pi]
-    n = max(40, min(1200, int(obj.get("samples") or 360)))
+    t0_c, t1_c = float(t_dom[0]), float(t_dom[1])
     allowed = {"t", *params.keys()}
-    fx = compile_safe_numpy_expr(x_expr, allowed)
-    fy = compile_safe_numpy_expr(y_expr, allowed)
-    fz = compile_safe_numpy_expr(z_expr, allowed)
-    ts = np.linspace(float(t_dom[0]), float(t_dom[1]), n)
-    X = np.broadcast_to(fx(t=ts, **params), ts.shape).astype(np.float64)
-    Y = np.broadcast_to(fy(t=ts, **params), ts.shape).astype(np.float64)
-    Z = np.broadcast_to(fz(t=ts, **params), ts.shape).astype(np.float64)
-    max_abs = float(max(np.max(np.abs(X)), np.max(np.abs(Y)), np.max(np.abs(Z)), 1e-4))
-    vis_scale = 2.6 / max_abs if max_abs > 3.4 else 1.0
-    pts = np.stack([X * vis_scale, Z * vis_scale, Y * vis_scale], axis=-1).reshape(-1)
+    fx = compile_safe_numpy_expr(x_expr, allowed, preserve_nonfinite=True)
+    fy = compile_safe_numpy_expr(y_expr, allowed, preserve_nonfinite=True)
+    fz = compile_safe_numpy_expr(z_expr, allowed, preserve_nonfinite=True)
+
+    # Muestreo adaptativo según giro angular total, longitud y discontinuidades
+    base_n = 360
+    adaptive_info: dict[str, Any] = {
+        "refined": False,
+        "base_samples": base_n,
+        "samples": base_n,
+        "reason": "explicit_samples" if obj.get("samples") else "standard",
+    }
+    if obj.get("samples"):
+        n = max(40, min(1600, int(obj.get("samples"))))
+        adaptive_info["samples"] = n
+    else:
+        pts_probe_t = np.linspace(t0_c, t1_c, 120)
+        pX = np.broadcast_to(fx(t=pts_probe_t, **params), pts_probe_t.shape).astype(np.float64)
+        pY = np.broadcast_to(fy(t=pts_probe_t, **params), pts_probe_t.shape).astype(np.float64)
+        pZ = np.broadcast_to(fz(t=pts_probe_t, **params), pts_probe_t.shape).astype(np.float64)
+        p_ok = np.isfinite(pX) & np.isfinite(pY) & np.isfinite(pZ)
+        has_p_disc = bool(np.any(~p_ok))
+        total_turn = 0.0
+        if np.sum(p_ok) >= 4:
+            pP = np.stack([pX[p_ok], pY[p_ok], pZ[p_ok]], axis=-1)
+            r_p = np.linalg.norm(pP, axis=-1)
+            p90_p = float(np.percentile(r_p, 90))
+            p98_p = float(np.percentile(r_p, 98))
+            if float(np.max(r_p)) > max(30.0, 5.0 * max(p90_p, 1.0)) and float(np.max(r_p)) > 2.2 * max(p98_p, 1.0):
+                has_p_disc = True
+            dp = np.diff(pP, axis=0)
+            dn = np.linalg.norm(dp, axis=-1, keepdims=True)
+            seg_p = dn.ravel()
+            med_sp = max(1e-3, float(np.median(seg_p)))
+            if float(np.max(seg_p)) > max(4.0, 14.0 * med_sp):
+                has_p_disc = True
+            t_hat = dp / np.maximum(dn, 1e-9)
+            if len(t_hat) >= 2:
+                dots = np.clip(np.sum(t_hat[:-1] * t_hat[1:], axis=-1), -1.0, 1.0)
+                total_turn = float(np.sum(np.arccos(dots)))
+        if has_p_disc:
+            n = 720
+            adaptive_info.update({"refined": True, "samples": n, "reason": "discontinuity_refinement"})
+        elif total_turn > 7.5 * math.pi or abs(t1_c - t0_c) > 10.0 * math.pi:
+            n = min(1200, max(540, int(total_turn / (math.pi / 18.0))))
+            adaptive_info.update({"refined": True, "samples": n, "reason": "curvature_refinement"})
+        else:
+            n = base_n
+            adaptive_info["samples"] = n
+
+    ts = np.linspace(t0_c, t1_c, n)
+    X_raw = np.broadcast_to(fx(t=ts, **params), ts.shape).astype(np.float64)
+    Y_raw = np.broadcast_to(fy(t=ts, **params), ts.shape).astype(np.float64)
+    Z_raw = np.broadcast_to(fz(t=ts, **params), ts.shape).astype(np.float64)
+    valid = np.isfinite(X_raw) & np.isfinite(Y_raw) & np.isfinite(Z_raw)
+    if np.any(valid):
+        r_raw = np.sqrt(np.where(valid, X_raw * X_raw + Y_raw * Y_raw + Z_raw * Z_raw, 0.0))
+        p90 = float(np.percentile(r_raw[valid], 90))
+        p98 = float(np.percentile(r_raw[valid], 98))
+        rmax = float(np.max(r_raw[valid]))
+        if rmax > max(50.0, 6.0 * max(p90, 1.0)) and rmax > 2.5 * max(p98, 1.0):
+            r_clip = min(max(15.0, 4.5 * max(p90, 1.0)), 120.0)
+            valid = valid & (r_raw <= r_clip)
+    if not np.any(valid):
+        raise ValueError("La curva paramétrica no produjo puntos finitos válidos en el rango dado.")
+
+    # Conservar coordenadas físicas 1:1:1 salvo escala explícitamente declarada
+    vis_scale = float(obj.get("coord_scale") or 1.0)
+    scale_exaggerated = bool(abs(vis_scale - 1.0) > 1e-6)
+    vx = np.where(valid, X_raw, 0.0) * vis_scale
+    vy = np.where(valid, Z_raw, 0.0) * vis_scale
+    vz = np.where(valid, Y_raw, 0.0) * vis_scale
+
+    # Verificar saltos discontinuos entre muestras consecutivas válidas
+    pair_ok = valid[:-1] & valid[1:]
+    seg_lens = np.sqrt(np.diff(vx) ** 2 + np.diff(vy) ** 2 + np.diff(vz) ** 2)
+    valid_lens = seg_lens[pair_ok]
+    med_seg = max(1e-3, float(np.median(valid_lens))) if valid_lens.size else 1.0
+    p95_seg = float(np.percentile(valid_lens, 95)) if valid_lens.size else med_seg
+    jump_3d = max(4.0, 14.0 * max(med_seg, p95_seg))
+    is_discontinuous = bool(np.any(~valid) or (valid_lens.size > 0 and np.any(valid_lens > jump_3d)))
+
+    op_val = obj.get("opacity")
+    if op_val is None and isinstance(obj.get("material"), dict):
+        op_val = obj["material"].get("opacity")
+
+    if is_discontinuous:
+        segs: list[float] = []
+        gaps = 0
+        for k in range(n - 1):
+            if not (valid[k] and valid[k + 1]) or float(seg_lens[k]) > jump_3d:
+                gaps += 1
+                continue
+            segs.extend([
+                round(float(vx[k]), 4), round(float(vy[k]), 4), round(float(vz[k]), 4),
+                round(float(vx[k + 1]), 4), round(float(vy[k + 1]), 4), round(float(vz[k + 1]), 4),
+            ])
+        geom = {
+            "id": str(obj.get("id") or "curve_0"),
+            "kind": "line_segments",
+            "name": str(obj.get("name") or "Curva paramétrica 3D"),
+            "vertices": segs,
+            "color": str(obj.get("color") or "#38bdf8"),
+            "line_width": 2.5,
+            **({"opacity": round(max(0.02, min(1.0, float(op_val))), 4)} if op_val is not None else {}),
+            "metadata": {"x_expr": x_expr, "y_expr": y_expr, "z_expr": z_expr, "samples": n, "discontinuous": True, "gaps": gaps},
+        }
+        return [geom], {
+            "kind": "parametric_curve",
+            "samples": n,
+            "vis_scale": round(vis_scale, 6),
+            "scale_factors": [round(vis_scale, 6), round(vis_scale, 6), round(vis_scale, 6)],
+            "scale_exaggerated": scale_exaggerated,
+            "discontinuities_detected": gaps,
+            "masked_triangles": 0,
+            "adaptive_sampling": adaptive_info,
+            "finite_ok": True,
+        }
+
+    pts = np.stack([vx, vy, vz], axis=-1).reshape(-1)
     geom = {
         "id": str(obj.get("id") or "curve_0"),
         "kind": "line",
@@ -1312,9 +1916,20 @@ def _build_parametric_curve_geom(obj: dict[str, Any], params: dict[str, float]) 
         "vertices": np.round(pts, 4).tolist(),
         "color": str(obj.get("color") or "#38bdf8"),
         "line_width": 2.5,
-        "metadata": {"x_expr": x_expr, "y_expr": y_expr, "z_expr": z_expr, "samples": n},
+        **({"opacity": round(max(0.02, min(1.0, float(op_val))), 4)} if op_val is not None else {}),
+        "metadata": {"x_expr": x_expr, "y_expr": y_expr, "z_expr": z_expr, "samples": n, "vis_scale": round(vis_scale, 4)},
     }
-    return [geom], {"kind": "parametric_curve", "samples": n, "finite_ok": True}
+    return [geom], {
+        "kind": "parametric_curve",
+        "samples": n,
+        "vis_scale": round(vis_scale, 6),
+        "scale_factors": [round(vis_scale, 6), round(vis_scale, 6), round(vis_scale, 6)],
+        "scale_exaggerated": scale_exaggerated,
+        "discontinuities_detected": 0,
+        "masked_triangles": 0,
+        "adaptive_sampling": adaptive_info,
+        "finite_ok": True,
+    }
 
 
 def _build_nbody_3d_geom(obj: dict[str, Any], params: dict[str, float], resolution: str = "standard") -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -1397,10 +2012,12 @@ def _build_nbody_3d_geom(obj: dict[str, Any], params: dict[str, float], resoluti
     rel_dE = max(abs(e - E0) for e in energies) / max(1e-12, abs(E0))
     dL_norm = float(np.linalg.norm(L_end - L0))
 
-    # Escala visual para encuadre cómodo en Three.js (x, z, y)
+    # Conservar coordenadas físicas 1:1:1 en Three.js (x, z, y) salvo escala explícita
     all_pos = Y[:, : 3 * n_bodies].reshape(len(Y), n_bodies, 3)
-    max_coord = float(max(np.max(np.abs(all_pos)), 1e-4))
-    vis_scale = 2.6 / max_coord if max_coord > 0 else 1.0
+    vis_scale = float(obj.get("coord_scale") or 1.0)
+    scale_exaggerated = bool(abs(vis_scale - 1.0) > 1e-6)
+    pos_span = max(0.5, float(np.max(all_pos) - np.min(all_pos)))
+    marker_base = max(0.05, min(0.8, pos_span * 0.032))
 
     geoms: list[dict[str, Any]] = []
     body_frames: list[dict[str, Any]] = []
@@ -1434,12 +2051,12 @@ def _build_nbody_3d_geom(obj: dict[str, Any], params: dict[str, float], resoluti
                 "name": b.get("name", f"Cuerpo {i+1}"),
                 "mass": float(b.get("mass", 1.0)),
                 "color": str(b.get("color") or "#38bdf8"),
-                "radius": round(0.11 + 0.05 * math.cbrt(max(0.1, float(b.get("mass", 1.0)))), 3),
+                "radius": round(marker_base * (0.8 + 0.3 * math.cbrt(max(0.1, float(b.get("mass", 1.0))))), 3),
             }
             for i, b in enumerate(bodies)
         ],
         "frames": body_frames,
-        "metadata": {"solver": solver_used, "vis_scale": round(vis_scale, 4)},
+        "metadata": {"solver": solver_used, "vis_scale": round(vis_scale, 4), "scale_exaggerated": scale_exaggerated},
     })
 
     diag = {
@@ -1451,6 +2068,9 @@ def _build_nbody_3d_geom(obj: dict[str, Any], params: dict[str, float], resoluti
         "relative_energy_drift": float(f"{rel_dE:.3e}"),
         "angular_momentum_initial": [round(float(x), 6) for x in L0],
         "angular_momentum_drift": float(f"{dL_norm:.3e}"),
+        "vis_scale": round(vis_scale, 6),
+        "scale_factors": [round(vis_scale, 6), round(vis_scale, 6), round(vis_scale, 6)],
+        "scale_exaggerated": scale_exaggerated,
         "units": obj.get("units") or {"G": "adimensional (G=1)", "length": "u", "time": "u", "mass": "u"},
         "finite_ok": bool(np.all(np.isfinite(Y))),
     }
@@ -1463,7 +2083,8 @@ def _build_lorenz_3d_geom(obj: dict[str, Any], params: dict[str, float]) -> tupl
     beta = float(params.get("beta", 8.0 / 3.0))
     t_end = float(params.get("t_end", 30.0))
     y0 = np.array(obj.get("initial_state") or [1.0, 1.0, 1.0], dtype=np.float64)
-    t_eval = np.linspace(0.0, t_end, 1200)
+    n_samples = max(600, min(2400, int(obj.get("samples") or max(1200, int(t_end * 48)))))
+    t_eval = np.linspace(0.0, t_end, n_samples)
 
     def rhs(_t, s):
         return [sigma * (s[1] - s[0]), s[0] * (rho - s[2]) - s[1], s[0] * s[1] - beta * s[2]]
@@ -1482,10 +2103,10 @@ def _build_lorenz_3d_geom(obj: dict[str, Any], params: dict[str, float]) -> tupl
             k4 = np.array(rhs(0, Y[i] + dt * k3))
             Y[i + 1] = Y[i] + (dt / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
 
-    center = np.mean(Y, axis=0)
-    centered = Y - center
-    vis_scale = 2.7 / max(1e-4, float(np.max(np.abs(centered))))
-    pts = np.stack([centered[:, 0] * vis_scale, centered[:, 2] * vis_scale, centered[:, 1] * vis_scale], axis=-1).reshape(-1)
+    # Conservar coordenadas físicas reales (x, y, z) del atractor de Lorenz sin recentrar ni comprimir
+    vis_scale = float(obj.get("coord_scale") or 1.0)
+    scale_exaggerated = bool(abs(vis_scale - 1.0) > 1e-6)
+    pts = np.stack([Y[:, 0] * vis_scale, Y[:, 2] * vis_scale, Y[:, 1] * vis_scale], axis=-1).reshape(-1)
     geom = {
         "id": "lorenz_attractor",
         "kind": "line",
@@ -1493,9 +2114,17 @@ def _build_lorenz_3d_geom(obj: dict[str, Any], params: dict[str, float]) -> tupl
         "vertices": np.round(pts, 4).tolist(),
         "color": "#38bdf8",
         "line_width": 2.0,
-        "metadata": {"sigma": sigma, "rho": rho, "beta": round(beta, 4)},
+        "metadata": {"sigma": sigma, "rho": rho, "beta": round(beta, 4), "vis_scale": round(vis_scale, 4), "scale_exaggerated": scale_exaggerated},
     }
-    return [geom], {"kind": "ode_trajectory", "samples": len(t_eval), "finite_ok": bool(np.all(np.isfinite(Y)))}
+    return [geom], {
+        "kind": "ode_trajectory",
+        "samples": len(t_eval),
+        "vis_scale": round(vis_scale, 6),
+        "scale_factors": [round(vis_scale, 6), round(vis_scale, 6), round(vis_scale, 6)],
+        "scale_exaggerated": scale_exaggerated,
+        "adaptive_sampling": {"refined": n_samples > 1200, "samples": n_samples, "reason": "horizon_scaled" if n_samples > 1200 else "standard"},
+        "finite_ok": bool(np.all(np.isfinite(Y))),
+    }
 
 
 VALID_MOTION_REGIMES = {
@@ -1701,8 +2330,7 @@ def _build_particle_motion_geom(
             e0 = float(E_arr[0])
             extra_diag["total_energy_initial"] = round(e0, 6)
             extra_diag["relative_energy_drift"] = float(f"{np.max(np.abs(E_arr - e0)) / max(1e-12, abs(e0)):.3e}")
-        max_abs = float(max(np.max(np.abs(pts_math)), 1e-4))
-        vis_scale = min(1.0, 2.8 / max_abs) if max_abs > 3.4 else 1.0
+        vis_scale = float(obj.get("coord_scale") or 1.0)
 
     elif regime == "ode_integration":
         ode_expr = obj.get("ode_expr") or ["-y", "x", "-0.1*z"]
@@ -1739,8 +2367,7 @@ def _build_particle_motion_geom(
                 k4 = rhs_ode(ts[i] + dt, pts_math[i] + dt * k3)
                 pts_math[i + 1] = pts_math[i] + (dt / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
 
-        max_abs = float(max(np.max(np.abs(pts_math)), 1e-4))
-        vis_scale = min(1.0, 2.8 / max_abs) if max_abs > 3.4 else 1.0
+        vis_scale = float(obj.get("coord_scale") or 1.0)
         extra_diag.update({
             "is_physical_simulation": True,
             "solver": solver_name,
@@ -1796,8 +2423,7 @@ def _build_particle_motion_geom(
             raise ValueError("La integración de la geodésica de Schwarzschild no produjo suficientes puntos válidos.")
         pts_math = np.stack([np.array(xs_g), np.array(ys_g), np.array(zs_g)], axis=-1)
         ts = np.linspace(0.0, float(phis_g[-1]) / max(0.05, speed), len(xs_g))
-        max_abs = float(max(np.max(np.abs(pts_math)), 1e-4))
-        vis_scale = min(1.0, 3.0 / max_abs) if max_abs > 3.2 else 1.0
+        vis_scale = float(obj.get("coord_scale") or 1.0)
         extra_diag.update({
             "is_physical_simulation": True,
             "solver": "rk4_schwarzschild_geodesic",
@@ -1831,8 +2457,7 @@ def _build_particle_motion_geom(
         if parent_meta:
             vis_scale = float(next(iter(parent_meta.values())).get("vis_scale", 1.0))
         else:
-            max_abs = float(max(np.max(np.abs(pts_math)), 1e-4))
-            vis_scale = min(1.0, 2.8 / max_abs) if max_abs > 3.4 else 1.0
+            vis_scale = float(obj.get("coord_scale") or 1.0)
         extra_diag.update({
             "is_physical_simulation": False,
             "epistemic_note": "Movimiento paramétrico prescrito r(t) (cinemática programada; no es integración dinámica de fuerzas).",
@@ -1859,6 +2484,12 @@ def _build_particle_motion_geom(
     ty = pts_math[:, 2] * zs
     tz = (pts_math[:, 1] - cy_off) * vis_scale
     verts = np.stack([tx, ty, tz], axis=-1).reshape(-1)
+    if obj.get("radius") is None and len(pts_math) >= 2:
+        p_span = max(0.5, float(max(np.ptp(tx), np.ptp(ty), np.ptp(tz))))
+        radius = round(max(0.08, min(1.6, p_span * 0.025)), 3)
+    extra_diag["vis_scale"] = round(vis_scale, 6)
+    extra_diag["scale_factors"] = [round(vis_scale, 6), round(vis_scale, 6), round(zs, 6)]
+    extra_diag["scale_exaggerated"] = bool(abs(vis_scale - 1.0) > 1e-6 or abs(zs - 1.0) > 1e-6)
 
     geoms: list[dict[str, Any]] = [{
         "id": f"{oid}_trajectory",
@@ -2070,6 +2701,111 @@ def compile_scientific_scene(spec: dict[str, Any], *, resolution: str = "standar
         if promo in d0:
             top_diag[promo] = d0[promo]
 
+    # Metadatos de fidelidad de coordenadas, límites físicos reales, discontinuidades y exageración de escala
+    bmin = np.array([float("inf"), float("inf"), float("inf")], dtype=np.float64)
+    bmax = np.array([float("-inf"), float("-inf"), float("-inf")], dtype=np.float64)
+
+    def _accum_xyz(arr_flat: Any) -> None:
+        if not arr_flat:
+            return
+        a = np.asarray(arr_flat, dtype=np.float64)
+        if a.size < 3:
+            return
+        pts3 = a[: (a.size // 3) * 3].reshape(-1, 3)
+        ok = np.all(np.isfinite(pts3), axis=1)
+        if np.any(ok):
+            valid_p = pts3[ok]
+            bmin[:] = np.minimum(bmin, np.min(valid_p, axis=0))
+            bmax[:] = np.maximum(bmax, np.max(valid_p, axis=0))
+
+    for g in geometries:
+        if not isinstance(g, dict):
+            continue
+        if g.get("vertices"):
+            _accum_xyz(g["vertices"])
+        if g.get("points"):
+            p_flat = [c for p in g["points"] if isinstance(p, dict) and isinstance(p.get("pos"), (list, tuple)) for c in p["pos"][:3]]
+            _accum_xyz(p_flat)
+        if g.get("vectors"):
+            v_flat = []
+            for v in g["vectors"]:
+                if isinstance(v, dict) and isinstance(v.get("origin"), (list, tuple)) and len(v["origin"]) >= 3:
+                    o = v["origin"]
+                    v_flat.extend([o[0], o[1], o[2]])
+                    if isinstance(v.get("dir"), (list, tuple)) and len(v["dir"]) >= 3:
+                        d_v = v["dir"]
+                        v_flat.extend([o[0] + d_v[0], o[1] + d_v[1], o[2] + d_v[2]])
+            _accum_xyz(v_flat)
+        if g.get("frames"):
+            f0 = g["frames"][0]
+            if isinstance(f0, dict) and isinstance(f0.get("positions"), list) and f0["positions"]:
+                if isinstance(f0["positions"][0], (list, tuple)):
+                    _accum_xyz([c for pos in f0["positions"] for c in pos[:3]])
+
+    if not bool(np.all(np.isfinite(bmin)) and np.all(np.isfinite(bmax))):
+        bmin = np.array([-1.0, -1.0, -1.0], dtype=np.float64)
+        bmax = np.array([1.0, 1.0, 1.0], dtype=np.float64)
+    bcenter = 0.5 * (bmin + bmax)
+    bspan = np.maximum(0.0, bmax - bmin)
+    bradius = max(0.1, 0.5 * float(np.linalg.norm(bspan)))
+
+    scale_factors = [1.0, 1.0, 1.0]
+    any_exaggerated = False
+    for d_item in diagnostics_list:
+        sf = d_item.get("scale_factors")
+        if isinstance(sf, (list, tuple)) and len(sf) >= 3:
+            if any(abs(float(x) - 1.0) > 1e-6 for x in sf[:3]):
+                scale_factors = [round(float(sf[0]), 6), round(float(sf[1]), 6), round(float(sf[2]), 6)]
+                any_exaggerated = True
+                break
+        if d_item.get("scale_exaggerated"):
+            any_exaggerated = True
+    if isinstance(spec.get("scale_exaggeration"), (list, tuple)) and len(spec["scale_exaggeration"]) >= 3:
+        se = [round(float(x), 6) for x in spec["scale_exaggeration"][:3]]
+        if any(abs(x - 1.0) > 1e-6 for x in se):
+            scale_factors = se
+            any_exaggerated = True
+
+    exaggeration_note = ""
+    if any_exaggerated:
+        exaggeration_note = (
+            f"Exageración de escala declarada explícitamente: factores (x, y, z) = "
+            f"({scale_factors[0]:g}, {scale_factors[1]:g}, {scale_factors[2]:g})."
+        )
+
+    total_masked_tris = sum(int(d_item.get("masked_triangles") or 0) for d_item in diagnostics_list)
+    total_discont = sum(int(d_item.get("discontinuities_detected") or 0) for d_item in diagnostics_list)
+    adaptive_summary = next(
+        (d_item["adaptive_sampling"] for d_item in diagnostics_list if isinstance(d_item.get("adaptive_sampling"), dict)),
+        {"refined": False, "reason": "standard"},
+    )
+    units_out = dict(spec.get("units") or {"length": "u", "time": "s"})
+    coordinate_metadata = {
+        "preserves_physical_coordinates": not any_exaggerated,
+        "units": units_out,
+        "scale_factors": scale_factors,
+        "scale_exaggerated": any_exaggerated,
+        "exaggeration_note": exaggeration_note,
+        "physical_bounds": {
+            "min": [round(float(bmin[0]), 4), round(float(bmin[1]), 4), round(float(bmin[2]), 4)],
+            "max": [round(float(bmax[0]), 4), round(float(bmax[1]), 4), round(float(bmax[2]), 4)],
+            "center": [round(float(bcenter[0]), 4), round(float(bcenter[1]), 4), round(float(bcenter[2]), 4)],
+            "span": [round(float(bspan[0]), 4), round(float(bspan[1]), 4), round(float(bspan[2]), 4)],
+            "radius": round(bradius, 4),
+        },
+        "discontinuities_detected": total_discont,
+        "masked_triangles": total_masked_tris,
+        "adaptive_sampling": adaptive_summary,
+    }
+    top_diag["masked_triangles"] = total_masked_tris
+    top_diag["discontinuities_detected"] = total_discont
+    top_diag["adaptive_sampling"] = adaptive_summary
+    top_diag["scale_exaggerated"] = any_exaggerated
+
+    assumptions_out = list(spec.get("assumptions") or [])
+    if exaggeration_note and exaggeration_note not in assumptions_out:
+        assumptions_out.append(exaggeration_note)
+
     rep_mode = str(spec.get("representation_mode") or "solid").lower().strip()
     if rep_mode not in VALID_REPRESENTATION_MODES:
         rep_mode = "solid"
@@ -2090,8 +2826,9 @@ def compile_scientific_scene(spec: dict[str, Any], *, resolution: str = "standar
         "epistemic_status": epistemic_status,
         "compatible_tools": compatible_tools,
         "symbol_registry": sym_reg,
-        "assumptions": list(spec.get("assumptions") or []),
-        "units": dict(spec.get("units") or {"length": "u", "time": "s"}),
+        "assumptions": assumptions_out,
+        "units": units_out,
+        "coordinate_metadata": coordinate_metadata,
         "equations": equations,
         "parameters": param_specs,
         "show_gradient": bool(spec.get("show_gradient", False)),
@@ -2224,6 +2961,34 @@ def compute_scene_model_fingerprint(payload: dict[str, Any] | None) -> str:
         if frames:
             _upd((len(frames), frames[0], frames[len(frames) // 2], frames[-1]))
     return h.hexdigest()
+
+
+def _extract_parametric_curve_tuple(raw: str) -> tuple[str, str, str] | None:
+    """Extrae `(x(t), y(t), z(t))` de `r(t) = (...)` respetando paréntesis anidados."""
+    m = re.search(r"\br\s*\(\s*t\s*\)\s*=\s*\(", raw, re.I)
+    if not m:
+        return None
+    start = m.end()
+    depth = 0
+    parts: list[str] = []
+    cur_start = start
+    for i in range(start, len(raw)):
+        ch = raw[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                parts.append(raw[cur_start:i].strip())
+                break
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(raw[cur_start:i].strip())
+            cur_start = i + 1
+    else:
+        return None
+    if len(parts) == 3 and all(parts):
+        return parts[0], parts[1], parts[2]
+    return None
 
 
 _ANALOGY_AUTH_RE = re.compile(
@@ -2452,13 +3217,30 @@ def classify_scientific_request(prompt: str, *, allow_analogy: bool = False) -> 
     if re.search(r"\b(gravedad|gravitacional|campo\s+de\s+fuerzas?|fuerza\s+central)\b", low) and not re.search(r"\b(tres\s+cuerpos|3\s+cuerpos|n[\s\-]*cuerpos)\b", low):
         uncovered.append("force_field_dynamics")
 
-    # Ecuaciones matemáticas explícitas (z=f(x,y), F=(fx,fy,fz), F(x,y,z)=c) -> especificación declarativa
+    # Ecuaciones matemáticas explícitas (z=f(x,y), r(t)=(x,y,z), F=(fx,fy,fz), F(x,y,z)=c) -> especificación declarativa
     has_explicit_z = bool(re.search(r"(?:z\s*(?:\(\s*x\s*,\s*y(?:\s*,\s*t)?\s*\))?|f\s*\(\s*x\s*,\s*y(?:\s*,\s*t)?\s*\))\s*=", raw, re.I))
+    has_explicit_curve = _extract_parametric_curve_tuple(raw) is not None
     has_explicit_vf = bool(re.search(r"(?:campo\s+vectorial(?:\s+3d)?|F\s*(?:\(\s*x\s*,\s*y(?:\s*,\s*z)?\s*\))?\s*=)\s*\(", raw, re.I))
     has_explicit_imp = bool(
         re.search(r"([xyz0-9\s\+\-\*\/\^\(\)\._]+)\s*=\s*([+-]?\d+(?:\.\d+)?)\b", raw, re.I)
         and all(v in raw.lower() for v in ("x", "y", "z"))
     )
+
+    if has_explicit_curve:
+        return {
+            "physical_system": "parametric_curve_3d",
+            "observable": "particle_trajectory",
+            "dimensions": dims,
+            "evolution_requested": evolution_requested,
+            "uncovered_requirements": [],
+            "template_covers_full_request": True,
+            "analogy_authorized": analogy_authorized,
+            "requires_clarification": False,
+            "requires_analogy_authorization": False,
+            "missing_requirements": [],
+            "clarification_question": "",
+            "selected_route": "declarative_spec",
+        }
 
     if uncovered:
         phys_sys = (
@@ -2735,6 +3517,33 @@ def build_scene_from_prompt(prompt: str, *, allow_analogy: bool = False) -> dict
         }
         return compile_scientific_scene(spec)
 
+    # 3.1 Curva paramétrica explícita r(t) = (x(t), y(t), z(t)) con rango opcional t en [a, b]
+    curve_tuple = _extract_parametric_curve_tuple(raw)
+    if curve_tuple is not None:
+        raw_x, raw_y, raw_z = curve_tuple
+        xe_c = normalize_math_expr(raw_x)
+        ye_c = normalize_math_expr(raw_y)
+        ze_c = normalize_math_expr(raw_z)
+        m_tr = re.search(r"t\s*(?:en|in|∈|=)\s*\[\s*([+-]?\d+(?:\.\d+)?)\s*[,;]\s*([+-]?\d+(?:\.\d+)?)\s*\]", raw, re.I)
+        t_rng = [float(m_tr.group(1)), float(m_tr.group(2))] if m_tr else [0.0, 6.0 * math.pi]
+        spec = {
+            "title": f"Trayectoria paramétrica 3D r(t) = ({raw_x}, {raw_y}, {raw_z})",
+            "representation_type": "parametric_curve",
+            "epistemic_status": "pure_math",
+            "equations": {"latex": rf"\mathbf{{r}}(t) = \left({xe_c},\; {ye_c},\; {ze_c}\right)"},
+            "parameters": {},
+            "objects": [{
+                "id": "curve_custom_0",
+                "type": "parametric_curve",
+                "name": "Trayectoria paramétrica 3D",
+                "x_expr": xe_c,
+                "y_expr": ye_c,
+                "z_expr": ze_c,
+                "t_range": t_rng,
+            }],
+        }
+        return compile_scientific_scene(spec)
+
     # 3.2 Campo vectorial 3D explícito F = (fx, fy, fz)
     m_vf = re.search(
         r"(?:campo\s+vectorial(?:\s+3d)?|F\s*(?:\(\s*x\s*,\s*y(?:\s*,\s*z)?\s*\))?\s*=)\s*\(\s*([^,()]+)\s*,\s*([^,()]+)(?:\s*,\s*([^,()]+))?\s*\)",
@@ -2777,14 +3586,14 @@ def build_scene_from_prompt(prompt: str, *, allow_analogy: bool = False) -> dict
     # 3.5 Superficies geométricas parametrizadas exactas: esfera, elipsoide, cilindro, cono, paraboloide, toro/anillo
     if re.search(r"\besfera\b", low):
         m_r = re.search(r"(?:radio(?:\s+igual\s+a)?|r\s*=|de\s+radio)\s*([+-]?\d+(?:[.,]\d+)?)", low)
-        r_val = max(0.2, min(10.0, float(m_r.group(1).replace(",", ".")) if m_r else 2.0))
+        r_val = max(0.05, min(500.0, float(m_r.group(1).replace(",", ".")) if m_r else 2.0))
         spec = {
             "title": f"Esfera 3D de radio R = {r_val:g}",
             "representation_type": "parametric_surface",
             "epistemic_status": "pure_math",
             "symbol_registry": {"R": "el radio R"},
             "equations": {"latex": r"\mathbf{r}(u,v)=\left(R\sin v\cos u,\; R\sin v\sin u,\; R\cos v\right),\quad x^2+y^2+z^2=R^2"},
-            "parameters": {"R": {"value": r_val, "min": 0.2, "max": max(6.0, round(r_val * 2.0, 1)), "step": 0.1, "label": "Radio R"}},
+            "parameters": {"R": {"value": r_val, "min": 0.05, "max": max(10.0, round(r_val * 2.0, 1)), "step": 0.1 if r_val < 20 else 0.5, "unit": "u", "label": "Radio R"}},
             "show_normals": bool(re.search(r"\bnormal(?:es)?|tangent(?:es)?\b", low)),
             "objects": [{
                 "id": "sphere_0", "type": "parametric_surface",

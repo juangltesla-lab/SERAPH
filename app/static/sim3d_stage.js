@@ -23,6 +23,7 @@ import {
   applyRepresentationMode,
   applyTemporalInterpolation,
   buildOrUpdateDynamicGroup,
+  computeCameraFraming,
   disposeObject3D,
 } from "./sci3d_renderer.js";
 import { studioStore } from "./studio_store.js";
@@ -549,6 +550,19 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   let controls = null;
   let targetGroup = null;
   let activeMeshGroup = null;
+  let gridHelper = null;
+  let axesHelper = null;
+  let keyLight = null;
+  let rimLight = null;
+  let activeSceneBounds = {
+    center: [0, 0, 0],
+    radius: 2.5,
+    near: 0.1,
+    far: 120,
+    minDistance: 2.4,
+    maxDistance: 18,
+    maxPanRadius: 14,
+  };
   let rafId = 0;
   let webglAvailable = true;
 
@@ -677,20 +691,20 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
 
     // Iluminación científica clara de 3 puntos
     scene.add(new THREE.AmbientLight(0xdbeafe, 0.72));
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
+    keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
     keyLight.position.set(6, 10, 7);
     scene.add(keyLight);
-    const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.55);
+    rimLight = new THREE.DirectionalLight(0x38bdf8, 0.55);
     rimLight.position.set(-7, 4, -6);
     scene.add(rimLight);
 
-    // Cuadrícula de referencia y ejes cartesianos X/Y/Z
-    const grid = new THREE.GridHelper(8, 16, 0x334155, 0x162432);
-    grid.position.y = -2.1;
-    scene.add(grid);
-    const axes = new THREE.AxesHelper(3.4);
-    axes.position.y = -2.08;
-    scene.add(axes);
+    // Cuadrícula de referencia y ejes cartesianos X/Y/Z (adaptables al tamaño físico real de la escena)
+    gridHelper = new THREE.GridHelper(8, 16, 0x334155, 0x162432);
+    gridHelper.position.y = -2.1;
+    scene.add(gridHelper);
+    axesHelper = new THREE.AxesHelper(3.4);
+    axesHelper.position.y = -2.08;
+    scene.add(axesHelper);
 
     targetGroup = new THREE.Group();
     scene.add(targetGroup);
@@ -698,6 +712,83 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     webglAvailable = false;
     errBox.hidden = false;
     errBox.textContent = "WebGL no disponible para el visor 3D: " + (err?.message || err);
+  }
+
+  function adaptStageToSceneBounds({ preserveCamera = true } = {}) {
+    if (!camera || !controls || !scene) return null;
+    const framing = computeCameraFraming(activeMeshGroup || targetGroup, {
+      fovDeg: camera.fov || 44,
+      aspect: camera.aspect || 16 / 10,
+    });
+    activeSceneBounds = framing;
+
+    // Ajustar siempre los planos de recorte y límites de zoom a la escala física real
+    camera.near = framing.near;
+    camera.far = framing.far;
+    camera.updateProjectionMatrix();
+    controls.minDistance = framing.minDistance;
+    controls.maxDistance = framing.maxDistance;
+
+    DEFAULT_TARGET.set(framing.center[0], framing.center[1], framing.center[2]);
+    DEFAULT_CAM_POS.set(framing.cameraPosition[0], framing.cameraPosition[1], framing.cameraPosition[2]);
+
+    // Actualizar referencias espaciales (cuadrícula y ejes) al dominio físico real
+    if (gridHelper) {
+      scene.remove(gridHelper);
+      disposeObject3D(gridHelper);
+    }
+    gridHelper = new THREE.GridHelper(framing.gridSize, 16, 0x334155, 0x162432);
+    gridHelper.position.set(framing.center[0], framing.gridY, framing.center[2]);
+    scene.add(gridHelper);
+
+    if (axesHelper) {
+      scene.remove(axesHelper);
+      disposeObject3D(axesHelper);
+    }
+    axesHelper = new THREE.AxesHelper(framing.axesSize);
+    axesHelper.position.set(framing.center[0], framing.gridY + Math.max(0.02, framing.radius * 0.008), framing.center[2]);
+    scene.add(axesHelper);
+
+    if (keyLight) {
+      keyLight.position.set(
+        framing.center[0] + framing.radius * 2.4,
+        framing.center[1] + framing.radius * 3.8,
+        framing.center[2] + framing.radius * 2.6
+      );
+    }
+    if (rimLight) {
+      rimLight.position.set(
+        framing.center[0] - framing.radius * 2.6,
+        framing.center[1] + framing.radius * 1.6,
+        framing.center[2] - framing.radius * 2.4
+      );
+    }
+
+    if (!preserveCamera) {
+      controls.target.copy(DEFAULT_TARGET);
+      camera.position.copy(DEFAULT_CAM_POS);
+      camera.lookAt(DEFAULT_TARGET);
+      controls.update();
+    } else {
+      // Garantizar que el objetivo/cámara previos sigan dentro del nuevo rango de recorte
+      const curDist = camera.position.distanceTo(controls.target);
+      if (!Number.isFinite(curDist) || curDist < controls.minDistance * 0.5 || curDist > controls.maxDistance * 1.2) {
+        controls.target.copy(DEFAULT_TARGET);
+        camera.position.copy(DEFAULT_CAM_POS);
+        camera.lookAt(DEFAULT_TARGET);
+      }
+      controls.update();
+    }
+
+    const cm = dynamicScenePayload?.coordinate_metadata || {};
+    root.dataset.sceneRadius = String(Number(framing.radius.toFixed(4)));
+    root.dataset.camNear = String(Number(camera.near.toFixed(5)));
+    root.dataset.camFar = String(Number(camera.far.toFixed(2)));
+    root.dataset.scaleExaggerated = String(Boolean(cm.scale_exaggerated));
+    root.dataset.maskedTriangles = String(Number(cm.masked_triangles || 0));
+    root.dataset.discontinuities = String(Number(cm.discontinuities_detected || 0));
+    root.dataset.adaptiveRefined = String(Boolean(cm.adaptive_sampling?.refined));
+    return framing;
   }
 
   function getCameraState() {
@@ -889,6 +980,21 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     if (eqs.curl_latex) eqLines.push(["Rotacional", eqs.curl_latex]);
     if (eqs.hamiltonian_latex) eqLines.push(["Hamiltoniano", eqs.hamiltonian_latex]);
 
+    const cm = payload.coordinate_metadata || {};
+    const unitLen = String(cm.units?.length || payload.units?.length || "u");
+    if (cm.scale_exaggerated) {
+      const sf = Array.isArray(cm.scale_factors) ? cm.scale_factors.join(":") : "personalizada";
+      eqLines.push(["Escala", `⚠ Exagerada (${sf}) · ${cm.exaggeration_note || `unidades: ${unitLen}`}`]);
+    } else if (cm.physical_bounds) {
+      eqLines.push(["Coordenadas", `1:1:1 reales (${unitLen}) · radio envolvente ≈ ${cm.physical_bounds.radius} ${unitLen}`]);
+    }
+    if (Number(cm.masked_triangles || 0) > 0 || Number(cm.discontinuities_detected || 0) > 0) {
+      eqLines.push([
+        "Discontinuidades",
+        `Representadas como huecos (${cm.masked_triangles || 0} triángulos omitidos · muestreo ${cm.adaptive_sampling?.refined ? "adaptativo refinado" : "estándar"})`,
+      ]);
+    }
+
     if (eqLines.length) {
       eqPanel.hidden = false;
       for (const [kLbl, valTxt] of eqLines) {
@@ -916,11 +1022,15 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       provisional_model: "Modelo provisional",
     };
     const clsTag = clsLabels[payload.classification] || "Modelo científico";
+    const scaleTag = cm.scale_exaggerated
+      ? ` · ⚠ Escala exagerada (${Array.isArray(cm.scale_factors) ? cm.scale_factors.join(":") : "sí"})`
+      : ` · Escala 1:1:1 (${unitLen})`;
+    const gapTag = Number(cm.masked_triangles || 0) > 0 ? ` · ${cm.masked_triangles} huecos` : "";
     const extraDiag = d0.relative_energy_drift !== undefined
       ? ` · |ΔE/E₀|=${d0.relative_energy_drift} · |ΔL|=${d0.angular_momentum_drift}`
       : (d0.triangle_count ? ` · ${d0.triangle_count} triángulos` : "");
     sciMetaBox.textContent =
-      `${payload.title} [${clsTag}] · rev.${payload.revision || 1} ` +
+      `${payload.title} [${clsTag}] · rev.${payload.revision || 1}${scaleTag}${gapTag} ` +
       `(${dynamicUpdatedInPlace ? "in-place" : "nueva malla"} · ${diag.compute_ms ?? 0} ms${extraDiag})`;
 
     const rtCode = payload.runtime_meta?.code || payload.spec?.runtime_code || "";
@@ -1003,6 +1113,8 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     for (const [k, btn] of repBtns.entries()) {
       btn.classList.toggle("active", k === representationMode);
     }
+    // Ajustar encuadre y planos de recorte (near/far) a los límites físicos reales de la escena
+    adaptStageToSceneBounds({ preserveCamera: Boolean(preserveCamera || payload.camera_state) });
     if (payload.camera_state && !preserveCamera) {
       setCamera(payload.camera_state);
     }
@@ -1154,6 +1266,7 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     targetGroup.quaternion.identity();
     activeMeshGroup = sceneKind === "piece" ? buildMechanicalPiece() : buildSurfaceMesh(surfacePreset);
     targetGroup.add(activeMeshGroup);
+    adaptStageToSceneBounds({ preserveCamera: false });
     broadcastHologramSync("state");
   }
 
@@ -1243,9 +1356,9 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     if (!camera || !controls) return false;
     const f = Math.max(0.75, Math.min(1.35, Number(factor) || 1.0));
     _offset.copy(camera.position).sub(controls.target);
-    const curDist = Math.max(0.25, _offset.length());
-    const minD = Math.max(1.8, controls.minDistance || 2.0);
-    const maxD = Math.min(22.0, controls.maxDistance || 18.0);
+    const curDist = Math.max(0.05, _offset.length());
+    const minD = Math.max(0.05, controls.minDistance || activeSceneBounds.minDistance || 0.5);
+    const maxD = Math.max(minD * 4.0, controls.maxDistance || activeSceneBounds.maxDistance || 120.0);
     const nextDist = Math.max(minD, Math.min(maxD, curDist * f));
     _offset.setLength(nextDist);
     camera.position.copy(controls.target).add(_offset);
@@ -1258,17 +1371,25 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   const _panDelta = new THREE.Vector3();
   function applyGesturePan({ dx = 0, dy = 0 } = {}) {
     if (!camera || !controls) return false;
-    const dist = Math.max(1.5, camera.position.distanceTo(controls.target));
+    const dist = Math.max(0.25, camera.position.distanceTo(controls.target));
     const scale = dist * 0.42;
     _camRight.set(1, 0, 0).applyQuaternion(camera.quaternion).normalize();
     _camUp.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
     _panDelta.set(0, 0, 0)
       .addScaledVector(_camRight, -(Number(dx) || 0) * scale)
       .addScaledVector(_camUp, (Number(dy) || 0) * scale);
-    // Límites seguros de encuadre para evitar perder el modelo fuera del plano de recorte
+    // Límites seguros de encuadre proporcionales al tamaño físico de la escena
+    const baseCenter = new THREE.Vector3(
+      activeSceneBounds.center?.[0] || 0,
+      activeSceneBounds.center?.[1] || 0,
+      activeSceneBounds.center?.[2] || 0
+    );
+    const maxPan = Math.max(14.0, activeSceneBounds.maxPanRadius || 14.0);
     const nextTarget = controls.target.clone().add(_panDelta);
-    if (nextTarget.length() > 14.0) {
-      nextTarget.setLength(14.0);
+    const relOffset = nextTarget.clone().sub(baseCenter);
+    if (relOffset.length() > maxPan) {
+      relOffset.setLength(maxPan);
+      nextTarget.copy(baseCenter).add(relOffset);
       _panDelta.copy(nextTarget).sub(controls.target);
     }
     controls.target.add(_panDelta);
@@ -1851,6 +1972,16 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     getRepresentationMode: () => representationMode,
     setCamera,
     getCameraState,
+    getCameraClippingAndBounds: () => ({
+      near: camera ? Number(camera.near) : null,
+      far: camera ? Number(camera.far) : null,
+      minDistance: controls ? Number(controls.minDistance) : null,
+      maxDistance: controls ? Number(controls.maxDistance) : null,
+      sceneRadius: Number(activeSceneBounds.radius || 0),
+      sceneCenter: [...(activeSceneBounds.center || [0, 0, 0])],
+      position: camera ? [camera.position.x, camera.position.y, camera.position.z] : null,
+      target: controls ? [controls.target.x, controls.target.y, controls.target.z] : null,
+    }),
     getViewId: () => stageViewId,
     loadDynamicScene,
     waitNextRenderedFrame,

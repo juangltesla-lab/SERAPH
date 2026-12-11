@@ -101,8 +101,10 @@ RESULT = {
 }
 ```
 
-CONVENCIÓN DE EJES EN THREE.JS:
-- El eje vertical hacia arriba es Y en pantalla: si construyes una superficie/objeto con Z vertical matemática `(x, y, z)`, mapea `(x, z, y)` para que quede erguido en Three.js, y mantén escala visual razonable (extensión total entre ~2 y ~6 unidades centrada cerca del origen).
+CONVENCIÓN DE EJES EN THREE.JS Y FIDELIDAD DE COORDENADAS:
+- El eje vertical hacia arriba es Y en pantalla: si construyes una superficie/objeto con Z vertical matemática `(x, y, z)`, mapea `(x, z, y)` para que quede erguido en Three.js.
+- CONSERVA las coordenadas y unidades físicas reales en escala 1:1:1 (NO comprimas ni recentres silenciosamente a [2, 6]; el visor ajusta automáticamente cámara y planos de recorte). Si aplicas cualquier exageración de escala vertical o radial por legibilidad, declárala explícitamente en `assumptions` y en `coordinate_metadata: {"scale_exaggerated": True, "scale_factors": [sx, sy, sz], "exaggeration_note": "..."}`.
+- Representa discontinuidades o singularidades omitiendo triángulos o usando `line_segments` (huecos reales, nunca paredes ni puentes artificiales).
 - Lee TODOS los parámetros clave desde `INPUTS` con valores por defecto razonables (ej. `R = float(INPUTS.get("R", 1.2))`), de modo que ajustar parámetros en `INPUTS` recompute la geometría sin cambiar el código.
 
 REGLAS CIENTÍFICAS ESTRICTAS (OBLIGATORIAS):
@@ -385,6 +387,61 @@ def validate_and_normalize_runtime_result(
         "objects": copy.deepcopy(geometries),
     }
 
+    # Calcular límites físicos reales y metadatos de coordenadas/escala para escenas del sandbox
+    bmin = np.array([float("inf"), float("inf"), float("inf")], dtype=np.float64)
+    bmax = np.array([float("-inf"), float("-inf"), float("-inf")], dtype=np.float64)
+    for g in geometries:
+        pts_flat: list[float] = []
+        if g.get("vertices"):
+            pts_flat.extend(g["vertices"])
+        if g.get("points"):
+            pts_flat.extend(c for p in g["points"] if isinstance(p, dict) and isinstance(p.get("pos"), list) for c in p["pos"][:3])
+        if g.get("vectors"):
+            for v in g["vectors"]:
+                if isinstance(v, dict) and isinstance(v.get("origin"), list) and len(v["origin"]) >= 3:
+                    pts_flat.extend(v["origin"][:3])
+        if len(pts_flat) >= 3:
+            a = np.asarray(pts_flat[: (len(pts_flat) // 3) * 3], dtype=np.float64).reshape(-1, 3)
+            ok = np.all(np.isfinite(a), axis=1)
+            if np.any(ok):
+                bmin = np.minimum(bmin, np.min(a[ok], axis=0))
+                bmax = np.maximum(bmax, np.max(a[ok], axis=0))
+    if not bool(np.all(np.isfinite(bmin)) and np.all(np.isfinite(bmax))):
+        bmin = np.array([-1.0, -1.0, -1.0], dtype=np.float64)
+        bmax = np.array([1.0, 1.0, 1.0], dtype=np.float64)
+    bcenter = 0.5 * (bmin + bmax)
+    bspan = np.maximum(0.0, bmax - bmin)
+    bradius = max(0.1, 0.5 * float(np.linalg.norm(bspan)))
+
+    raw_cm = raw_result.get("coordinate_metadata") if isinstance(raw_result.get("coordinate_metadata"), dict) else {}
+    scale_exag = bool(raw_cm.get("scale_exaggerated", False))
+    scale_factors = list(raw_cm.get("scale_factors") or [1.0, 1.0, 1.0])[:3]
+    exag_note = str(raw_cm.get("exaggeration_note") or "")
+    if scale_exag and not exag_note:
+        exag_note = f"Exageración de escala declarada explícitamente: factores {scale_factors}."
+    assumptions_list = list(spec_out["assumptions"])
+    if exag_note and exag_note not in assumptions_list:
+        assumptions_list.append(exag_note)
+        spec_out["assumptions"] = assumptions_list
+
+    coord_meta = {
+        "preserves_physical_coordinates": not scale_exag,
+        "units": spec_out["units"],
+        "scale_factors": scale_factors,
+        "scale_exaggerated": scale_exag,
+        "exaggeration_note": exag_note,
+        "physical_bounds": {
+            "min": [round(float(bmin[0]), 4), round(float(bmin[1]), 4), round(float(bmin[2]), 4)],
+            "max": [round(float(bmax[0]), 4), round(float(bmax[1]), 4), round(float(bmax[2]), 4)],
+            "center": [round(float(bcenter[0]), 4), round(float(bcenter[1]), 4), round(float(bcenter[2]), 4)],
+            "span": [round(float(bspan[0]), 4), round(float(bspan[1]), 4), round(float(bspan[2]), 4)],
+            "radius": round(bradius, 4),
+        },
+        "discontinuities_detected": int(raw_cm.get("discontinuities_detected", 0)),
+        "masked_triangles": int(raw_cm.get("masked_triangles", 0)),
+        "adaptive_sampling": raw_cm.get("adaptive_sampling") or {"refined": False, "reason": "sandbox"},
+    }
+
     return {
         "schema_version": SCHEMA_VERSION,
         "scene_id": sid,
@@ -396,8 +453,9 @@ def validate_and_normalize_runtime_result(
         "epistemic_status": epistemic,
         "compatible_tools": compatible_tools,
         "symbol_registry": dict(raw_result.get("symbol_registry") or {}),
-        "assumptions": spec_out["assumptions"],
+        "assumptions": assumptions_list,
         "units": spec_out["units"],
+        "coordinate_metadata": coord_meta,
         "equations": spec_out["equations"],
         "parameters": param_specs,
         "representation_mode": str(raw_result.get("representation_mode") or "solid"),

@@ -34,12 +34,14 @@ function hashIndexArray(arr) {
 
 function meshMaterialSignature(g, hasColors) {
   const m = g?.material || {};
+  const op = Number.isFinite(m.opacity) ? Number(m.opacity) : (Number.isFinite(g?.opacity) ? Number(g.opacity) : 1.0);
   return JSON.stringify([
     Boolean(hasColors),
     String(m.color || g?.color || "#38bdf8").toLowerCase(),
     Number.isFinite(m.roughness) ? Number(m.roughness) : 0.36,
     Number.isFinite(m.metalness) ? Number(m.metalness) : 0.22,
-    Number.isFinite(m.opacity) ? Number(m.opacity) : 1.0,
+    Math.max(0.02, Math.min(1.0, op)),
+    m.depth_write !== undefined ? (m.depth_write ? 1 : 0) : (op < 0.99 ? 0 : 1),
     m.double_sided === false ? 0 : 1,
     m.wireframe_overlay ? 1 : 0,
   ]);
@@ -76,13 +78,19 @@ function buildMeshNode(g) {
   geom.computeBoundingSphere();
 
   const matSpec = g.material || {};
+  const rawOpacity = Number.isFinite(matSpec.opacity)
+    ? Math.max(0.02, Math.min(1.0, Number(matSpec.opacity)))
+    : (Number.isFinite(g.opacity) ? Math.max(0.02, Math.min(1.0, Number(g.opacity))) : 1.0);
+  const isTransparent = rawOpacity < 0.99;
+  const depthWriteVal = matSpec.depth_write !== undefined ? Boolean(matSpec.depth_write) : !isTransparent;
   const mat = new THREE.MeshStandardMaterial({
     vertexColors: hasColors,
     color: hasColors ? 0xffffff : new THREE.Color(matSpec.color || g.color || "#38bdf8"),
     roughness: Number.isFinite(matSpec.roughness) ? matSpec.roughness : 0.36,
     metalness: Number.isFinite(matSpec.metalness) ? matSpec.metalness : 0.22,
-    transparent: Boolean(matSpec.opacity !== undefined && matSpec.opacity < 0.99),
-    opacity: Number.isFinite(matSpec.opacity) ? matSpec.opacity : 1.0,
+    transparent: isTransparent,
+    opacity: rawOpacity,
+    depthWrite: depthWriteVal,
     side: matSpec.double_sided === false ? THREE.FrontSide : THREE.DoubleSide,
   });
 
@@ -103,10 +111,12 @@ function buildMeshNode(g) {
 
   const mesh = new THREE.Mesh(geom, mat);
   mesh.name = `${holder.name}__solid`;
+  mesh.renderOrder = isTransparent ? 2 : 0;
   mesh.userData._origMat = {
     opacity: mat.opacity,
     transparent: mat.transparent,
     depthWrite: mat.depthWrite,
+    renderOrder: mesh.renderOrder,
     wireframe: Boolean(mat.wireframe),
     hasWireOverlay: Boolean(matSpec.wireframe_overlay),
     baseColor: matSpec.color || g.color || "#38bdf8",
@@ -119,10 +129,12 @@ function buildMeshNode(g) {
       color: 0x0b1620,
       wireframe: true,
       transparent: true,
-      opacity: 0.22,
+      opacity: Math.min(0.22, rawOpacity * 0.38),
+      depthWrite: false,
     });
     const wire = new THREE.Mesh(geom, wireMat);
     wire.scale.setScalar(1.002);
+    wire.renderOrder = isTransparent ? 3 : 1;
     wire.name = `${holder.name}__wire`;
     holder.add(wire);
   }
@@ -133,10 +145,15 @@ function buildLineNode(g) {
   const geom = new THREE.BufferGeometry();
   const verts = new Float32Array(g.vertices || []);
   geom.setAttribute("position", new THREE.BufferAttribute(verts, 3));
+  geom.computeBoundingBox();
+  geom.computeBoundingSphere();
+  const op = Number.isFinite(g.opacity)
+    ? Math.max(0.02, Math.min(1.0, Number(g.opacity)))
+    : (Number.isFinite(g.material?.opacity) ? Math.max(0.02, Math.min(1.0, Number(g.material.opacity))) : 0.94);
   const mat = new THREE.LineBasicMaterial({
     color: new THREE.Color(g.color || "#38bdf8"),
-    transparent: true,
-    opacity: 0.94,
+    transparent: op < 0.99,
+    opacity: op,
   });
   const line = new THREE.Line(geom, mat);
   line.name = String(g.id || "line");
@@ -145,7 +162,7 @@ function buildLineNode(g) {
     kind: "line",
     name: g.name || g.id,
     vertexCount: verts.length / 3,
-    materialSig: String(g.color || "#38bdf8").toLowerCase(),
+    materialSig: `${String(g.color || "#38bdf8").toLowerCase()}|${op}`,
     frames: Array.isArray(g.frames) ? g.frames : [],
   };
   return line;
@@ -155,10 +172,15 @@ function buildLineSegmentsNode(g) {
   const geom = new THREE.BufferGeometry();
   const verts = new Float32Array(g.vertices || []);
   geom.setAttribute("position", new THREE.BufferAttribute(verts, 3));
+  geom.computeBoundingBox();
+  geom.computeBoundingSphere();
+  const op = Number.isFinite(g.opacity)
+    ? Math.max(0.02, Math.min(1.0, Number(g.opacity)))
+    : (Number.isFinite(g.material?.opacity) ? Math.max(0.02, Math.min(1.0, Number(g.material.opacity))) : 0.90);
   const mat = new THREE.LineBasicMaterial({
     color: new THREE.Color(g.color || "#fbbf24"),
-    transparent: true,
-    opacity: 0.9,
+    transparent: op < 0.99,
+    opacity: op,
   });
   const segs = new THREE.LineSegments(geom, mat);
   segs.name = String(g.id || "line_segments");
@@ -167,7 +189,7 @@ function buildLineSegmentsNode(g) {
     kind: "line_segments",
     name: g.name || g.id,
     vertexCount: verts.length / 3,
-    materialSig: String(g.color || "#fbbf24").toLowerCase(),
+    materialSig: `${String(g.color || "#fbbf24").toLowerCase()}|${op}`,
   };
   return segs;
 }
@@ -179,12 +201,18 @@ function buildPointsNode(g) {
   const pts = Array.isArray(g.points) ? g.points : [];
   for (const p of pts) {
     if (!Array.isArray(p.pos) || p.pos.length < 3) continue;
-    const rad = Math.max(0.04, Math.min(0.35, Number(p.radius) || 0.1));
+    const rad = Math.max(0.04, Math.min(2.0, Number(p.radius) || 0.1));
+    const op = Number.isFinite(p.opacity)
+      ? Math.max(0.02, Math.min(1.0, Number(p.opacity)))
+      : (Number.isFinite(g.opacity) ? Math.max(0.02, Math.min(1.0, Number(g.opacity))) : 1.0);
     const mat = new THREE.MeshStandardMaterial({
       color: new THREE.Color(p.color || g.color || "#fbbf24"),
       emissive: new THREE.Color(p.color || g.color || "#fbbf24"),
       emissiveIntensity: 0.45,
       roughness: 0.22,
+      transparent: op < 0.99,
+      opacity: op,
+      depthWrite: op >= 0.99,
     });
     const sp = new THREE.Mesh(new THREE.SphereGeometry(rad, 16, 12), mat);
     sp.position.set(p.pos[0], p.pos[1], p.pos[2]);
@@ -292,7 +320,10 @@ export function buildOrUpdateDynamicGroup(existingGroup, payload) {
         }
       } else if (g.kind === "line" || g.kind === "line_segments") {
         const vCount = (g.vertices?.length || 0) / 3;
-        const matSig = String(g.color || (g.kind === "line" ? "#38bdf8" : "#fbbf24")).toLowerCase();
+        const op = Number.isFinite(g.opacity)
+          ? Math.max(0.02, Math.min(1.0, Number(g.opacity)))
+          : (Number.isFinite(g.material?.opacity) ? Math.max(0.02, Math.min(1.0, Number(g.material.opacity))) : (g.kind === "line" ? 0.94 : 0.90));
+        const matSig = `${String(g.color || (g.kind === "line" ? "#38bdf8" : "#fbbf24")).toLowerCase()}|${op}`;
         if (child.userData.vertexCount !== vCount) {
           rebuiltReason = "vertex_count_changed";
           break;
@@ -427,6 +458,7 @@ export function applyRepresentationMode(group, mode = "solid") {
       solid.material.transparent = orig.transparent;
       solid.material.opacity = orig.opacity;
       solid.material.depthWrite = orig.depthWrite;
+      solid.renderOrder = orig.renderOrder ?? (orig.transparent ? 2 : 0);
       solid.material.needsUpdate = true;
       if (wire) wire.visible = orig.hasWireOverlay;
       if (pts) pts.visible = false;
@@ -434,9 +466,10 @@ export function applyRepresentationMode(group, mode = "solid") {
     } else if (m === "wireframe") {
       solid.visible = true;
       solid.material.wireframe = true;
-      solid.material.transparent = false;
-      solid.material.opacity = 1.0;
-      solid.material.depthWrite = true;
+      solid.material.transparent = orig.transparent;
+      solid.material.opacity = orig.opacity;
+      solid.material.depthWrite = orig.depthWrite;
+      solid.renderOrder = orig.renderOrder ?? 0;
       solid.material.needsUpdate = true;
       if (wire) wire.visible = false;
       if (pts) pts.visible = false;
@@ -445,8 +478,9 @@ export function applyRepresentationMode(group, mode = "solid") {
       solid.visible = true;
       solid.material.wireframe = false;
       solid.material.transparent = true;
-      solid.material.opacity = 0.34;
+      solid.material.opacity = Math.min(orig.opacity, 0.34);
       solid.material.depthWrite = false;
+      solid.renderOrder = 2;
       solid.material.needsUpdate = true;
       if (wire) wire.visible = true;
       if (pts) pts.visible = false;
@@ -456,12 +490,14 @@ export function applyRepresentationMode(group, mode = "solid") {
       if (wire) wire.visible = false;
       if (edges) edges.visible = false;
       if (!pts) {
+        if (!solid.geometry.boundingSphere) solid.geometry.computeBoundingSphere();
+        const bsR = solid.geometry.boundingSphere?.radius || 2.0;
         const pMat = new THREE.PointsMaterial({
-          size: 0.085,
+          size: Math.max(0.05, Math.min(1.2, bsR * 0.022)),
           vertexColors: orig.hasVertexColors,
           color: orig.hasVertexColors ? 0xffffff : new THREE.Color(orig.baseColor),
           transparent: true,
-          opacity: 0.92,
+          opacity: Math.min(0.94, orig.opacity),
         });
         pts = new THREE.Points(solid.geometry, pMat);
         pts.name = `${child.name}__pts`;
@@ -477,7 +513,7 @@ export function applyRepresentationMode(group, mode = "solid") {
         const eMat = new THREE.LineBasicMaterial({
           color: new THREE.Color(orig.baseColor || "#38bdf8"),
           transparent: true,
-          opacity: 0.88,
+          opacity: Math.min(0.88, orig.opacity),
         });
         edges = new THREE.LineSegments(eGeom, eMat);
         edges.name = `${child.name}__edges`;
@@ -575,4 +611,85 @@ export function applyExplodeFactor(group, factor = 0) {
       child.position.set(vec[0] * f, vec[1] * f, vec[2] * f);
     }
   }
+}
+
+/**
+ * Calcula encuadre automático, planos de recorte (near/far) y límites de órbita/paneo
+ * estrictamente ajustados a la caja envolvente real de la escena 3D sin distorsionar coordenadas.
+ */
+export function computeCameraFraming(targetObjOrBounds, { fovDeg = 44, aspect = 16 / 10 } = {}) {
+  const box = new THREE.Box3();
+  if (targetObjOrBounds && typeof targetObjOrBounds.isObject3D !== "undefined") {
+    targetObjOrBounds.updateMatrixWorld(true);
+    box.setFromObject(targetObjOrBounds);
+  } else if (Array.isArray(targetObjOrBounds?.min) && Array.isArray(targetObjOrBounds?.max)) {
+    box.min.set(
+      Number(targetObjOrBounds.min[0]) || 0,
+      Number(targetObjOrBounds.min[1]) || 0,
+      Number(targetObjOrBounds.min[2]) || 0
+    );
+    box.max.set(
+      Number(targetObjOrBounds.max[0]) || 0,
+      Number(targetObjOrBounds.max[1]) || 0,
+      Number(targetObjOrBounds.max[2]) || 0
+    );
+  }
+
+  const center = new THREE.Vector3(0, 0, 0);
+  const size = new THREE.Vector3(4, 4, 4);
+  let radius = 2.5;
+
+  if (!box.isEmpty() && Number.isFinite(box.min.x) && Number.isFinite(box.max.x)) {
+    box.getCenter(center);
+    box.getSize(size);
+    const sphere = box.getBoundingSphere(new THREE.Sphere());
+    radius = Math.max(0.15, Number.isFinite(sphere.radius) ? sphere.radius : 2.5);
+  } else {
+    box.min.set(-2, -2, -2);
+    box.max.set(2, 2, 2);
+  }
+
+  const safeFov = Math.max(15, Math.min(110, Number(fovDeg) || 44));
+  const safeAspect = Math.max(0.45, Math.min(4.0, Number(aspect) || 1.6));
+  const vHalf = ((safeFov * Math.PI) / 180) * 0.5;
+  const hHalf = Math.atan(Math.tan(vHalf) * safeAspect);
+  const fitHalf = Math.max(0.12, Math.min(vHalf, hHalf));
+
+  const distance = Math.max(radius * 1.65, (radius / Math.sin(fitHalf)) * 1.32);
+  const viewDir = new THREE.Vector3(0.62, 0.48, 0.62).normalize();
+  const cameraPosition = center.clone().addScaledVector(viewDir, distance);
+
+  const far = Math.max(120, distance + radius * 28, radius * 60);
+  let near = Math.max(0.002, Math.min(0.5, Math.min(radius * 0.005, distance * 0.0025)));
+  // Mantener relación far/near <= 5e5 para preservar precisión del depth-buffer de 24 bits
+  if (far / near > 5e5) {
+    near = far / 5e5;
+  }
+
+  const minDistance = Math.max(near * 4.0, radius * 0.35);
+  const maxDistance = Math.max(distance * 4.5, radius * 18.0);
+  const maxPanRadius = Math.max(14.0, radius * 8.0);
+  const rawGrid = Math.max(4, radius * 2.6);
+  const pow10 = Math.pow(10, Math.floor(Math.log10(rawGrid)));
+  const gridSize = Math.ceil(rawGrid / pow10) * pow10;
+  const gridY = box.min.y - Math.max(0.08, radius * 0.08);
+  const axesSize = Math.max(1.0, radius * 1.15);
+
+  return {
+    center: [center.x, center.y, center.z],
+    size: [size.x, size.y, size.z],
+    min: [box.min.x, box.min.y, box.min.z],
+    max: [box.max.x, box.max.y, box.max.z],
+    radius,
+    distance,
+    cameraPosition: [cameraPosition.x, cameraPosition.y, cameraPosition.z],
+    near,
+    far,
+    minDistance,
+    maxDistance,
+    maxPanRadius,
+    gridSize,
+    gridY,
+    axesSize,
+  };
 }
