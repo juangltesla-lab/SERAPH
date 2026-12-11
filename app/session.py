@@ -190,44 +190,64 @@ def _latex_or_text_to_sympy_expr(raw: str) -> str:
     return s
 
 
+_NON_1D_CALCULUS_REQUEST_RE = re.compile(
+    r"\b(3d|tridimensional|simulaci[oó]n\s+3d|taza|asa|topol[oó]g\w*|m[oö]bius|cinta\s+de\s+m[oö]bius|"
+    r"toro|toroide|esfera|elipsoide|cilindro|cono|paraboloide|hiperboloide|giroide|helicoide|klein|enneper|"
+    r"superficie|campo\s+escalar|campo\s+vectorial|campo\s+f[ií]sico|campo\s+phi|campo\s+fi|higgs|yukawa|"
+    r"part[ií]cula|geod[eé]sic\w*|schwarzschild|agujero\s+negro|temperatura|calor|cad\b|pieza\s+3d|carcasa|"
+    r"soporte|engranaje|brazo\s+rob[oó]tico|tres\s+cuerpos|n[\s\-]*cuerpos|lorenz|atractor|"
+    r"z\s*(?:\(\s*x\s*,\s*y\s*\))?\s*=|f\s*\(\s*x\s*,\s*y\s*\)\s*=)\b",
+    re.I,
+)
+
+
 def _extract_safe_calculus_expr(user_text: str, model_text: str) -> str:
-    """Extrae una expresión matemática parseable desde el turno o elige una función rica no trivial."""
+    """Extrae ÚNICAMENTE una expresión 1D f(x) explícita y válida; jamás sustituye por una función inventada."""
     from .cognitive.calculus_engine import parse_safe_expression
 
-    for src in (model_text, user_text):
+    # Priorizar siempre la expresión explícita pronunciada/escrita por el usuario
+    for src in (user_text, model_text):
         for m in re.finditer(r"(?:f\s*\(\s*x\s*\)|y)\s*=\s*([^\n\r\\;,$]+(?:\{[^}]+\}[^\n\r;,$]*)?)", src or "", re.I):
             cand = _latex_or_text_to_sympy_expr(m.group(1))
             if not cand or len(cand) > 90:
+                continue
+            # Rechazar expresiones de 2 o 3 variables (z, y) que pertenecen al motor 3D
+            if re.search(r"\b[yz]\b", cand):
                 continue
             try:
                 parse_safe_expression(cand, var="x")
                 return cand
             except Exception:
                 continue
-    combined = f"{user_text} {model_text}".lower()
-    if re.search(r"\b(oscilador|amortiguad|onda|arm[oó]nic|seno|coseno)\b", combined):
-        return "exp(-0.2*x)*sin(2*x)"
-    return "(x**3 - 3*x)/(x**2 + 1)"
+    return ""
 
 
 def _should_auto_run_calculus_lab(user_text: str, model_text: str, executed_tools: list[str]) -> bool:
-    if any(t.startswith("calculus.") for t in executed_tools):
+    """Solo autoriza recuperación de Cálculo Diferencial 1D si el usuario pidió explícitamente cálculo 1D con expresión real.
+
+    JAMÁS intercepta solicitudes 3D, topológicas, CAD, campos físicos ni escenas no reconocidas,
+    y JAMÁS sustituye por f(x) = (x³ - 3x)/(x² + 1).
+    """
+    if any(
+        t.startswith(("calculus.", "sci3d.", "scene.", "runtime.", "cad.", "sim.", "math_studio.", "astro.", "fluid."))
+        for t in executed_tools
+    ):
         return False
     q = (user_text or "").lower()
+    if _NON_1D_CALCULUS_REQUEST_RE.search(q):
+        return False
+    # Exigir que exista una expresión 1D real y parseable antes de abrir Cálculo Diferencial
+    if not _extract_safe_calculus_expr(user_text, model_text):
+        return False
     if re.search(
-        r"\b(concav\w*|inflexi[oó]n|recta\s+tangente|tangente|secante|c[aá]lculo\s+diferencial|"
-        r"puntos?\s+cr[ií]ticos?|pon(?:er|me)?\s+(?:una|alguna)\s+funci[oó]n|trabajar\s+con\s+una\s+funci[oó]n|"
-        r"simular?\s+(?:una\s+|la\s+)?funci[oó]n|grafica(?:r)?\s+(?:la\s+|una\s+)?funci[oó]n)\b",
+        r"\b(concav\w*|inflexi[oó]n|recta\s+tangente|secante|c[aá]lculo\s+diferencial|"
+        r"puntos?\s+cr[ií]ticos?|grafica(?:r)?\s+(?:la\s+)?funci[oó]n|analiz(?:a|ar|emos)\s+(?:la\s+)?funci[oó]n)\b",
         q,
     ):
         return True
-    if re.search(r"\b(funci[oó]n|c[aá]lculo)\b", q) and re.search(
-        r"\b(simul\w*|grafic\w*|laboratorio|analiz\w*|analicemos|derivad\w*|slider|deslizador|divertir)\b",
+    if re.search(r"\bf\s*\(\s*x\s*\)\s*=", q) and re.search(
+        r"\b(grafic\w*|derivad\w*|tangente|concav\w*|laboratorio|analiz\w*)\b",
         q,
-    ):
-        return True
-    if re.search(r"\bno\s+est[aá]s?\s+simulando\b|\bsim[uú]la(?:la|lo)\b", q) and re.search(
-        r"f\s*\(\s*x\s*\)|oscilador|funci[oó]n", (model_text or "").lower()
     ):
         return True
     return False
@@ -3236,33 +3256,34 @@ class Session:
                     full_raw_text = ""
                     if needs_calc_recovery:
                         chosen_expr = _extract_safe_calculus_expr(text, prev_model_draft)
-                        calc_chain: list[tuple[str, dict]] = [
-                            ("calculus.create_function", {"expr": chosen_expr}),
-                            ("calculus.analyze_function", {"expr": chosen_expr, "xmin": -5.0, "xmax": 5.0}),
-                            ("calculus.highlight_region", {"region": "concave_up", "show_critical": True, "show_inflection": True}),
-                            ("calculus.create_tangent", {"x0": 0.5, "show": True}),
-                            ("calculus.animate_parameter", {"param": "x0", "from_val": -3.5, "to_val": 3.5, "speed": 0.8, "direction": "pingpong"}),
-                        ]
-                        for tname, targs in calc_chain:
-                            fc_index += 1
-                            ares = await tool_registry.execute(
-                                tname,
-                                targs,
-                                self._tool_ctx(),
-                                execution_id=f"{self.turn}-crec-{fc_index}",
-                            )
-                            if ares.get("ok"):
-                                executed_tools_in_turn.append(tname)
-                            executed_tool_records.append({
-                                "tool": tname,
-                                "ok": bool(ares.get("ok")),
-                                "summary": ares.get("summary") or ares.get("error", ""),
-                                "data": ares.get("data", {}),
-                                "sipe": ares.get("sipe"),
-                            })
-                            await self._dispatch_ui_events(ares.get("ui_events", []))
-                            if ares.get("summary"):
-                                executed_summaries.append(ares["summary"])
+                        if chosen_expr:
+                            calc_chain: list[tuple[str, dict]] = [
+                                ("calculus.create_function", {"expr": chosen_expr}),
+                                ("calculus.analyze_function", {"expr": chosen_expr, "xmin": -5.0, "xmax": 5.0}),
+                                ("calculus.highlight_region", {"region": "concave_up", "show_critical": True, "show_inflection": True}),
+                                ("calculus.create_tangent", {"x0": 0.5, "show": True}),
+                                ("calculus.animate_parameter", {"param": "x0", "from_val": -3.5, "to_val": 3.5, "speed": 0.8, "direction": "pingpong"}),
+                            ]
+                            for tname, targs in calc_chain:
+                                fc_index += 1
+                                ares = await tool_registry.execute(
+                                    tname,
+                                    targs,
+                                    self._tool_ctx(),
+                                    execution_id=f"{self.turn}-crec-{fc_index}",
+                                )
+                                if ares.get("ok"):
+                                    executed_tools_in_turn.append(tname)
+                                executed_tool_records.append({
+                                    "tool": tname,
+                                    "ok": bool(ares.get("ok")),
+                                    "summary": ares.get("summary") or ares.get("error", ""),
+                                    "data": ares.get("data", {}),
+                                    "sipe": ares.get("sipe"),
+                                })
+                                await self._dispatch_ui_events(ares.get("ui_events", []))
+                                if ares.get("summary"):
+                                    executed_summaries.append(ares["summary"])
                     elif self.astro_viewport_state or re.search(
                         r"\b(estrella|regi[oó]n|zona|seleccion|se[nñ]al|espectr|gr[aá]fic|gaia|simbad|aladin|spherex)\b",
                         text,

@@ -1678,8 +1678,9 @@ def build_scene_from_prompt(prompt: str) -> dict[str, Any]:
     low = _fold(raw)
 
     # 1. Simulación gravitacional de tres cuerpos en 3D (con Hamiltoniano formal completo)
+    # Solo añadir perturbación Yukawa cuando se solicite explícitamente (jamás asumir que campo Phi == Yukawa)
     if re.search(r"\b(tres\s+cuerpos|3\s+cuerpos|three[\s\-]*body|n[\s\-]*cuerpos)\b", low):
-        is_phi = bool(re.search(r"\b(campo\s+phi|campo\s+fi|campo\s+fila|yukawa)\b", low))
+        is_phi = bool(re.search(r"\b(yukawa|brans[\s\-]*dicke|apantallamiento\s+exponencial)\b", low))
         params: dict[str, Any] = {
             "G": {"value": 1.0, "min": 0.2, "max": 3.0, "step": 0.05, "unit": "u³/(u·u²)", "label": "G"},
             "m1": {"value": 1.0, "min": 0.2, "max": 3.0, "step": 0.1, "unit": "M", "label": "Masa m₁"},

@@ -744,11 +744,13 @@ def catalog_simulations() -> list[dict]:
 
 def infer_simulation_kind(topic_text: str) -> str | None:
     q = _norm(topic_text)
+    # SOLO activar el modelo efectivo Yukawa/Brans-Dicke cuando se solicite explícitamente Yukawa o Brans-Dicke.
+    # JAMÁS forzar un potencial de Yukawa ante menciones abiertas del campo Phi de Juan sin ecuación definida.
     if (
-        any(k in q for k in ("yukawa", "brans-dicke", "escalar-tensor", "potencial efectivo", "perturbacion gravitacional"))
+        any(k in q for k in ("yukawa", "brans-dicke", "escalar-tensor"))
         or (
             any(k in q for k in ("campo phi", "campo fi"))
-            and any(k in q for k in ("yukawa", "newton", "perturbacion", "potencial", "acoplamiento", "contrasta", "efectiv"))
+            and any(k in q for k in ("yukawa", "brans-dicke", "apantallamiento", "termino exponencial"))
         )
     ):
         return "phi_gravity_perturbation"

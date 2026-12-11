@@ -710,7 +710,9 @@ class FastCommandRouter:
         )
         if m_plot and not re.search(r"\b(y\s+explica|detalladamente|paso\s+a\s+paso)\b", q) and not re.search(
             r"\b(esfera|elipsoide|toro|toroide|anillo|mobius|helicoide|giroide|cilindro|cono|paraboloide|hiperboloide|"
-            r"superficie|campo\s+escalar|campo\s+vectorial|campo\s+phi|campo\s+fi|z\s*=|f\s*\(\s*x\s*,\s*y\s*\))\b",
+            r"taza|asa|topologic\w*|particula|geodesic\w*|schwarzschild|agujero\s+negro|temperatura|calor|3d|cad\b|"
+            r"superficie|campo\s+escalar|campo\s+vectorial|campo\s+fisico|campo\s+phi|campo\s+fi|higgs|yukawa|"
+            r"z\s*=|f\s*\(\s*x\s*,\s*y\s*\))\b",
             q,
         ):
             expr_cand = spoken_spanish_to_expr(m_plot.group(1))
