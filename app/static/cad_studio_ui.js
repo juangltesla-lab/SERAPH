@@ -600,14 +600,39 @@ export function mountCadStudio(container, { initialModel = null, gestureManager 
     broadcastHologramSync("state");
   }
   function applyZoom(factor = 1.0) {
-    if (!camera || !controls) return;
+    if (!camera || !controls) return false;
     const f = Math.max(0.75, Math.min(1.35, Number(factor) || 1.0));
     _offset.copy(camera.position).sub(controls.target);
-    _offset.setLength(Math.max(controls.minDistance, Math.min(controls.maxDistance, _offset.length() * f)));
+    const minD = Math.max(1.8, controls.minDistance || 2.0);
+    const maxD = Math.min(22.0, controls.maxDistance || 20.0);
+    _offset.setLength(Math.max(minD, Math.min(maxD, _offset.length() * f)));
     camera.position.copy(controls.target).add(_offset);
     camera.lookAt(controls.target);
     controls.update();
     broadcastHologramSync("state");
+    return true;
+  }
+  const _panDelta = new THREE.Vector3();
+  function applyPan({ dx = 0, dy = 0 } = {}) {
+    if (!camera || !controls) return false;
+    const dist = Math.max(1.5, camera.position.distanceTo(controls.target));
+    const scale = dist * 0.42;
+    _camRight.set(1, 0, 0).applyQuaternion(camera.quaternion).normalize();
+    _camUp.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
+    _panDelta.set(0, 0, 0)
+      .addScaledVector(_camRight, -(Number(dx) || 0) * scale)
+      .addScaledVector(_camUp, (Number(dy) || 0) * scale);
+    const nextTarget = controls.target.clone().add(_panDelta);
+    if (nextTarget.length() > 14.0) {
+      nextTarget.setLength(14.0);
+      _panDelta.copy(nextTarget).sub(controls.target);
+    }
+    controls.target.add(_panDelta);
+    camera.position.add(_panDelta);
+    camera.lookAt(controls.target);
+    controls.update();
+    broadcastHologramSync("state");
+    return true;
   }
 
   function renderLoop() {
@@ -666,6 +691,7 @@ export function mountCadStudio(container, { initialModel = null, gestureManager 
     mutateDimensions,
     applyRotation,
     applyZoom,
+    applyPan,
     nudgeExplode(deltaNorm = 0) {
       explodeFactor = Math.max(0, Math.min(1.5, explodeFactor + Number(deltaNorm || 0) * 0.5));
       explodeCtrl.inp.value = explodeFactor.toFixed(2);

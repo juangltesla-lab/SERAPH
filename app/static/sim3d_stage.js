@@ -216,7 +216,7 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
 
   // Barra inferior de telemetría de rendimiento real
   const hudBottom = el("div", undefined, "sim3d-hud-bottom");
-  const hintSpan = el("span", "Ratón/rueda siempre activos · Pellizca (pulgar + índice) para rotar con gestos.", "sim3d-hint");
+  const hintSpan = el("span", "Ratón/rueda siempre activos · 1 mano (pinza): rotación 360° · 2 manos (pinzas): zoom y paneo.", "sim3d-hint");
   const perfSpan = el("span", "Render: -- FPS · Inferencia: inactiva", "sim3d-perf");
   perfSpan.id = "sim3d-perf-badge";
   hudBottom.append(hintSpan, perfSpan);
