@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import hashlib
 import math
 import re
 import time
@@ -2132,6 +2133,99 @@ class UnresolvedScientificSceneError(ValueError):
         self.analysis = dict(analysis or {})
 
 
+class StaleSceneRevisionError(ValueError):
+    """Error explícito cuando una edición/recomputo llega con `scene_id` o `expected_revision` obsoletos."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        scene_id: str = "",
+        expected_revision: int | None = None,
+        current_revision: int | None = None,
+        request_id: str = "",
+    ):
+        super().__init__(message)
+        self.status = "stale_revision"
+        self.scene_id = str(scene_id or "")
+        self.expected_revision = expected_revision
+        self.current_revision = current_revision
+        self.request_id = str(request_id or "")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "status": "stale_revision",
+            "error": str(self),
+            "scene_id": self.scene_id,
+            "expected_revision": self.expected_revision,
+            "current_revision": self.current_revision,
+            "request_id": self.request_id,
+        }
+
+
+def compute_scene_model_fingerprint(payload: dict[str, Any] | None) -> str:
+    """Huella determinista de la geometría, materiales, overlays y línea temporal de una escena 3D.
+
+    Permite verificar de forma rigurosa si una edición produjo un cambio real en el modelo
+    (`effective_change`) o si el resultado físico/visual permaneció inalterado (`no_op`).
+    """
+    if not isinstance(payload, dict):
+        return ""
+    h = hashlib.sha256()
+
+    def _upd(obj: Any) -> None:
+        h.update(repr(obj).encode("utf-8", errors="ignore"))
+        h.update(b"\x1f")
+
+    _upd(payload.get("title") or "")
+    _upd(payload.get("description") or "")
+    _upd(payload.get("representation_mode") or "solid")
+    _upd(bool(payload.get("show_gradient", False)))
+    _upd(bool(payload.get("show_tangent_plane", False)))
+    _upd(payload.get("tangent_point"))
+    _upd(payload.get("gradient_point"))
+    _upd(bool(payload.get("show_normals", False)))
+    _upd(bool(payload.get("show_level_curves", False)))
+    _upd(bool(payload.get("show_field_lines", True)))
+    _upd(payload.get("cross_section"))
+    _upd(payload.get("timeline"))
+    _upd(payload.get("equations"))
+
+    for g in payload.get("geometries") or []:
+        if not isinstance(g, dict):
+            continue
+        _upd((g.get("id"), g.get("kind"), g.get("name"), g.get("color"), g.get("material")))
+        verts = g.get("vertices") or []
+        if verts:
+            arr = np.asarray(verts, dtype=np.float64)
+            step = max(1, len(arr) // 96)
+            sample = np.round(arr[::step], 5).tolist()
+            _upd((len(arr), round(float(np.sum(arr)), 5), round(float(np.sum(arr * arr)), 5), sample))
+        idx = g.get("indices") or []
+        if idx:
+            iarr = np.asarray(idx, dtype=np.int64)
+            step_i = max(1, len(iarr) // 64)
+            _upd((len(iarr), int(np.sum(iarr)), iarr[::step_i].tolist()))
+        cols = g.get("colors") or []
+        if cols:
+            carr = np.asarray(cols, dtype=np.float64)
+            _upd((len(carr), round(float(np.sum(carr)), 4)))
+        pts = g.get("points") or []
+        if pts:
+            _upd(pts[:32])
+        vecs = g.get("vectors") or []
+        if vecs:
+            _upd((len(vecs), vecs[:16]))
+        bodies = g.get("bodies") or []
+        if bodies:
+            _upd(bodies)
+        frames = g.get("frames") or []
+        if frames:
+            _upd((len(frames), frames[0], frames[len(frames) // 2], frames[-1]))
+    return h.hexdigest()
+
+
 _ANALOGY_AUTH_RE = re.compile(
     r"\b(autoriz\w*\s+(?:la\s+)?analog[ií]a|usa(?:r)?\s+(?:la\s+|una\s+)?analog[ií]a|"
     r"como\s+analog[ií]a(?:\s+cl[aá]sica|\s+pedag[oó]gica)?|acepto\s+(?:la\s+)?analog[ií]a|"
@@ -3135,6 +3229,66 @@ class ScientificSceneSessionStore:
     camera_state: dict[str, Any] | None = None
     sim_time: float = 0.0
     sim_playing: bool = True
+    last_request_id: str = ""
+
+    def _validate_version_guard(
+        self,
+        *,
+        scene_id: str | None = None,
+        expected_revision: int | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        req = str(request_id or "")
+        if self.active_payload is None:
+            if expected_revision is not None and int(expected_revision) > 0:
+                raise StaleSceneRevisionError(
+                    f"Revisión esperada ({expected_revision}) no coincide porque no hay una escena activa.",
+                    scene_id=str(scene_id or ""),
+                    expected_revision=int(expected_revision),
+                    current_revision=0,
+                    request_id=req,
+                )
+            return
+        cur_sid = str(self.active_payload.get("scene_id") or "")
+        cur_rev = int(self.active_payload.get("revision") or 1)
+        if scene_id is not None and str(scene_id).strip() and str(scene_id).strip() != cur_sid:
+            raise StaleSceneRevisionError(
+                f"Identificador de escena obsoleto: se esperaba '{scene_id}', pero la escena activa es '{cur_sid}' (rev.{cur_rev}).",
+                scene_id=str(scene_id),
+                expected_revision=int(expected_revision) if expected_revision is not None else None,
+                current_revision=cur_rev,
+                request_id=req,
+            )
+        if expected_revision is not None and int(expected_revision) != cur_rev:
+            raise StaleSceneRevisionError(
+                f"Revisión obsoleta para '{cur_sid}': se esperaba rev.{int(expected_revision)}, pero la revisión activa es rev.{cur_rev}.",
+                scene_id=cur_sid,
+                expected_revision=int(expected_revision),
+                current_revision=cur_rev,
+                request_id=req,
+            )
+
+    def _stamp_payload(
+        self,
+        payload: dict[str, Any],
+        *,
+        request_id: str | None = None,
+        edit_outcome: str = "effective_change",
+        no_op_reason: str = "",
+    ) -> dict[str, Any]:
+        req = str(request_id or payload.get("request_id") or f"sci3d-{uuid.uuid4().hex[:10]}")
+        out = dict(payload)
+        out["request_id"] = req
+        out["edit_outcome"] = edit_outcome
+        if no_op_reason:
+            out["no_op_reason"] = no_op_reason
+        else:
+            out.pop("no_op_reason", None)
+        out["model_fingerprint"] = compute_scene_model_fingerprint(out)
+        if self.camera_state:
+            out["camera_state"] = copy.deepcopy(self.camera_state)
+        self.last_request_id = req
+        return out
 
     def _push_history(self) -> None:
         if self.active_payload is not None:
@@ -3175,19 +3329,32 @@ class ScientificSceneSessionStore:
         updated["spec"] = next_spec
         return updated
 
-    def set_scene(self, payload: dict[str, Any]) -> dict[str, Any]:
-        self._push_history()
-        if self.camera_state and not payload.get("camera_state"):
-            payload = dict(payload, camera_state=copy.deepcopy(self.camera_state))
-        self.active_payload = payload
-        return payload
+    def set_scene(
+        self,
+        payload: dict[str, Any],
+        *,
+        request_id: str | None = None,
+        edit_outcome: str = "effective_change",
+        push_history: bool = True,
+    ) -> dict[str, Any]:
+        if push_history:
+            self._push_history()
+        stamped = self._stamp_payload(payload, request_id=request_id, edit_outcome=edit_outcome)
+        self.active_payload = stamped
+        return stamped
 
     # --- 1. create_scene ---
-    def create_scene(self, spec_or_payload: dict[str, Any], *, resolution: str = "standard") -> dict[str, Any]:
+    def create_scene(
+        self,
+        spec_or_payload: dict[str, Any],
+        *,
+        resolution: str = "standard",
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
         if isinstance(spec_or_payload, dict) and spec_or_payload.get("schema_version") == SCHEMA_VERSION and spec_or_payload.get("geometries"):
-            return self.set_scene(spec_or_payload)
+            return self.set_scene(spec_or_payload, request_id=request_id, edit_outcome="effective_change")
         compiled = compile_scientific_scene(spec_or_payload, resolution=resolution)
-        return self.set_scene(compiled)
+        return self.set_scene(compiled, request_id=request_id, edit_outcome="effective_change")
 
     # --- 2. get_active_scene ---
     def get_active_scene(self) -> dict[str, Any] | None:
@@ -3252,7 +3419,15 @@ class ScientificSceneSessionStore:
         }
 
     # --- 4. update_scene ---
-    def update_scene(self, patch: dict[str, Any], *, resolution: str = "standard") -> dict[str, Any]:
+    def update_scene(
+        self,
+        patch: dict[str, Any],
+        *,
+        resolution: str = "standard",
+        request_id: str | None = None,
+        scene_id: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(patch, dict):
             raise ValueError("`patch` debe ser un diccionario.")
         return self.mutate(
@@ -3269,12 +3444,25 @@ class ScientificSceneSessionStore:
             title=patch.get("title"),
             description=patch.get("description"),
             resolution=resolution,
+            request_id=request_id,
+            scene_id=scene_id,
+            expected_revision=expected_revision,
         )
 
     # --- 5. add_object ---
-    def add_object(self, obj_spec: dict[str, Any], *, extra_params: dict[str, Any] | None = None, resolution: str = "standard") -> dict[str, Any]:
+    def add_object(
+        self,
+        obj_spec: dict[str, Any],
+        *,
+        extra_params: dict[str, Any] | None = None,
+        resolution: str = "standard",
+        request_id: str | None = None,
+        scene_id: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(obj_spec, dict) or not (obj_spec.get("type") or obj_spec.get("kind")):
             raise ValueError("Se requiere un objeto con `type` o `kind` válido.")
+        self._validate_version_guard(scene_id=scene_id, expected_revision=expected_revision, request_id=request_id)
         new_obj = copy.deepcopy(obj_spec)
         if self.active_payload is None:
             if not new_obj.get("id"):
@@ -3285,7 +3473,7 @@ class ScientificSceneSessionStore:
                 "parameters": copy.deepcopy(extra_params or {}),
                 "objects": [new_obj],
             }
-            return self.create_scene(spec, resolution=resolution)
+            return self.create_scene(spec, resolution=resolution, request_id=request_id)
 
         next_spec = self._next_spec_base()
         objs = list(next_spec.get("objects") or [])
@@ -3313,13 +3501,24 @@ class ScientificSceneSessionStore:
                     params[pk] = pv
             next_spec["parameters"] = params
         compiled = self._compile_or_preserve_runtime(next_spec, resolution=resolution)
-        return self.set_scene(compiled)
+        return self.set_scene(compiled, request_id=request_id, edit_outcome="effective_change")
 
     # --- 6. modify_object ---
-    def modify_object(self, object_id: str, patch: dict[str, Any], *, resolution: str = "standard") -> dict[str, Any]:
+    def modify_object(
+        self,
+        object_id: str,
+        patch: dict[str, Any],
+        *,
+        resolution: str = "standard",
+        request_id: str | None = None,
+        scene_id: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
         oid = str(object_id or "").strip()
         if not oid or not isinstance(patch, dict):
             raise ValueError("Se requiere `object_id` y `patch` válido para modificar un objeto.")
+        self._validate_version_guard(scene_id=scene_id, expected_revision=expected_revision, request_id=request_id)
+        prev_fp = compute_scene_model_fingerprint(self.active_payload)
         next_spec = self._next_spec_base()
         objs = list(next_spec.get("objects") or [])
         found = False
@@ -3336,11 +3535,28 @@ class ScientificSceneSessionStore:
             raise ValueError(f"No se encontró el objeto '{oid}' en la escena activa.")
         next_spec["objects"] = objs
         compiled = self._compile_or_preserve_runtime(next_spec, resolution=resolution)
-        return self.set_scene(compiled)
+        if compute_scene_model_fingerprint(compiled) == prev_fp:
+            return self._stamp_payload(
+                self.active_payload,
+                request_id=request_id,
+                edit_outcome="no_op",
+                no_op_reason="object_unchanged",
+            )
+        return self.set_scene(compiled, request_id=request_id, edit_outcome="effective_change")
 
     # --- 7. remove_object ---
-    def remove_object(self, object_id: str, *, remove_dependents: bool = True, resolution: str = "standard") -> dict[str, Any]:
+    def remove_object(
+        self,
+        object_id: str,
+        *,
+        remove_dependents: bool = True,
+        resolution: str = "standard",
+        request_id: str | None = None,
+        scene_id: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
         oid = str(object_id or "").strip()
+        self._validate_version_guard(scene_id=scene_id, expected_revision=expected_revision, request_id=request_id)
         next_spec = self._next_spec_base()
         orig_objs = list(next_spec.get("objects") or [])
         kept = [
@@ -3354,16 +3570,24 @@ class ScientificSceneSessionStore:
             raise ValueError("No se puede dejar la escena vacía sin al menos un objeto.")
         next_spec["objects"] = kept
         compiled = self._compile_or_preserve_runtime(next_spec, resolution=resolution)
-        return self.set_scene(compiled)
+        return self.set_scene(compiled, request_id=request_id, edit_outcome="effective_change")
 
     # --- 8. add_particle ---
-    def add_particle(self, particle_spec: dict[str, Any], *, resolution: str = "standard") -> dict[str, Any]:
+    def add_particle(
+        self,
+        particle_spec: dict[str, Any],
+        *,
+        resolution: str = "standard",
+        request_id: str | None = None,
+        scene_id: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        self._validate_version_guard(scene_id=scene_id, expected_revision=expected_revision, request_id=request_id)
         ps = copy.deepcopy(particle_spec or {})
         ps["type"] = "particle_motion"
         ps["emit_particle"] = True
         regime = str(ps.get("motion_regime") or "").lower().strip()
         if not regime:
-            # Inferir régimen si hay superficie activa y no se dieron fuerzas/EDO/geodésica
             if ps.get("force_expr"):
                 regime = "force_field"
             elif ps.get("ode_expr"):
@@ -3393,24 +3617,67 @@ class ScientificSceneSessionStore:
                 "label": "Velocidad partícula",
             }
         }
-        return self.add_object(ps, extra_params=extra_params, resolution=resolution)
+        return self.add_object(
+            ps,
+            extra_params=extra_params,
+            resolution=resolution,
+            request_id=request_id,
+            scene_id=scene_id,
+            expected_revision=expected_revision,
+        )
 
     # --- 9. add_trajectory ---
-    def add_trajectory(self, trajectory_spec: dict[str, Any], *, resolution: str = "standard") -> dict[str, Any]:
+    def add_trajectory(
+        self,
+        trajectory_spec: dict[str, Any],
+        *,
+        resolution: str = "standard",
+        request_id: str | None = None,
+        scene_id: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        self._validate_version_guard(scene_id=scene_id, expected_revision=expected_revision, request_id=request_id)
         ts = copy.deepcopy(trajectory_spec or {})
         if ts.get("motion_regime") or ts.get("parent_object_id") or ts.get("force_expr") or ts.get("ode_expr") or ts.get("geodesic_type"):
             ts["type"] = "particle_motion"
             ts.setdefault("emit_particle", bool(ts.get("with_particle", False)))
         else:
             ts.setdefault("type", "parametric_curve")
-        return self.add_object(ts, resolution=resolution)
+        return self.add_object(
+            ts,
+            resolution=resolution,
+            request_id=request_id,
+            scene_id=scene_id,
+            expected_revision=expected_revision,
+        )
 
     # --- 10. update_parameter ---
-    def update_parameter(self, param_updates: dict[str, float], *, resolution: str = "standard") -> dict[str, Any]:
-        return self.mutate(param_updates=param_updates, resolution=resolution)
+    def update_parameter(
+        self,
+        param_updates: dict[str, float],
+        *,
+        resolution: str = "standard",
+        request_id: str | None = None,
+        scene_id: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        return self.mutate(
+            param_updates=param_updates,
+            resolution=resolution,
+            request_id=request_id,
+            scene_id=scene_id,
+            expected_revision=expected_revision,
+        )
 
     # --- 11. change_representation ---
-    def change_representation(self, mode: str) -> dict[str, Any]:
+    def change_representation(
+        self,
+        mode: str,
+        *,
+        request_id: str | None = None,
+        scene_id: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
         m = str(mode or "solid").lower().strip()
         aliases = {"solido": "solid", "sólido": "solid", "malla": "wireframe", "alambre": "wireframe", "puntos": "points", "lineas": "lines", "líneas": "lines", "transparente": "transparent", "cristal": "transparent"}
         m = aliases.get(m, m)
@@ -3418,6 +3685,15 @@ class ScientificSceneSessionStore:
             raise ValueError(f"Modo de representación no válido: '{mode}'. Usa solid, wireframe, points, lines o transparent.")
         if self.active_payload is None:
             raise ValueError("No hay una escena 3D activa.")
+        self._validate_version_guard(scene_id=scene_id, expected_revision=expected_revision, request_id=request_id)
+        cur_m = str(self.active_payload.get("representation_mode") or "solid").lower().strip()
+        if m == cur_m:
+            return self._stamp_payload(
+                self.active_payload,
+                request_id=request_id,
+                edit_outcome="no_op",
+                no_op_reason="representation_unchanged",
+            )
         self._push_history()
         updated = copy.deepcopy(self.active_payload)
         updated["representation_mode"] = m
@@ -3425,8 +3701,9 @@ class ScientificSceneSessionStore:
         if isinstance(updated.get("spec"), dict):
             updated["spec"]["representation_mode"] = m
             updated["spec"]["revision"] = updated["revision"]
-        self.active_payload = updated
-        return updated
+        stamped = self._stamp_payload(updated, request_id=request_id, edit_outcome="effective_change")
+        self.active_payload = stamped
+        return stamped
 
     # --- 12. set_camera ---
     def set_camera(self, camera_state: dict[str, Any]) -> dict[str, Any]:
@@ -3466,21 +3743,61 @@ class ScientificSceneSessionStore:
         title: str | None = None,
         description: str | None = None,
         resolution: str = "standard",
+        request_id: str | None = None,
+        scene_id: str | None = None,
+        expected_revision: int | None = None,
     ) -> dict[str, Any]:
         if not self.active_payload or not isinstance(self.active_payload.get("spec"), dict):
             raise ValueError("No hay una escena científica dinámica activa para modificar.")
+        self._validate_version_guard(scene_id=scene_id, expected_revision=expected_revision, request_id=request_id)
+        prev_fp = compute_scene_model_fingerprint(self.active_payload)
         next_spec = self._next_spec_base()
         params = dict(next_spec.get("parameters") or {})
+        any_param_changed = False
+        changed_param_keys: list[str] = []
+
         if param_updates:
-            for k, val in param_updates.items():
+            available_keys = list(params.keys())
+            for raw_k, val in param_updates.items():
+                k = str(raw_k).strip()
+                if k not in params:
+                    avail = ", ".join(available_keys) if available_keys else "(ninguno)"
+                    raise ValueError(
+                        f"El parámetro '{k}' no existe en el modelo activo «{self.active_payload.get('title', '')}». "
+                        f"Parámetros disponibles: {avail}."
+                    )
                 fval = float(val)
-                if k in params and isinstance(params[k], dict):
-                    pmin = min(float(params[k].get("min", fval - 2.0)), fval)
-                    pmax = max(float(params[k].get("max", fval + 2.0)), fval)
-                    params[k] = {**params[k], "value": fval, "min": pmin, "max": pmax}
+                if not math.isfinite(fval):
+                    raise ValueError(f"Valor no finito para el parámetro '{k}': {val}.")
+                old_entry = params[k]
+                old_val = float(old_entry.get("value")) if isinstance(old_entry, dict) and "value" in old_entry else float(old_entry)
+                if abs(fval - old_val) > 1e-12:
+                    any_param_changed = True
+                    changed_param_keys.append(k)
+                if isinstance(old_entry, dict):
+                    pmin = min(float(old_entry.get("min", fval - 2.0)), fval)
+                    pmax = max(float(old_entry.get("max", fval + 2.0)), fval)
+                    params[k] = {**old_entry, "value": fval, "min": pmin, "max": pmax}
                 else:
                     params[k] = {"value": fval, "min": round(fval - max(2.0, abs(fval)), 2), "max": round(fval + max(2.0, abs(fval)), 2), "step": 0.05, "label": k}
             next_spec["parameters"] = params
+
+        non_param_requested = any(
+            v is not None
+            for v in (
+                show_gradient, gradient_point, show_tangent_plane, tangent_point,
+                show_normals, show_level_curves, show_field_lines, cross_section,
+                representation_mode, title, description,
+            )
+        )
+        if param_updates and not any_param_changed and not non_param_requested:
+            return self._stamp_payload(
+                self.active_payload,
+                request_id=request_id,
+                edit_outcome="no_op",
+                no_op_reason="unchanged_parameter_value",
+            )
+
         if show_gradient is not None:
             next_spec["show_gradient"] = bool(show_gradient)
         if gradient_point is not None:
@@ -3506,42 +3823,167 @@ class ScientificSceneSessionStore:
             }
         if representation_mode is not None:
             m = str(representation_mode).lower().strip()
-            if m in VALID_REPRESENTATION_MODES:
-                next_spec["representation_mode"] = m
+            if m not in VALID_REPRESENTATION_MODES:
+                raise ValueError(f"Modo de representación no válido: '{representation_mode}'.")
+            next_spec["representation_mode"] = m
         if title is not None:
             next_spec["title"] = str(title)
         if description is not None:
             next_spec["description"] = str(description)
 
         compiled = self._compile_or_preserve_runtime(next_spec, resolution=resolution)
-        return self.set_scene(compiled)
+        new_fp = compute_scene_model_fingerprint(compiled)
+        if new_fp == prev_fp:
+            if any_param_changed and not non_param_requested:
+                raise ValueError(
+                    f"El parámetro {', '.join(changed_param_keys)} existe en los metadatos pero no afecta a la geometría ni a los diagnósticos del modelo activo."
+                )
+            return self._stamp_payload(
+                self.active_payload,
+                request_id=request_id,
+                edit_outcome="no_op",
+                no_op_reason="state_unchanged",
+            )
+        return self.set_scene(compiled, request_id=request_id, edit_outcome="effective_change")
 
     # --- 14. undo ---
-    def undo(self) -> dict[str, Any]:
+    def undo(
+        self,
+        *,
+        request_id: str | None = None,
+        scene_id: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
         if not self.history:
             raise ValueError("No hay un estado previo registrado para restaurar.")
+        self._validate_version_guard(scene_id=scene_id, expected_revision=expected_revision, request_id=request_id)
         if self.active_payload is not None:
             self.redo_stack.append(copy.deepcopy(self.active_payload))
             if len(self.redo_stack) > 25:
                 self.redo_stack.pop(0)
         prev = self.history.pop()
         if isinstance(prev, dict) and prev.get("schema_version") == SCHEMA_VERSION and prev.get("geometries"):
-            self.active_payload = prev
+            restored = prev
         else:
-            self.active_payload = compile_scientific_scene(prev, resolution="standard")
-        return self.active_payload
+            restored = compile_scientific_scene(prev, resolution="standard")
+        stamped = self._stamp_payload(restored, request_id=request_id, edit_outcome="effective_change")
+        self.active_payload = stamped
+        return stamped
 
     # --- 15. redo ---
-    def redo(self) -> dict[str, Any]:
+    def redo(
+        self,
+        *,
+        request_id: str | None = None,
+        scene_id: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
         if not self.redo_stack:
             raise ValueError("No hay un estado posterior registrado para rehacer.")
+        self._validate_version_guard(scene_id=scene_id, expected_revision=expected_revision, request_id=request_id)
         if self.active_payload is not None:
             self.history.append(copy.deepcopy(self.active_payload))
             if len(self.history) > 25:
                 self.history.pop(0)
         nxt = self.redo_stack.pop()
         if isinstance(nxt, dict) and nxt.get("schema_version") == SCHEMA_VERSION and nxt.get("geometries"):
-            self.active_payload = nxt
+            restored = nxt
         else:
-            self.active_payload = compile_scientific_scene(nxt, resolution="standard")
-        return self.active_payload
+            restored = compile_scientific_scene(nxt, resolution="standard")
+        stamped = self._stamp_payload(restored, request_id=request_id, edit_outcome="effective_change")
+        self.active_payload = stamped
+        return stamped
+
+    def apply_operation(
+        self,
+        op: str,
+        args: dict[str, Any] | None = None,
+        *,
+        request_id: str | None = None,
+        scene_id: str | None = None,
+        expected_revision: int | None = None,
+        resolution: str = "standard",
+    ) -> dict[str, Any]:
+        """Despachador unificado de crear/editar/deshacer/rehacer con `request_id`, `scene_id` y `expected_revision`."""
+        a = dict(args or {})
+        req_id = str(request_id or a.get("request_id") or f"sci3d-{uuid.uuid4().hex[:10]}")
+        sid = scene_id if scene_id is not None else a.get("scene_id")
+        exp_rev = expected_revision if expected_revision is not None else a.get("expected_revision")
+        if exp_rev is not None:
+            exp_rev = int(exp_rev)
+        action = str(op or "").strip().lower()
+
+        if action == "create_scene":
+            spec = a.get("specification") or a.get("spec")
+            if not isinstance(spec, dict):
+                raise ValueError("`create_scene` requiere `specification` o `spec`.")
+            scene = self.create_scene(spec, resolution=resolution, request_id=req_id)
+        elif action == "update_scene":
+            patch = a.get("patch") if isinstance(a.get("patch"), dict) else a
+            scene = self.update_scene(patch, resolution=resolution, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
+        elif action == "mutate":
+            scene = self.mutate(
+                param_updates=a.get("parameters") or a.get("param_updates"),
+                show_gradient=a.get("show_gradient"),
+                gradient_point=a.get("gradient_point"),
+                show_tangent_plane=a.get("show_tangent_plane"),
+                tangent_point=a.get("tangent_point"),
+                show_normals=a.get("show_normals"),
+                show_level_curves=a.get("show_level_curves"),
+                show_field_lines=a.get("show_field_lines"),
+                cross_section=a.get("cross_section"),
+                representation_mode=a.get("representation_mode"),
+                title=a.get("title"),
+                description=a.get("description"),
+                resolution=resolution,
+                request_id=req_id,
+                scene_id=sid,
+                expected_revision=exp_rev,
+            )
+        elif action == "add_object":
+            obj = a.get("specification") or a.get("object") or a
+            scene = self.add_object(obj, resolution=resolution, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
+        elif action == "modify_object":
+            scene = self.modify_object(
+                str(a.get("object_id") or ""),
+                a.get("patch") or {},
+                resolution=resolution,
+                request_id=req_id,
+                scene_id=sid,
+                expected_revision=exp_rev,
+            )
+        elif action == "remove_object":
+            scene = self.remove_object(
+                str(a.get("object_id") or ""),
+                resolution=resolution,
+                request_id=req_id,
+                scene_id=sid,
+                expected_revision=exp_rev,
+            )
+        elif action == "add_particle":
+            scene = self.add_particle(a.get("particle") or a, resolution=resolution, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
+        elif action == "add_trajectory":
+            scene = self.add_trajectory(a.get("trajectory") or a, resolution=resolution, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
+        elif action == "update_parameter":
+            updates = a.get("parameters") if isinstance(a.get("parameters"), dict) else {str(a.get("name")): float(a.get("value"))}
+            scene = self.update_parameter(updates, resolution=resolution, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
+        elif action == "change_representation":
+            scene = self.change_representation(str(a.get("mode") or "solid"), request_id=req_id, scene_id=sid, expected_revision=exp_rev)
+        elif action == "undo":
+            scene = self.undo(request_id=req_id, scene_id=sid, expected_revision=exp_rev)
+        elif action == "redo":
+            scene = self.redo(request_id=req_id, scene_id=sid, expected_revision=exp_rev)
+        else:
+            raise ValueError(f"Operación incremental desconocida: '{action}'")
+
+        outcome = str(scene.get("edit_outcome") or "effective_change")
+        return {
+            "ok": True,
+            "status": outcome,
+            "request_id": str(scene.get("request_id") or req_id),
+            "scene_id": str(scene.get("scene_id") or ""),
+            "revision": int(scene.get("revision") or 1),
+            "expected_revision": exp_rev,
+            "no_op_reason": str(scene.get("no_op_reason") or ""),
+            "scene": scene,
+        }

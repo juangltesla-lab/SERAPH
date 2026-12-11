@@ -1934,47 +1934,40 @@ class Session:
                     reply = f"Actualizado {cmd.get('param_name')} a {cmd.get('param_value'):g}."
             else:
                 try:
-                    req_id = f"sci3d-{uuid4().hex[:10]}"
+                    req_id = str(cmd.get("request_id") or f"sci3d-{uuid4().hex[:10]}")
+                    exp_sid = str(cmd.get("scene_id") or (store.active_payload.get("scene_id") if store.active_payload else "") or "") or None
+                    exp_rev = int(cmd["expected_revision"]) if cmd.get("expected_revision") is not None else (
+                        int(store.active_payload.get("revision") or 1) if (store.active_payload and action != "sci3d_build") else None
+                    )
                     if action == "sci3d_build":
                         compiled = await build_scene_from_prompt_async(
                             str(cmd.get("prompt") or ""),
                             existing_scene=store.active_payload,
                         )
-                        store.set_scene(compiled)
+                        compiled = store.set_scene(compiled, request_id=req_id, edit_outcome="effective_change")
                         reply = f"{compiled['title']} lista en el Laboratorio."
                     elif action == "sci3d_mutate":
-                        if cmd.get("tangent_point") is not None or cmd.get("gradient_point") is not None or cmd.get("show_normals") is not None or cmd.get("show_level_curves") is not None:
-                            if not store.active_payload or not isinstance(store.active_payload.get("spec"), dict):
-                                raise ValueError("No hay una escena 3D activa para modificar.")
-                            import copy as _copy
-                            next_spec = _copy.deepcopy(store.active_payload["spec"])
-                            next_spec["scene_id"] = store.active_payload["scene_id"]
-                            next_spec["revision"] = int(store.active_payload.get("revision") or 1) + 1
-                            if cmd.get("show_gradient") is not None:
-                                next_spec["show_gradient"] = bool(cmd["show_gradient"])
-                            if cmd.get("gradient_point") is not None:
-                                next_spec["gradient_point"] = list(cmd["gradient_point"])
-                            if cmd.get("tangent_point") is not None:
-                                next_spec["tangent_point"] = list(cmd["tangent_point"])
-                                next_spec["show_tangent_plane"] = bool(cmd.get("show_tangent_plane", True))
-                            if cmd.get("show_normals") is not None:
-                                next_spec["show_normals"] = bool(cmd["show_normals"])
-                            if cmd.get("show_level_curves") is not None:
-                                next_spec["show_level_curves"] = bool(cmd["show_level_curves"])
-                            compiled = await asyncio.to_thread(compile_scientific_scene, next_spec)
-                            store.set_scene(compiled)
-                            tp_info = (compiled.get("diagnostics") or {}).get("tangent_plane") or {}
-                            gr_info = (compiled.get("diagnostics") or {}).get("gradient_at_point") or {}
-                            if cmd.get("tangent_point") is not None and tp_info.get("equation_text"):
-                                reply = f"Plano tangente visible: {tp_info['equation_text']}."
-                            elif cmd.get("gradient_point") is not None and gr_info:
-                                reply = f"Gradiente en ({gr_info['x0']:g}, {gr_info['y0']:g}): ({gr_info['gx']:g}, {gr_info['gy']:g})."
-                        else:
-                            compiled = await asyncio.to_thread(
-                                store.mutate,
-                                show_gradient=cmd.get("show_gradient"),
-                                cross_section=cmd.get("cross_section"),
-                            )
+                        compiled = await asyncio.to_thread(
+                            store.mutate,
+                            show_gradient=cmd.get("show_gradient"),
+                            gradient_point=cmd.get("gradient_point"),
+                            show_tangent_plane=cmd.get("show_tangent_plane"),
+                            tangent_point=cmd.get("tangent_point"),
+                            show_normals=cmd.get("show_normals"),
+                            show_level_curves=cmd.get("show_level_curves"),
+                            cross_section=cmd.get("cross_section"),
+                            request_id=req_id,
+                            scene_id=exp_sid,
+                            expected_revision=exp_rev,
+                        )
+                        tp_info = (compiled.get("diagnostics") or {}).get("tangent_plane") or {}
+                        gr_info = (compiled.get("diagnostics") or {}).get("gradient_at_point") or {}
+                        if compiled.get("edit_outcome") == "no_op":
+                            reply = f"Sin cambios efectivos en {compiled.get('title', 'la escena activa')} (rev.{compiled.get('revision', 1)})."
+                        elif cmd.get("tangent_point") is not None and tp_info.get("equation_text"):
+                            reply = f"Plano tangente visible: {tp_info['equation_text']}."
+                        elif cmd.get("gradient_point") is not None and gr_info:
+                            reply = f"Gradiente en ({gr_info['x0']:g}, {gr_info['y0']:g}): ({gr_info['gx']:g}, {gr_info['gy']:g})."
                     elif action == "sci3d_mutate_param":
                         pname = str(cmd.get("param_name") or "")
                         pval = float(cmd.get("param_value") or 0.0)
@@ -1984,16 +1977,35 @@ class Session:
                         )
                         if has_rt:
                             from .cognitive.scientific_runtime import scientific_runtime
-                            compiled = await scientific_runtime.recompute_scene_with_params(store.active_payload, {pname: pval})
-                            store.set_scene(compiled)
+                            compiled = await scientific_runtime.recompute_scene_with_params(
+                                store.active_payload,
+                                {pname: pval},
+                                request_id=req_id,
+                                scene_id=exp_sid,
+                                expected_revision=exp_rev,
+                            )
+                            if compiled.get("edit_outcome") != "no_op":
+                                compiled = store.set_scene(compiled, request_id=req_id, edit_outcome="effective_change")
                         else:
-                            compiled = await asyncio.to_thread(store.update_parameter, {pname: pval})
-                        reply = f"Parámetro {pname} actualizado a {pval:g} sin reiniciar la escena."
+                            compiled = await asyncio.to_thread(
+                                store.update_parameter,
+                                {pname: pval},
+                                request_id=req_id,
+                                scene_id=exp_sid,
+                                expected_revision=exp_rev,
+                            )
+                        if compiled.get("edit_outcome") == "no_op":
+                            reply = f"El parámetro {pname} ya valía {pval:g}; sin cambios efectivos."
+                        else:
+                            reply = f"Parámetro {pname} actualizado a {pval:g} sin reiniciar la escena."
                     elif action == "sci3d_add_particle":
                         v_off = float(cmd.get("v_offset", 0.0))
                         compiled = await asyncio.to_thread(
                             store.add_particle,
                             {"motion_regime": "surface_constrained", "v_offset": v_off, "speed": 1.0, "name": "Partícula sobre superficie"},
+                            request_id=req_id,
+                            scene_id=exp_sid,
+                            expected_revision=exp_rev,
                         )
                         pdiag = next((d for d in reversed((compiled.get("diagnostics") or {}).get("objects") or []) if d.get("kind") == "particle_motion"), {})
                         per = pdiag.get("closed_period") or ""
@@ -2005,13 +2017,22 @@ class Session:
                         w_key = next((k for k in ("w", "width", "ancho", "r") if k in params_cur), "w")
                         cur_w = float((params_cur.get(w_key) or {}).get("value", 1.4))
                         next_w = round(max(0.3, min(4.5, cur_w * float(cmd.get("delta_factor", 1.5)))), 2)
-                        compiled = await asyncio.to_thread(store.update_parameter, {w_key: next_w})
-                        reply = f"Ancho ({w_key}) actualizado a {next_w:g}; trayectorias dependientes recalculadas."
+                        compiled = await asyncio.to_thread(
+                            store.update_parameter,
+                            {w_key: next_w},
+                            request_id=req_id,
+                            scene_id=exp_sid,
+                            expected_revision=exp_rev,
+                        )
+                        if compiled.get("edit_outcome") == "no_op":
+                            reply = f"El ancho ({w_key}) ya estaba en {next_w:g}; sin cambios efectivos."
+                        else:
+                            reply = f"Ancho ({w_key}) actualizado a {next_w:g}; trayectorias dependientes recalculadas."
                     elif action == "sci3d_redo":
-                        compiled = await asyncio.to_thread(store.redo)
+                        compiled = await asyncio.to_thread(store.redo, request_id=req_id, scene_id=exp_sid, expected_revision=exp_rev)
                         reply = "Cambio rehecho en la escena 3D."
                     else:
-                        compiled = await asyncio.to_thread(store.undo)
+                        compiled = await asyncio.to_thread(store.undo, request_id=req_id, scene_id=exp_sid, expected_revision=exp_rev)
                         reply = "Estado anterior de la escena 3D restaurado."
                     compiled = dict(compiled, request_id=req_id)
                     ui_payload = {
@@ -2019,6 +2040,8 @@ class Session:
                         "scene": compiled,
                         "request_id": req_id,
                         "revision": int(compiled.get("revision") or 1),
+                        "expected_revision": exp_rev,
+                        "edit_outcome": str(compiled.get("edit_outcome") or "effective_change"),
                         "scene_id": compiled.get("scene_id"),
                         "preserve_camera": action != "sci3d_build",
                         "open_lab": True,
@@ -2051,7 +2074,9 @@ class Session:
                 await self.send("ui_command", **ui_payload)
 
         if not ack_ok:
-            if action in {"settings_apply", "volume_step"}:
+            if str(ack_detail).startswith("stale_revision"):
+                reply = "La edición llegó sobre una revisión obsoleta y fue descartada para proteger el estado más reciente."
+            elif action in {"settings_apply", "volume_step"}:
                 reply = f"No pude confirmar el cambio en la interfaz ({ack_detail or 'sin confirmación real'})."
             elif ack_detail == "error":
                 reply = "No se pudo confirmar la acción en pantalla."

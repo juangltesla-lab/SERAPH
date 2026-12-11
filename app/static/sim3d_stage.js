@@ -542,10 +542,102 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   const DEFAULT_CAM_POS = new THREE.Vector3(5.2, 4.2, 5.6);
   const DEFAULT_TARGET = new THREE.Vector3(0, 0, 0);
 
-  // Métricas reales de renderizado 3D
+  // Métricas reales de renderizado 3D y confirmación post-frame por revisión
   let renderFrames = 0;
+  let totalRenderedFrames = 0;
+  let lastRenderedSceneId = "";
+  let lastRenderedRevision = 0;
+  let pendingFrameWaiters = [];
   let renderFpsWindowStart = performance.now();
   let currentRenderFps = 0;
+
+  function makeSciRequestId(prefix = "sci3d-ui") {
+    return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  }
+
+  function flushRenderedFrameWaiters() {
+    if (!pendingFrameWaiters.length) return;
+    const stillWaiting = [];
+    for (const w of pendingFrameWaiters) {
+      const sidOk = !w.sceneId || w.sceneId === lastRenderedSceneId;
+      const revOk = !w.revision || lastRenderedRevision === w.revision;
+      if (sidOk && revOk && totalRenderedFrames > w.afterFrame) {
+        clearTimeout(w.timer);
+        w.resolve({
+          rendered: true,
+          scene_id: lastRenderedSceneId,
+          revision: lastRenderedRevision,
+          frame_number: totalRenderedFrames,
+        });
+      } else {
+        stillWaiting.push(w);
+      }
+    }
+    pendingFrameWaiters = stillWaiting;
+  }
+
+  function waitNextRenderedFrame(expectedSceneId = "", expectedRevision = 0, { timeoutMs = 480 } = {}) {
+    if (!renderer || !scene || !camera || !webglAvailable) {
+      return Promise.resolve({
+        rendered: false,
+        reason: "no_webgl",
+        scene_id: String(expectedSceneId || dynamicScenePayload?.scene_id || ""),
+        revision: Number(expectedRevision || dynamicScenePayload?.revision || 0),
+        frame_number: totalRenderedFrames,
+      });
+    }
+    const targetSid = String(expectedSceneId || dynamicScenePayload?.scene_id || "");
+    const targetRev = Number(expectedRevision || dynamicScenePayload?.revision || 0);
+    const startFrame = totalRenderedFrames;
+    // Si el bucle RAF está pausado o la pestaña oculta, forzar 1 frame síncrono en el siguiente RAF/microtarea
+    if (!active || document.hidden || !rafId) {
+      return new Promise((resolve) => {
+        const execOnce = () => {
+          try {
+            controls?.update();
+            renderer.render(scene, camera);
+            totalRenderedFrames++;
+            lastRenderedSceneId = String(dynamicScenePayload?.scene_id || targetSid);
+            lastRenderedRevision = Number(dynamicScenePayload?.revision || targetRev);
+            flushRenderedFrameWaiters();
+            resolve({
+              rendered: true,
+              scene_id: lastRenderedSceneId,
+              revision: lastRenderedRevision,
+              frame_number: totalRenderedFrames,
+            });
+          } catch (err) {
+            resolve({ rendered: false, reason: String(err?.message || err), scene_id: targetSid, revision: targetRev, frame_number: totalRenderedFrames });
+          }
+        };
+        if (typeof requestAnimationFrame === "function" && !document.hidden) {
+          requestAnimationFrame(execOnce);
+        } else {
+          setTimeout(execOnce, 0);
+        }
+      });
+    }
+    return new Promise((resolve) => {
+      const waiter = {
+        sceneId: targetSid,
+        revision: targetRev,
+        afterFrame: startFrame,
+        resolve,
+        timer: null,
+      };
+      waiter.timer = setTimeout(() => {
+        pendingFrameWaiters = pendingFrameWaiters.filter((x) => x !== waiter);
+        resolve({
+          rendered: totalRenderedFrames > startFrame,
+          reason: "frame_wait_timeout",
+          scene_id: lastRenderedSceneId || targetSid,
+          revision: lastRenderedRevision || targetRev,
+          frame_number: totalRenderedFrames,
+        });
+      }, Math.max(80, Number(timeoutMs) || 480));
+      pendingFrameWaiters.push(waiter);
+    });
+  }
 
   try {
     renderer = new THREE.WebGLRenderer({
@@ -831,12 +923,52 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     }
   }
 
-  function loadDynamicScene(payload, { preserveCamera = true } = {}) {
-    if (!targetGroup || !payload || typeof payload !== "object") return false;
-    sceneKind = "dynamic";
+  function loadDynamicScene(payload, { preserveCamera = true, allowRollback = false } = {}) {
+    if (!targetGroup || !payload || typeof payload !== "object") {
+      return { ok: false, status: "error", scene_id: "", revision: 0, updatedInPlace: false, rebuiltReason: "invalid_payload" };
+    }
+    const incomingId = String(payload.scene_id || "");
+    const incomingRev = Number(payload.revision || 1);
+    const reqId = String(payload.request_id || "");
+    const currentId = String(dynamicScenePayload?.scene_id || "");
+    const currentRev = Number(dynamicScenePayload?.revision || 0);
 
+    // Protección contra revisiones obsoletas (salvo rollback explícito de deshacer/rehacer)
+    if (!allowRollback && currentId && incomingId === currentId && incomingRev < currentRev) {
+      return {
+        ok: false,
+        status: "stale_revision",
+        scene_id: incomingId,
+        revision: incomingRev,
+        current_revision: currentRev,
+        request_id: reqId,
+        updatedInPlace: false,
+        rebuiltReason: "stale_revision",
+      };
+    }
+
+    // Operación sin efecto confirmada sobre la misma revisión
+    if (
+      payload.edit_outcome === "no_op" &&
+      currentId &&
+      incomingId === currentId &&
+      incomingRev === currentRev &&
+      activeMeshGroup?.userData?.schema
+    ) {
+      return {
+        ok: true,
+        status: "no_op",
+        scene_id: incomingId,
+        revision: incomingRev,
+        request_id: reqId,
+        updatedInPlace: true,
+        rebuiltReason: null,
+      };
+    }
+
+    sceneKind = "dynamic";
     const prevIsDynamic = Boolean(activeMeshGroup?.userData?.schema);
-    const { group, updatedInPlace } = buildOrUpdateDynamicGroup(prevIsDynamic ? activeMeshGroup : null, payload);
+    const { group, updatedInPlace, rebuiltReason } = buildOrUpdateDynamicGroup(prevIsDynamic ? activeMeshGroup : null, payload);
     dynamicUpdatedInPlace = updatedInPlace;
     if (!updatedInPlace) {
       if (activeMeshGroup) {
@@ -868,7 +1000,15 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     studioStore.setSci3DScene(payload, { source: stageViewId, preferredView: stageViewId });
     syncViewToStore();
     broadcastHologramSync("scene");
-    return true;
+    return {
+      ok: true,
+      status: String(payload.edit_outcome || "effective_change"),
+      scene_id: incomingId,
+      revision: incomingRev,
+      request_id: reqId,
+      updatedInPlace,
+      rebuiltReason,
+    };
   }
 
   async function buildDynamicFromPrompt(promptText) {
@@ -877,14 +1017,14 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     dynBuildBtn.disabled = true;
     sciMetaBox.textContent = "Formulando y calculando geometría 3D en tiempo real…";
     try {
-      // Previsualización progresiva rápida -> refinamiento estándar
+      const reqId = makeSciRequestId("build");
       const rPrev = await fetch("/api/sci3d/build", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: q, resolution: "preview" }),
+        body: JSON.stringify({ prompt: q, resolution: "preview", request_id: reqId }),
       });
       const dPrev = await rPrev.json();
-      if (!rPrev.ok || !dPrev?.scene) throw new Error(dPrev?.detail || "Error al generar la escena 3D.");
+      if (!rPrev.ok || !dPrev?.scene) throw new Error(dPrev?.detail || dPrev?.error || "Error al generar la escena 3D.");
       loadDynamicScene(dPrev.scene, { preserveCamera: false });
 
       if (dPrev.scene.runtime_meta?.code || dPrev.scene.spec?.runtime_code) {
@@ -894,7 +1034,13 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       const rStd = await fetch("/api/sci3d/build", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ spec: dPrev.scene.spec, resolution: "standard" }),
+        body: JSON.stringify({
+          spec: dPrev.scene.spec,
+          resolution: "standard",
+          request_id: makeSciRequestId("refine"),
+          scene_id: dPrev.scene.scene_id,
+          expected_revision: dPrev.scene.revision,
+        }),
       });
       if (rStd.ok) {
         const dStd = await rStd.json();
@@ -916,13 +1062,23 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   async function mutateDynamicScene(patch = {}) {
     if (!dynamicScenePayload) return null;
     try {
+      const body = {
+        ...patch,
+        request_id: makeSciRequestId("mut"),
+        scene_id: dynamicScenePayload.scene_id,
+        expected_revision: Number(dynamicScenePayload.revision || 1),
+      };
       const r = await fetch("/api/sci3d/mutate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
+        body: JSON.stringify(body),
       });
       const d = await r.json();
-      if (!r.ok || !d?.scene) throw new Error(d?.detail || "No se pudo actualizar el parámetro.");
+      if (r.status === 409 || d?.status === "stale_revision") {
+        onNotice?.(d?.error || "Edición descartada por revisión obsoleta.", "info");
+        return null;
+      }
+      if (!r.ok || !d?.scene) throw new Error(d?.detail || d?.error || "No se pudo actualizar el parámetro.");
       loadDynamicScene(d.scene, { preserveCamera: true });
       return d.scene;
     } catch (err) {
@@ -933,10 +1089,18 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
 
   async function undoDynamicScene() {
     try {
-      const r = await fetch("/api/sci3d/undo", { method: "POST" });
+      const r = await fetch("/api/sci3d/undo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          request_id: makeSciRequestId("undo"),
+          scene_id: dynamicScenePayload?.scene_id || null,
+          expected_revision: dynamicScenePayload ? Number(dynamicScenePayload.revision || 1) : null,
+        }),
+      });
       const d = await r.json();
-      if (!r.ok || !d?.scene) throw new Error(d?.detail || "Sin estado anterior.");
-      loadDynamicScene(d.scene, { preserveCamera: true });
+      if (!r.ok || !d?.scene) throw new Error(d?.detail || d?.error || "Sin estado anterior.");
+      loadDynamicScene(d.scene, { preserveCamera: true, allowRollback: true });
       return d.scene;
     } catch (err) {
       onNotice?.(err?.message || String(err), "info");
@@ -946,10 +1110,18 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
 
   async function redoDynamicScene() {
     try {
-      const r = await fetch("/api/sci3d/redo", { method: "POST" });
+      const r = await fetch("/api/sci3d/redo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          request_id: makeSciRequestId("redo"),
+          scene_id: dynamicScenePayload?.scene_id || null,
+          expected_revision: dynamicScenePayload ? Number(dynamicScenePayload.revision || 1) : null,
+        }),
+      });
       const d = await r.json();
-      if (!r.ok || !d?.scene) throw new Error(d?.detail || "Sin estado para rehacer.");
-      loadDynamicScene(d.scene, { preserveCamera: true });
+      if (!r.ok || !d?.scene) throw new Error(d?.detail || d?.error || "Sin estado para rehacer.");
+      loadDynamicScene(d.scene, { preserveCamera: true, allowRollback: true });
       return d.scene;
     } catch (err) {
       onNotice?.(err?.message || String(err), "info");
@@ -1543,6 +1715,13 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     controls?.update();
     renderer.render(scene, camera);
 
+    totalRenderedFrames++;
+    if (dynamicScenePayload) {
+      lastRenderedSceneId = String(dynamicScenePayload.scene_id || "");
+      lastRenderedRevision = Number(dynamicScenePayload.revision || 1);
+    }
+    flushRenderedFrameWaiters();
+
     renderFrames++;
     const now = performance.now();
     if (now - renderFpsWindowStart >= 1000) {
@@ -1616,6 +1795,12 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     getCameraState,
     getViewId: () => stageViewId,
     loadDynamicScene,
+    waitNextRenderedFrame,
+    getLastRenderedMeta: () => ({
+      scene_id: lastRenderedSceneId,
+      revision: lastRenderedRevision,
+      frame_number: totalRenderedFrames,
+    }),
     buildDynamicFromPrompt,
     mutateDynamicScene,
     undoDynamicScene,

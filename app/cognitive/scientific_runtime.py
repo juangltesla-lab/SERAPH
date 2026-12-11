@@ -36,9 +36,11 @@ from .scientific_sandbox import (
 )
 from .scientific_scene import (
     SCHEMA_VERSION,
+    StaleSceneRevisionError,
     UnresolvedScientificSceneError,
     _is_undefined_physical_field_request,
     classify_scientific_request,
+    compute_scene_model_fingerprint,
 )
 
 
@@ -856,8 +858,32 @@ class ScientificRuntime:
         self,
         active_scene: dict[str, Any],
         param_updates: dict[str, float],
+        *,
+        request_id: str | None = None,
+        scene_id: str | None = None,
+        expected_revision: int | None = None,
     ) -> dict[str, Any]:
-        """Re-ejecuta el código científico guardado de una escena con nuevos `INPUTS` sin llamar al LLM."""
+        """Re-ejecuta el código científico guardado con validación estricta de revisión, existencia y efecto real."""
+        req_id = str(request_id or f"sci3d-{uuid.uuid4().hex[:10]}")
+        cur_sid = str(active_scene.get("scene_id") or "")
+        cur_rev = int(active_scene.get("revision") or 1)
+        if scene_id is not None and str(scene_id).strip() and str(scene_id).strip() != cur_sid:
+            raise StaleSceneRevisionError(
+                f"Identificador de escena obsoleto: se esperaba '{scene_id}', activa '{cur_sid}' (rev.{cur_rev}).",
+                scene_id=str(scene_id),
+                expected_revision=int(expected_revision) if expected_revision is not None else None,
+                current_revision=cur_rev,
+                request_id=req_id,
+            )
+        if expected_revision is not None and int(expected_revision) != cur_rev:
+            raise StaleSceneRevisionError(
+                f"Revisión obsoleta para '{cur_sid}': esperada rev.{int(expected_revision)}, activa rev.{cur_rev}.",
+                scene_id=cur_sid,
+                expected_revision=int(expected_revision),
+                current_revision=cur_rev,
+                request_id=req_id,
+            )
+
         code = str(
             (active_scene.get("runtime_meta") or {}).get("code")
             or (active_scene.get("spec") or {}).get("runtime_code")
@@ -865,25 +891,58 @@ class ScientificRuntime:
         )
         if not code:
             raise ValueError("La escena activa no proviene de código ejecutable del Scientific Runtime.")
-        merged_inputs: dict[str, Any] = {}
-        for k, v in (active_scene.get("parameters") or {}).items():
-            merged_inputs[k] = float(v["value"]) if isinstance(v, dict) and "value" in v else float(v)
-        for k, v in (param_updates or {}).items():
-            merged_inputs[str(k)] = float(v)
 
+        existing_params = dict(active_scene.get("parameters") or {})
+        merged_inputs: dict[str, Any] = {}
+        for k, v in existing_params.items():
+            merged_inputs[k] = float(v["value"]) if isinstance(v, dict) and "value" in v else float(v)
+
+        any_changed = False
+        changed_keys: list[str] = []
+        for raw_k, v in (param_updates or {}).items():
+            k = str(raw_k).strip()
+            if k not in merged_inputs:
+                avail = ", ".join(merged_inputs.keys()) if merged_inputs else "(ninguno)"
+                raise ValueError(
+                    f"El parámetro '{k}' no existe en el modelo runtime «{active_scene.get('title', '')}». "
+                    f"Disponibles: {avail}."
+                )
+            fval = float(v)
+            if not math.isfinite(fval):
+                raise ValueError(f"Valor no finito para el parámetro '{k}': {v}.")
+            if abs(fval - float(merged_inputs[k])) > 1e-12:
+                any_changed = True
+                changed_keys.append(k)
+            merged_inputs[k] = fval
+
+        if not any_changed:
+            noop_scene = dict(active_scene)
+            noop_scene["request_id"] = req_id
+            noop_scene["edit_outcome"] = "no_op"
+            noop_scene["no_op_reason"] = "unchanged_parameter_value"
+            return noop_scene
+
+        prev_fp = compute_scene_model_fingerprint(active_scene)
         res = await self.execute_code_to_scene(
             code,
             inputs=merged_inputs,
             prompt=str((active_scene.get("runtime_meta") or {}).get("prompt") or active_scene.get("title") or ""),
-            scene_id=str(active_scene.get("scene_id") or ""),
-            revision=int(active_scene.get("revision") or 1) + 1,
+            scene_id=cur_sid,
+            revision=cur_rev + 1,
             max_attempts=1,
             timeout_s=10.0,
             use_llm_fixer=False,
         )
         if not res.get("ok"):
             raise ValueError(f"Error al recomputar el modelo con los nuevos parámetros: {res.get('error')}")
-        return res["scene"]
+        new_scene = dict(res["scene"])
+        if compute_scene_model_fingerprint(new_scene) == prev_fp:
+            raise ValueError(
+                f"El parámetro {', '.join(changed_keys)} fue evaluado pero no produjo ningún cambio en la geometría ni en los diagnósticos del modelo."
+            )
+        new_scene["request_id"] = req_id
+        new_scene["edit_outcome"] = "effective_change"
+        return new_scene
 
     def status(self) -> dict[str, Any]:
         backends = detect_scientific_backends()

@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from .scientific_scene import (
     ScientificSceneSessionStore,
+    StaleSceneRevisionError,
     UnresolvedScientificSceneError,
     build_scene_from_prompt,
     build_scene_from_prompt_async,
@@ -112,16 +113,21 @@ def _wrap_scene_result(
     preserve_camera: bool = False,
     open_lab: bool = True,
     extra_ui: dict[str, Any] | None = None,
+    request_id: str | None = None,
+    expected_revision: int | None = None,
 ) -> dict[str, Any]:
-    req_id = f"sci3d-{uuid4().hex[:10]}"
+    req_id = str(request_id or payload.get("request_id") or f"sci3d-{uuid4().hex[:10]}")
     rev = int(payload.get("revision") or 1)
-    stamped = dict(payload, request_id=req_id)
+    edit_outcome = str(payload.get("edit_outcome") or "effective_change")
+    stamped = dict(payload, request_id=req_id, edit_outcome=edit_outcome)
     stats = _scene_geometry_stats(stamped)
     ui_ev: dict[str, Any] = {
         "action": "sci3d_load",
         "scene": stamped,
         "request_id": req_id,
         "revision": rev,
+        "expected_revision": expected_revision,
+        "edit_outcome": edit_outcome,
         "scene_id": stamped.get("scene_id"),
         "preserve_camera": preserve_camera,
         "open_lab": open_lab,
@@ -129,12 +135,18 @@ def _wrap_scene_result(
     }
     if extra_ui:
         ui_ev.update(extra_ui)
+    final_summary = summary
+    if edit_outcome == "no_op":
+        final_summary = f"Sin cambios efectivos ({stamped.get('no_op_reason') or 'estado ya vigente'}) en {stamped.get('title', 'la escena activa')} (rev.{rev})."
     return {
         "ok": True,
-        "summary": summary,
+        "status": edit_outcome,
+        "summary": final_summary,
         "data": {
+            "status": edit_outcome,
             "scene_id": stamped.get("scene_id"),
             "revision": rev,
+            "expected_revision": expected_revision,
             "request_id": req_id,
             "title": stamped.get("title"),
             "representation_type": stamped.get("representation_type") or (stamped.get("spec") or {}).get("representation_type"),
@@ -146,6 +158,7 @@ def _wrap_scene_result(
                 "validated": True,
                 "executed": True,
                 "generated": stats["geometry_count"] > 0,
+                "status": edit_outcome,
                 "request_id": req_id,
                 "revision": rev,
                 **stats,
@@ -153,6 +166,23 @@ def _wrap_scene_result(
             "scene": stamped,
         },
         "ui_events": [ui_ev],
+    }
+
+
+def _extract_version_envelope(args: dict[str, Any]) -> tuple[str, str | None, int | None]:
+    req_id = str(args.get("request_id") or f"sci3d-{uuid4().hex[:10]}")
+    sid = str(args["scene_id"]).strip() if args.get("scene_id") is not None else None
+    exp = int(args["expected_revision"]) if args.get("expected_revision") is not None else None
+    return req_id, sid, exp
+
+
+def _stale_tool_response(exc: StaleSceneRevisionError) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "status": "stale_revision",
+        "summary": str(exc),
+        "data": exc.to_dict(),
+        "ui_events": [],
     }
 
 
@@ -347,6 +377,7 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
         store = get_shared_sci3d_store(ctx)
         if store.active_payload is None:
             return {"ok": False, "summary": "No hay una escena 3D activa cuyo parámetro se pueda actualizar.", "ui_events": []}
+        req_id, sid, exp_rev = _extract_version_envelope(args)
         updates: dict[str, float] = {}
         if isinstance(args.get("parameters"), dict):
             for k, v in args["parameters"].items():
@@ -362,24 +393,48 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
             )
             if has_rt:
                 from .scientific_runtime import scientific_runtime
-                compiled = await scientific_runtime.recompute_scene_with_params(store.active_payload, updates)
-                store.set_scene(compiled)
+                compiled = await scientific_runtime.recompute_scene_with_params(
+                    store.active_payload,
+                    updates,
+                    request_id=req_id,
+                    scene_id=sid,
+                    expected_revision=exp_rev,
+                )
+                if compiled.get("edit_outcome") != "no_op":
+                    compiled = store.set_scene(compiled, request_id=req_id, edit_outcome="effective_change")
             else:
-                compiled = await asyncio.to_thread(store.update_parameter, updates)
+                compiled = await asyncio.to_thread(
+                    store.update_parameter,
+                    updates,
+                    request_id=req_id,
+                    scene_id=sid,
+                    expected_revision=exp_rev,
+                )
             desc = ", ".join(f"{k}={v:g}" for k, v in updates.items())
-            return _wrap_scene_result(compiled, summary=f"Parámetros actualizados ({desc}) en {compiled['title']}.", preserve_camera=True)
+            return _wrap_scene_result(
+                compiled,
+                summary=f"Parámetros actualizados ({desc}) en {compiled['title']}.",
+                preserve_camera=True,
+                request_id=req_id,
+                expected_revision=exp_rev,
+            )
+        except StaleSceneRevisionError as exc:
+            return _stale_tool_response(exc)
         except Exception as exc:
             return {"ok": False, "summary": f"No se pudo actualizar el parámetro: {exc}", "data": {"error": str(exc)}, "ui_events": []}
 
     async def h_add_scene_object(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         store = get_shared_sci3d_store(ctx)
+        req_id, sid, exp_rev = _extract_version_envelope(args)
         obj_spec = args.get("specification") or args.get("object")
         if not isinstance(obj_spec, dict) or not (obj_spec.get("type") or obj_spec.get("kind")):
             return {"ok": False, "summary": "Se requiere un objeto con `type` válido para añadir a la escena 3D.", "ui_events": []}
         try:
-            compiled = await asyncio.to_thread(store.add_object, obj_spec)
+            compiled = await asyncio.to_thread(store.add_object, obj_spec, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
             oid = (compiled.get("spec") or {}).get("objects", [{}])[-1].get("id", "objeto")
-            return _wrap_scene_result(compiled, summary=f"Objeto '{oid}' añadido a {compiled['title']} sin perder la geometría existente.", preserve_camera=True)
+            return _wrap_scene_result(compiled, summary=f"Objeto '{oid}' añadido a {compiled['title']} sin perder la geometría existente.", preserve_camera=True, request_id=req_id, expected_revision=exp_rev)
+        except StaleSceneRevisionError as exc:
+            return _stale_tool_response(exc)
         except Exception as exc:
             return {"ok": False, "summary": f"No se pudo añadir el objeto a la escena: {exc}", "data": {"error": str(exc)}, "ui_events": []}
 
@@ -387,10 +442,13 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
         store = get_shared_sci3d_store(ctx)
         if store.active_payload is None:
             return {"ok": False, "summary": "No hay una escena 3D activa.", "ui_events": []}
+        req_id, sid, exp_rev = _extract_version_envelope(args)
         oid = str(args.get("object_id") or args.get("id") or "").strip()
         try:
-            compiled = await asyncio.to_thread(store.remove_object, oid)
-            return _wrap_scene_result(compiled, summary=f"Objeto '{oid}' eliminado de la escena.", preserve_camera=True)
+            compiled = await asyncio.to_thread(store.remove_object, oid, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
+            return _wrap_scene_result(compiled, summary=f"Objeto '{oid}' eliminado de la escena.", preserve_camera=True, request_id=req_id, expected_revision=exp_rev)
+        except StaleSceneRevisionError as exc:
+            return _stale_tool_response(exc)
         except Exception as exc:
             return {"ok": False, "summary": str(exc), "ui_events": []}
 
@@ -1027,28 +1085,35 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
 
     async def h_scene_update(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         store = get_shared_sci3d_store(ctx)
+        req_id, sid, exp_rev = _extract_version_envelope(args)
         patch = args.get("patch") if isinstance(args.get("patch"), dict) else args
         try:
-            compiled = await asyncio.to_thread(store.update_scene, patch)
-            return _wrap_scene_result(compiled, summary=f"Escena actualizada (rev.{compiled.get('revision', 1)}): {compiled.get('title')}.", preserve_camera=True)
+            compiled = await asyncio.to_thread(store.update_scene, patch, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
+            return _wrap_scene_result(compiled, summary=f"Escena actualizada (rev.{compiled.get('revision', 1)}): {compiled.get('title')}.", preserve_camera=True, request_id=req_id, expected_revision=exp_rev)
+        except StaleSceneRevisionError as exc:
+            return _stale_tool_response(exc)
         except Exception as exc:
             return {"ok": False, "summary": f"No se pudo actualizar la escena: {exc}", "ui_events": []}
 
     async def h_scene_modify_object(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         store = get_shared_sci3d_store(ctx)
+        req_id, sid, exp_rev = _extract_version_envelope(args)
         oid = str(args.get("object_id") or args.get("id") or "").strip()
-        patch = args.get("patch") if isinstance(args.get("patch"), dict) else {k: v for k, v in args.items() if k not in {"object_id", "id"}}
+        patch = args.get("patch") if isinstance(args.get("patch"), dict) else {k: v for k, v in args.items() if k not in {"object_id", "id", "request_id", "scene_id", "expected_revision"}}
         try:
-            compiled = await asyncio.to_thread(store.modify_object, oid, patch)
-            return _wrap_scene_result(compiled, summary=f"Objeto '{oid}' modificado (rev.{compiled.get('revision', 1)}).", preserve_camera=True)
+            compiled = await asyncio.to_thread(store.modify_object, oid, patch, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
+            return _wrap_scene_result(compiled, summary=f"Objeto '{oid}' modificado (rev.{compiled.get('revision', 1)}).", preserve_camera=True, request_id=req_id, expected_revision=exp_rev)
+        except StaleSceneRevisionError as exc:
+            return _stale_tool_response(exc)
         except Exception as exc:
             return {"ok": False, "summary": f"No se pudo modificar el objeto '{oid}': {exc}", "ui_events": []}
 
     async def h_scene_add_particle(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         store = get_shared_sci3d_store(ctx)
+        req_id, sid, exp_rev = _extract_version_envelope(args)
         pspec = copy.deepcopy(args.get("particle") if isinstance(args.get("particle"), dict) else args)
         try:
-            compiled = await asyncio.to_thread(store.add_particle, pspec)
+            compiled = await asyncio.to_thread(store.add_particle, pspec, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
             pdiag = next((d for d in reversed((compiled.get("diagnostics") or {}).get("objects") or []) if d.get("kind") == "particle_motion"), {})
             regime = pdiag.get("motion_regime", pspec.get("motion_regime", "surface_constrained"))
             extra = f" · periodo={pdiag['closed_period']}" if pdiag.get("closed_period") else ""
@@ -1056,31 +1121,47 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
                 compiled,
                 summary=f"Partícula y trayectoria añadidas ({regime}{extra}) conservando la geometría existente (rev.{compiled.get('revision', 1)}).",
                 preserve_camera=True,
+                request_id=req_id,
+                expected_revision=exp_rev,
             )
+        except StaleSceneRevisionError as exc:
+            return _stale_tool_response(exc)
         except Exception as exc:
             return {"ok": False, "summary": f"No se pudo añadir la partícula: {exc}", "ui_events": []}
 
     async def h_scene_add_trajectory(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         store = get_shared_sci3d_store(ctx)
+        req_id, sid, exp_rev = _extract_version_envelope(args)
         tspec = copy.deepcopy(args.get("trajectory") if isinstance(args.get("trajectory"), dict) else args)
         try:
-            compiled = await asyncio.to_thread(store.add_trajectory, tspec)
-            return _wrap_scene_result(compiled, summary=f"Trayectoria añadida a {compiled.get('title')} (rev.{compiled.get('revision', 1)}).", preserve_camera=True)
+            compiled = await asyncio.to_thread(store.add_trajectory, tspec, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
+            return _wrap_scene_result(compiled, summary=f"Trayectoria añadida a {compiled.get('title')} (rev.{compiled.get('revision', 1)}).", preserve_camera=True, request_id=req_id, expected_revision=exp_rev)
+        except StaleSceneRevisionError as exc:
+            return _stale_tool_response(exc)
         except Exception as exc:
             return {"ok": False, "summary": f"No se pudo añadir la trayectoria: {exc}", "ui_events": []}
 
     async def h_scene_change_representation(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         store = get_shared_sci3d_store(ctx)
+        req_id, sid, exp_rev = _extract_version_envelope(args)
         mode = str(args.get("mode") or args.get("representation_mode") or "solid").strip()
         try:
-            compiled = await asyncio.to_thread(store.change_representation, mode)
+            compiled = await asyncio.to_thread(store.change_representation, mode, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
             applied = compiled.get("representation_mode", mode)
+            outcome = str(compiled.get("edit_outcome") or "effective_change")
             return {
                 "ok": True,
-                "summary": f"Representación visual cambiada a «{applied}» (rev.{compiled.get('revision', 1)}).",
-                "data": {"scene_id": compiled.get("scene_id"), "revision": compiled.get("revision"), "representation_mode": applied},
-                "ui_events": [{"action": "sci3d_representation", "mode": applied, "open_lab": True, "require_ack": True}],
+                "status": outcome,
+                "summary": (
+                    f"Sin cambios: el modo visual ya era «{applied}» (rev.{compiled.get('revision', 1)})."
+                    if outcome == "no_op"
+                    else f"Representación visual cambiada a «{applied}» (rev.{compiled.get('revision', 1)})."
+                ),
+                "data": {"status": outcome, "request_id": req_id, "scene_id": compiled.get("scene_id"), "revision": compiled.get("revision"), "representation_mode": applied},
+                "ui_events": [{"action": "sci3d_representation", "mode": applied, "request_id": req_id, "scene_id": compiled.get("scene_id"), "revision": compiled.get("revision"), "edit_outcome": outcome, "open_lab": True, "require_ack": True}],
             }
+        except StaleSceneRevisionError as exc:
+            return _stale_tool_response(exc)
         except Exception as exc:
             return {"ok": False, "summary": f"No se pudo cambiar la representación: {exc}", "ui_events": []}
 
@@ -1091,6 +1172,7 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
             saved = store.set_camera(cam)
             return {
                 "ok": True,
+                "status": "effective_change",
                 "summary": "Cámara 3D actualizada.",
                 "data": {"camera": saved},
                 "ui_events": [{"action": "sci3d_camera", "camera": saved, "open_lab": True, "require_ack": True}],
@@ -1100,17 +1182,23 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
 
     async def h_scene_undo(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         store = get_shared_sci3d_store(ctx)
+        req_id, sid, exp_rev = _extract_version_envelope(args)
         try:
-            compiled = await asyncio.to_thread(store.undo)
-            return _wrap_scene_result(compiled, summary=f"Deshacer aplicado: restaurada rev.{compiled.get('revision', 1)} de {compiled.get('title')}.", preserve_camera=True)
+            compiled = await asyncio.to_thread(store.undo, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
+            return _wrap_scene_result(compiled, summary=f"Deshacer aplicado: restaurada rev.{compiled.get('revision', 1)} de {compiled.get('title')}.", preserve_camera=True, request_id=req_id, expected_revision=exp_rev)
+        except StaleSceneRevisionError as exc:
+            return _stale_tool_response(exc)
         except Exception as exc:
             return {"ok": False, "summary": str(exc), "ui_events": []}
 
     async def h_scene_redo(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         store = get_shared_sci3d_store(ctx)
+        req_id, sid, exp_rev = _extract_version_envelope(args)
         try:
-            compiled = await asyncio.to_thread(store.redo)
-            return _wrap_scene_result(compiled, summary=f"Rehacer aplicado: restaurada rev.{compiled.get('revision', 1)} de {compiled.get('title')}.", preserve_camera=True)
+            compiled = await asyncio.to_thread(store.redo, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
+            return _wrap_scene_result(compiled, summary=f"Rehacer aplicado: restaurada rev.{compiled.get('revision', 1)} de {compiled.get('title')}.", preserve_camera=True, request_id=req_id, expected_revision=exp_rev)
+        except StaleSceneRevisionError as exc:
+            return _stale_tool_response(exc)
         except Exception as exc:
             return {"ok": False, "summary": str(exc), "ui_events": []}
 

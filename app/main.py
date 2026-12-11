@@ -1620,18 +1620,44 @@ def get_sci3d_state_endpoint(request: Request):
     }
 
 
+def _sci3d_envelope_response(
+    payload: dict[str, Any],
+    *,
+    request_id: str | None = None,
+    expected_revision: int | None = None,
+) -> dict[str, Any]:
+    req_id = str(request_id or payload.get("request_id") or f"sci3d-{uuid4().hex[:10]}")
+    status = str(payload.get("edit_outcome") or "effective_change")
+    return {
+        "ok": True,
+        "status": status,
+        "request_id": req_id,
+        "scene_id": str(payload.get("scene_id") or ""),
+        "revision": int(payload.get("revision") or 1),
+        "expected_revision": expected_revision,
+        "no_op_reason": str(payload.get("no_op_reason") or ""),
+        "scene": payload,
+    }
+
+
 @app.post("/api/sci3d/build")
 async def build_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
-    from .cognitive.scientific_scene import build_scene_from_prompt_async
+    from .cognitive.scientific_scene import StaleSceneRevisionError, build_scene_from_prompt_async
     store = getattr(request.app.state, "sci3d_store", None)
     if store is None:
         store = request.app.state.sci3d_store = ScientificSceneSessionStore()
-    resolution = str((body or {}).get("resolution") or "standard")
+    b = body or {}
+    resolution = str(b.get("resolution") or "standard")
+    req_id = str(b.get("request_id") or f"sci3d-{uuid4().hex[:10]}")
+    scene_id = b.get("scene_id")
+    exp_rev = int(b["expected_revision"]) if b.get("expected_revision") is not None else None
     try:
-        if isinstance((body or {}).get("spec"), dict):
-            payload = await asyncio.to_thread(compile_scientific_scene, body["spec"], resolution=resolution)
+        if isinstance(b.get("spec"), dict):
+            if scene_id is not None or exp_rev is not None:
+                store._validate_version_guard(scene_id=scene_id, expected_revision=exp_rev, request_id=req_id)
+            payload = await asyncio.to_thread(compile_scientific_scene, b["spec"], resolution=resolution)
         else:
-            prompt = str((body or {}).get("prompt") or "").strip()
+            prompt = str(b.get("prompt") or "").strip()
             if not prompt:
                 raise ValueError("Se requiere `prompt` o `spec` para construir la escena 3D.")
             # Paridad incremental directa en el cuadro manual: si ya hay escena activa y el usuario pide
@@ -1646,116 +1672,157 @@ async def build_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
                     store.add_particle,
                     {"motion_regime": "surface_constrained", "v_offset": v_off, "speed": 1.0, "name": "Partícula sobre superficie"},
                     resolution=resolution,
+                    request_id=req_id,
+                    scene_id=scene_id,
+                    expected_revision=exp_rev,
                 )
-                return {"ok": True, "scene": payload}
+                return _sci3d_envelope_response(payload, request_id=req_id, expected_revision=exp_rev)
             if store.active_payload is not None and re.search(r"\b(?:haz(?:la)?\s+(?:la\s+cinta\s+)?m[aá]s\s+ancha|ensancha|aumenta\s+el\s+ancho)\b", low_p):
                 params_cur = store.active_payload.get("parameters") or {}
                 w_key = next((k for k in ("w", "width", "ancho", "r") if k in params_cur), "w")
                 cur_w = float((params_cur.get(w_key) or {}).get("value", 1.4))
-                payload = await asyncio.to_thread(store.update_parameter, {w_key: round(min(4.5, cur_w * 1.5), 2)}, resolution=resolution)
-                return {"ok": True, "scene": payload}
+                payload = await asyncio.to_thread(
+                    store.update_parameter,
+                    {w_key: round(min(4.5, cur_w * 1.5), 2)},
+                    resolution=resolution,
+                    request_id=req_id,
+                    scene_id=scene_id,
+                    expected_revision=exp_rev,
+                )
+                return _sci3d_envelope_response(payload, request_id=req_id, expected_revision=exp_rev)
             payload = await build_scene_from_prompt_async(
                 prompt,
                 resolution=resolution,
                 existing_scene=store.active_payload,
             )
-        store.set_scene(payload)
-        return {"ok": True, "scene": payload}
+        stamped = store.set_scene(payload, request_id=req_id, edit_outcome="effective_change")
+        return _sci3d_envelope_response(stamped, request_id=req_id, expected_revision=exp_rev)
+    except StaleSceneRevisionError as exc:
+        return JSONResponse(status_code=409, content=exc.to_dict())
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
 
 @app.post("/api/sci3d/mutate")
 async def mutate_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
+    from .cognitive.scientific_scene import StaleSceneRevisionError
     store = getattr(request.app.state, "sci3d_store", None)
     if store is None or store.active_payload is None:
         raise HTTPException(404, "No hay una escena 3D dinámica activa para modificar.")
+    b = body or {}
+    req_id = str(b.get("request_id") or f"sci3d-{uuid4().hex[:10]}")
+    scene_id = b.get("scene_id")
+    exp_rev = int(b["expected_revision"]) if b.get("expected_revision") is not None else None
     try:
-        param_updates = body.get("parameters") or body.get("param_updates")
+        param_updates = b.get("parameters") or b.get("param_updates")
         has_runtime_code = bool(
             (store.active_payload.get("runtime_meta") or {}).get("code")
             or (store.active_payload.get("spec") or {}).get("runtime_code")
         )
         if has_runtime_code and isinstance(param_updates, dict) and param_updates:
             from .cognitive.scientific_runtime import scientific_runtime
-            payload = await scientific_runtime.recompute_scene_with_params(store.active_payload, param_updates)
-            store.set_scene(payload)
-            return {"ok": True, "scene": payload}
+            payload = await scientific_runtime.recompute_scene_with_params(
+                store.active_payload,
+                param_updates,
+                request_id=req_id,
+                scene_id=scene_id,
+                expected_revision=exp_rev,
+            )
+            if payload.get("edit_outcome") != "no_op":
+                payload = store.set_scene(payload, request_id=req_id, edit_outcome="effective_change")
+            return _sci3d_envelope_response(payload, request_id=req_id, expected_revision=exp_rev)
         payload = store.mutate(
             param_updates=param_updates,
-            show_gradient=body.get("show_gradient"),
-            gradient_point=body.get("gradient_point"),
-            show_tangent_plane=body.get("show_tangent_plane"),
-            tangent_point=body.get("tangent_point"),
-            show_normals=body.get("show_normals"),
-            show_level_curves=body.get("show_level_curves"),
-            show_field_lines=body.get("show_field_lines"),
-            cross_section=body.get("cross_section"),
-            representation_mode=body.get("representation_mode"),
-            resolution=str(body.get("resolution") or "standard"),
+            show_gradient=b.get("show_gradient"),
+            gradient_point=b.get("gradient_point"),
+            show_tangent_plane=b.get("show_tangent_plane"),
+            tangent_point=b.get("tangent_point"),
+            show_normals=b.get("show_normals"),
+            show_level_curves=b.get("show_level_curves"),
+            show_field_lines=b.get("show_field_lines"),
+            cross_section=b.get("cross_section"),
+            representation_mode=b.get("representation_mode"),
+            resolution=str(b.get("resolution") or "standard"),
+            request_id=req_id,
+            scene_id=scene_id,
+            expected_revision=exp_rev,
         )
-        return {"ok": True, "scene": payload}
+        return _sci3d_envelope_response(payload, request_id=req_id, expected_revision=exp_rev)
+    except StaleSceneRevisionError as exc:
+        return JSONResponse(status_code=409, content=exc.to_dict())
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
 
 @app.post("/api/sci3d/undo")
-def undo_sci3d_scene_endpoint(request: Request):
+def undo_sci3d_scene_endpoint(request: Request, body: dict[str, Any] | None = None):
+    from .cognitive.scientific_scene import StaleSceneRevisionError
     store = getattr(request.app.state, "sci3d_store", None)
     if store is None:
         raise HTTPException(404, "No hay historial 3D disponible.")
+    b = body if isinstance(body, dict) else {}
+    req_id = str(b.get("request_id") or f"sci3d-{uuid4().hex[:10]}")
+    scene_id = b.get("scene_id")
+    exp_rev = int(b["expected_revision"]) if b.get("expected_revision") is not None else None
     try:
-        payload = store.undo()
-        return {"ok": True, "scene": payload}
+        payload = store.undo(request_id=req_id, scene_id=scene_id, expected_revision=exp_rev)
+        return _sci3d_envelope_response(payload, request_id=req_id, expected_revision=exp_rev)
+    except StaleSceneRevisionError as exc:
+        return JSONResponse(status_code=409, content=exc.to_dict())
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
 
 
 @app.post("/api/sci3d/redo")
-def redo_sci3d_scene_endpoint(request: Request):
+def redo_sci3d_scene_endpoint(request: Request, body: dict[str, Any] | None = None):
+    from .cognitive.scientific_scene import StaleSceneRevisionError
     store = getattr(request.app.state, "sci3d_store", None)
     if store is None:
         raise HTTPException(404, "No hay historial 3D disponible.")
+    b = body if isinstance(body, dict) else {}
+    req_id = str(b.get("request_id") or f"sci3d-{uuid4().hex[:10]}")
+    scene_id = b.get("scene_id")
+    exp_rev = int(b["expected_revision"]) if b.get("expected_revision") is not None else None
     try:
-        payload = store.redo()
-        return {"ok": True, "scene": payload}
+        payload = store.redo(request_id=req_id, scene_id=scene_id, expected_revision=exp_rev)
+        return _sci3d_envelope_response(payload, request_id=req_id, expected_revision=exp_rev)
+    except StaleSceneRevisionError as exc:
+        return JSONResponse(status_code=409, content=exc.to_dict())
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
 
 
 @app.post("/api/sci3d/edit")
 async def edit_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
-    """Endpoint unificado de edición incremental (paridad total manual / texto / voz)."""
+    """Endpoint unificado de edición incremental con `request_id`, `scene_id` y `expected_revision`."""
+    from .cognitive.scientific_scene import StaleSceneRevisionError
     store = getattr(request.app.state, "sci3d_store", None)
     if store is None:
         store = request.app.state.sci3d_store = ScientificSceneSessionStore()
-    op = str((body or {}).get("op") or "").strip().lower()
-    args = (body or {}).get("args") if isinstance((body or {}).get("args"), dict) else (body or {})
+    b = body or {}
+    op = str(b.get("op") or "").strip().lower()
+    args = b.get("args") if isinstance(b.get("args"), dict) else b
+    req_id = str(b.get("request_id") or args.get("request_id") or f"sci3d-{uuid4().hex[:10]}")
+    scene_id = b.get("scene_id") if b.get("scene_id") is not None else args.get("scene_id")
+    raw_exp = b.get("expected_revision") if b.get("expected_revision") is not None else args.get("expected_revision")
+    exp_rev = int(raw_exp) if raw_exp is not None else None
     try:
         if op == "inspect_scene":
-            return {"ok": True, "inspect": store.inspect_scene()}
+            return {"ok": True, "request_id": req_id, "inspect": store.inspect_scene()}
         if op == "get_active_scene":
-            return {"ok": True, "scene": store.get_active_scene()}
+            return {"ok": True, "request_id": req_id, "scene": store.get_active_scene()}
         if op == "create_scene":
             from .cognitive.scientific_scene import build_scene_from_prompt_async
             if isinstance(args.get("specification"), dict):
-                payload = await asyncio.to_thread(store.create_scene, args["specification"])
+                payload = await asyncio.to_thread(store.create_scene, args["specification"], request_id=req_id)
             else:
-                payload = await build_scene_from_prompt_async(str(args.get("prompt") or ""))
-                store.set_scene(payload)
-            return {"ok": True, "scene": payload}
-        if op == "update_scene":
-            return {"ok": True, "scene": await asyncio.to_thread(store.update_scene, args.get("patch") or args)}
-        if op == "add_object":
-            return {"ok": True, "scene": await asyncio.to_thread(store.add_object, args.get("specification") or args.get("object") or args)}
-        if op == "modify_object":
-            return {"ok": True, "scene": await asyncio.to_thread(store.modify_object, str(args.get("object_id") or ""), args.get("patch") or {})}
-        if op == "remove_object":
-            return {"ok": True, "scene": await asyncio.to_thread(store.remove_object, str(args.get("object_id") or ""))}
-        if op == "add_particle":
-            return {"ok": True, "scene": await asyncio.to_thread(store.add_particle, args.get("particle") or args)}
-        if op == "add_trajectory":
-            return {"ok": True, "scene": await asyncio.to_thread(store.add_trajectory, args.get("trajectory") or args)}
+                payload = await build_scene_from_prompt_async(str(args.get("prompt") or ""), existing_scene=store.active_payload)
+                payload = store.set_scene(payload, request_id=req_id, edit_outcome="effective_change")
+            return _sci3d_envelope_response(payload, request_id=req_id, expected_revision=exp_rev)
+        if op == "set_camera":
+            return {"ok": True, "status": "effective_change", "request_id": req_id, "camera": store.set_camera(args.get("camera") or args)}
+        if op == "set_simulation_time":
+            return {"ok": True, "status": "effective_change", "request_id": req_id, "time": store.set_simulation_time(float(args.get("t", 0.0)), playing=args.get("playing"))}
         if op == "update_parameter":
             updates = args.get("parameters") if isinstance(args.get("parameters"), dict) else {str(args.get("name")): float(args.get("value"))}
             has_rt = bool(
@@ -1764,21 +1831,28 @@ async def edit_sci3d_scene_endpoint(body: dict[str, Any], request: Request):
             )
             if has_rt:
                 from .cognitive.scientific_runtime import scientific_runtime
-                payload = await scientific_runtime.recompute_scene_with_params(store.active_payload, updates)
-                store.set_scene(payload)
-                return {"ok": True, "scene": payload}
-            return {"ok": True, "scene": await asyncio.to_thread(store.update_parameter, updates)}
-        if op == "change_representation":
-            return {"ok": True, "scene": await asyncio.to_thread(store.change_representation, str(args.get("mode") or "solid"))}
-        if op == "set_camera":
-            return {"ok": True, "camera": store.set_camera(args.get("camera") or args)}
-        if op == "set_simulation_time":
-            return {"ok": True, "time": store.set_simulation_time(float(args.get("t", 0.0)), playing=args.get("playing"))}
-        if op == "undo":
-            return {"ok": True, "scene": await asyncio.to_thread(store.undo)}
-        if op == "redo":
-            return {"ok": True, "scene": await asyncio.to_thread(store.redo)}
-        raise ValueError(f"Operación incremental desconocida: '{op}'")
+                payload = await scientific_runtime.recompute_scene_with_params(
+                    store.active_payload,
+                    updates,
+                    request_id=req_id,
+                    scene_id=scene_id,
+                    expected_revision=exp_rev,
+                )
+                if payload.get("edit_outcome") != "no_op":
+                    payload = store.set_scene(payload, request_id=req_id, edit_outcome="effective_change")
+                return _sci3d_envelope_response(payload, request_id=req_id, expected_revision=exp_rev)
+        res = await asyncio.to_thread(
+            store.apply_operation,
+            op,
+            args,
+            request_id=req_id,
+            scene_id=scene_id,
+            expected_revision=exp_rev,
+            resolution=str(b.get("resolution") or args.get("resolution") or "standard"),
+        )
+        return res
+    except StaleSceneRevisionError as exc:
+        return JSONResponse(status_code=409, content=exc.to_dict())
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 

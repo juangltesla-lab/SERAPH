@@ -1214,16 +1214,20 @@ async function handleUiCommand(cmd) {
     toggleSheet(null, false);
     const incomingId = String(cmd.scene.scene_id || "");
     const incomingRev = Number(cmd.revision || cmd.scene.revision || 1);
+    const incomingReqId = String(cmd.request_id || cmd.scene.request_id || "");
+    const expectedRev = cmd.expected_revision !== undefined && cmd.expected_revision !== null ? Number(cmd.expected_revision) : null;
+    const isUndoRedo = Boolean(cmd.allow_rollback || /undo|redo/i.test(incomingReqId));
+    const prevMeta = window.__SERAPH_LAST_SCI3D_META__;
     if (
-      window.__SERAPH_LAST_SCI3D_META__ &&
-      window.__SERAPH_LAST_SCI3D_META__.scene_id === incomingId &&
-      incomingRev < window.__SERAPH_LAST_SCI3D_META__.revision
+      !isUndoRedo &&
+      prevMeta &&
+      prevMeta.scene_id === incomingId &&
+      (incomingRev < prevMeta.revision || (expectedRev !== null && expectedRev < prevMeta.revision && incomingRev <= prevMeta.revision))
     ) {
-      ackOk = true;
-      ackDetail = "stale_revision_ignored";
+      ackOk = false;
+      ackDetail = `stale_revision:${incomingId}:rev${incomingRev}<rev${prevMeta.revision}`;
       return;
     }
-    window.__SERAPH_LAST_SCI3D_META__ = { scene_id: incomingId, revision: incomingRev, request_id: cmd.request_id || "" };
     if (cmd.open_lab !== false) {
       labLockedForTurn = true;
       setMode("lab");
@@ -1232,25 +1236,57 @@ async function handleUiCommand(cmd) {
     const targetView = explicitTarget === "sim"
       ? "sim"
       : (explicitTarget === "sim3d" ? "sim3d" : (lab.getActiveTab?.() === "sim" ? "sim" : "sim3d"));
-    const simCtrl = lab.openUnified3D?.(targetView, cmd.scene, { preserveCamera: Boolean(cmd.preserve_camera) }) || lab.openSim3D?.();
+    const simCtrl = lab.openUnified3D?.(targetView, cmd.scene, {
+      preserveCamera: Boolean(cmd.preserve_camera),
+      allowRollback: isUndoRedo,
+    }) || lab.openSim3D?.();
     const ok = Boolean(simCtrl);
-    if (ok && simCtrl?.getDynamicScene?.()?.scene_id !== incomingId) {
-      simCtrl.loadDynamicScene?.(cmd.scene, { preserveCamera: Boolean(cmd.preserve_camera) });
+    let loadRes = { ok, status: String(cmd.edit_outcome || cmd.scene.edit_outcome || "effective_change") };
+    if (ok) {
+      const activeSceneNow = simCtrl?.getDynamicScene?.();
+      if (!activeSceneNow || activeSceneNow.scene_id !== incomingId || Number(activeSceneNow.revision || 0) !== incomingRev) {
+        const res = simCtrl.loadDynamicScene?.(cmd.scene, {
+          preserveCamera: Boolean(cmd.preserve_camera),
+          allowRollback: isUndoRedo,
+        });
+        if (res && typeof res === "object") loadRes = res;
+      }
     }
+    if (loadRes.status === "stale_revision") {
+      ackOk = false;
+      ackDetail = `stale_revision:${incomingId}:rev${incomingRev}`;
+      return;
+    }
+    window.__SERAPH_LAST_SCI3D_META__ = {
+      scene_id: incomingId,
+      revision: incomingRev,
+      request_id: incomingReqId,
+      status: loadRes.status,
+    };
     if (targetView === "sim") {
       syncUniversalGestureContext({ mode: "lab", tab: "sim", objectId: cmd.scene.scene_id });
     } else {
       syncUniversalGestureContext({ mode: "lab", tab: "calculus", calcDomain: "sim3d", objectId: cmd.scene.scene_id });
     }
-    ackOk = ok;
-    ackDetail = `${cmd.scene.scene_id || "sci3d"}:rev${incomingRev}:${targetView}`;
+    // Confirmar SOLO después del primer frame renderizado de la revisión aplicada
+    const frameMeta = ok && simCtrl?.waitNextRenderedFrame
+      ? await simCtrl.waitNextRenderedFrame(incomingId, incomingRev, { timeoutMs: 550 })
+      : { rendered: false, frame_number: 0 };
+    ackOk = ok && (loadRes.ok !== false);
+    const frameTag = frameMeta?.rendered ? `frame${frameMeta.frame_number}` : (frameMeta?.reason || "no_frame");
+    ackDetail = `${loadRes.status || "effective_change"}:${incomingId || "sci3d"}:rev${incomingRev}:${targetView}:${frameTag}`;
     return;
   }
   if (action === "sci3d_representation") {
     const simCtrl = lab.getActive3DStageCtrl?.() || window.__SERAPH_UNIFIED_3D__ || lab.openSim3D?.();
+    const prevMode = simCtrl?.getRepresentationMode?.() || "solid";
     const applied = simCtrl?.changeRepresentation?.(cmd.mode || "solid", { syncBackend: false });
+    const outcome = cmd.edit_outcome || (applied === prevMode ? "no_op" : "effective_change");
+    const frameMeta = simCtrl?.waitNextRenderedFrame
+      ? await simCtrl.waitNextRenderedFrame(cmd.scene_id || "", Number(cmd.revision || 0), { timeoutMs: 450 })
+      : { rendered: false, frame_number: 0 };
     ackOk = Boolean(applied);
-    ackDetail = `representation:${applied || "unknown"}`;
+    ackDetail = `${outcome}:representation:${applied || "unknown"}:${frameMeta?.rendered ? `frame${frameMeta.frame_number}` : "no_frame"}`;
     return;
   }
   if (action === "sci3d_camera") {

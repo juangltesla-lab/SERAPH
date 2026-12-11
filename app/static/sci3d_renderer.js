@@ -22,6 +22,40 @@ export function disposeObject3D(root) {
   });
 }
 
+function hashIndexArray(arr) {
+  if (!Array.isArray(arr) || arr.length === 0) return "0";
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < arr.length; i++) {
+    h ^= (arr[i] | 0);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return `${arr.length}:${h.toString(16)}`;
+}
+
+function meshMaterialSignature(g, hasColors) {
+  const m = g?.material || {};
+  return JSON.stringify([
+    Boolean(hasColors),
+    String(m.color || g?.color || "#38bdf8").toLowerCase(),
+    Number.isFinite(m.roughness) ? Number(m.roughness) : 0.36,
+    Number.isFinite(m.metalness) ? Number(m.metalness) : 0.22,
+    Number.isFinite(m.opacity) ? Number(m.opacity) : 1.0,
+    m.double_sided === false ? 0 : 1,
+    m.wireframe_overlay ? 1 : 0,
+  ]);
+}
+
+function bodiesSignature(bodies) {
+  if (!Array.isArray(bodies)) return "[]";
+  return JSON.stringify(
+    bodies.map((b) => [
+      String(b?.name || ""),
+      String(b?.color || "#fbbf24").toLowerCase(),
+      Number(b?.radius) || 0.14,
+    ])
+  );
+}
+
 function buildMeshNode(g) {
   const geom = new THREE.BufferGeometry();
   const verts = new Float32Array(g.vertices || []);
@@ -38,6 +72,8 @@ function buildMeshNode(g) {
   if (hasColors) {
     geom.setAttribute("color", new THREE.BufferAttribute(new Float32Array(g.colors), 3));
   }
+  geom.computeBoundingBox();
+  geom.computeBoundingSphere();
 
   const matSpec = g.material || {};
   const mat = new THREE.MeshStandardMaterial({
@@ -60,6 +96,9 @@ function buildMeshNode(g) {
     frames: Array.isArray(g.frames) ? g.frames : [],
     vertexCount: verts.length / 3,
     indexCount: Array.isArray(g.indices) ? g.indices.length : 0,
+    indicesHash: hashIndexArray(g.indices),
+    hasColors,
+    materialSig: meshMaterialSignature(g, hasColors),
   };
 
   const mesh = new THREE.Mesh(geom, mat);
@@ -101,7 +140,14 @@ function buildLineNode(g) {
   });
   const line = new THREE.Line(geom, mat);
   line.name = String(g.id || "line");
-  line.userData = { sciId: g.id, kind: "line", name: g.name || g.id, vertexCount: verts.length / 3 };
+  line.userData = {
+    sciId: g.id,
+    kind: "line",
+    name: g.name || g.id,
+    vertexCount: verts.length / 3,
+    materialSig: String(g.color || "#38bdf8").toLowerCase(),
+    frames: Array.isArray(g.frames) ? g.frames : [],
+  };
   return line;
 }
 
@@ -116,7 +162,13 @@ function buildLineSegmentsNode(g) {
   });
   const segs = new THREE.LineSegments(geom, mat);
   segs.name = String(g.id || "line_segments");
-  segs.userData = { sciId: g.id, kind: "line_segments", name: g.name || g.id, vertexCount: verts.length / 3 };
+  segs.userData = {
+    sciId: g.id,
+    kind: "line_segments",
+    name: g.name || g.id,
+    vertexCount: verts.length / 3,
+    materialSig: String(g.color || "#fbbf24").toLowerCase(),
+  };
   return segs;
 }
 
@@ -185,49 +237,87 @@ function buildParticlesNode(g) {
     grp.add(sphere);
     spheres.push(sphere);
   }
-  grp.userData = { sciId: g.id, kind: "particles", name: g.name || g.id, frames, spheres };
+  grp.userData = {
+    sciId: g.id,
+    kind: "particles",
+    name: g.name || g.id,
+    frames,
+    spheres,
+    bodiesSig: bodiesSignature(bodies),
+  };
   return grp;
 }
 
 /**
  * Construye o actualiza in-place un grupo Three.js a partir de un payload `seraph.sci3d.v1`.
- * Retorna `{ group, updatedInPlace }`.
+ * Reconstruye buffers automáticamente si cambian índices, número de puntos, materiales,
+ * colores por vértice, cuerpos de partículas o conjunto de geometrías.
+ * Retorna `{ group, updatedInPlace, rebuiltReason }`.
  */
 export function buildOrUpdateDynamicGroup(existingGroup, payload) {
   const geometries = Array.isArray(payload?.geometries) ? payload.geometries : [];
-  // Intentar actualización in-place si la escena y el conjunto de geometrías mantienen idéntica topología
-  if (
-    existingGroup &&
-    existingGroup.userData?.sceneId === payload?.scene_id &&
-    existingGroup.children.length === geometries.length
-  ) {
-    let canUpdateInPlace = true;
+  let rebuiltReason = null;
+
+  if (!existingGroup) {
+    rebuiltReason = "initial_build";
+  } else if (existingGroup.userData?.sceneId !== payload?.scene_id) {
+    rebuiltReason = "scene_changed";
+  } else if (existingGroup.children.length !== geometries.length) {
+    rebuiltReason = "geometry_set_changed";
+  } else {
     for (let i = 0; i < geometries.length; i++) {
       const g = geometries[i];
       const child = existingGroup.children[i];
       if (!child || child.userData?.sciId !== g.id || child.userData?.kind !== g.kind) {
-        canUpdateInPlace = false;
+        rebuiltReason = "geometry_set_changed";
         break;
       }
       if (g.kind === "mesh") {
         const vCount = (g.vertices?.length || 0) / 3;
         const iCount = g.indices?.length || 0;
-        if (child.userData.vertexCount !== vCount || child.userData.indexCount !== iCount) {
-          canUpdateInPlace = false;
+        const idxHash = hashIndexArray(g.indices);
+        const hasColors = Array.isArray(g.colors) && g.colors.length === (g.vertices?.length || 0);
+        const matSig = meshMaterialSignature(g, hasColors);
+        if (child.userData.vertexCount !== vCount) {
+          rebuiltReason = "vertex_count_changed";
           break;
         }
-      } else if (g.kind === "vectors") {
-        canUpdateInPlace = false;
+        if (child.userData.indexCount !== iCount || child.userData.indicesHash !== idxHash) {
+          rebuiltReason = "indices_changed";
+          break;
+        }
+        if (child.userData.hasColors !== hasColors || child.userData.materialSig !== matSig) {
+          rebuiltReason = "material_changed";
+          break;
+        }
+      } else if (g.kind === "line" || g.kind === "line_segments") {
+        const vCount = (g.vertices?.length || 0) / 3;
+        const matSig = String(g.color || (g.kind === "line" ? "#38bdf8" : "#fbbf24")).toLowerCase();
+        if (child.userData.vertexCount !== vCount) {
+          rebuiltReason = "vertex_count_changed";
+          break;
+        }
+        if (child.userData.materialSig !== matSig) {
+          rebuiltReason = "material_changed";
+          break;
+        }
+      } else if (g.kind === "particles") {
+        if (child.userData.bodiesSig !== bodiesSignature(g.bodies)) {
+          rebuiltReason = "particles_changed";
+          break;
+        }
+      } else if (g.kind === "vectors" || g.kind === "points") {
+        rebuiltReason = `${g.kind}_changed`;
         break;
       }
     }
 
-    if (canUpdateInPlace) {
+    if (!rebuiltReason) {
       for (let i = 0; i < geometries.length; i++) {
         const g = geometries[i];
         const child = existingGroup.children[i];
         if (g.kind === "mesh") {
-          const solid = child.children[0];
+          const solid = child.children.find((c) => c.isMesh && String(c.name).endsWith("__solid")) || child.children[0];
           const geom = solid?.geometry;
           if (geom) {
             const posAttr = geom.getAttribute("position");
@@ -247,20 +337,35 @@ export function buildOrUpdateDynamicGroup(existingGroup, payload) {
               colAttr.array.set(g.colors);
               colAttr.needsUpdate = true;
             }
+            geom.computeBoundingBox();
+            geom.computeBoundingSphere();
           }
           child.userData.frames = Array.isArray(g.frames) ? g.frames : [];
-        } else if (g.kind === "line") {
+        } else if (g.kind === "line" || g.kind === "line_segments") {
           const posAttr = child.geometry?.getAttribute?.("position");
           if (posAttr && g.vertices && g.vertices.length === posAttr.array.length) {
             posAttr.array.set(g.vertices);
             posAttr.needsUpdate = true;
+            child.geometry.computeBoundingBox();
+            child.geometry.computeBoundingSphere();
+          }
+          if (g.kind === "line") {
+            child.userData.frames = Array.isArray(g.frames) ? g.frames : [];
           }
         } else if (g.kind === "particles") {
           child.userData.frames = Array.isArray(g.frames) ? g.frames : [];
+          const f0 = child.userData.frames[0];
+          const spheres = child.userData.spheres || [];
+          if (f0?.positions) {
+            for (let k = 0; k < spheres.length; k++) {
+              const p = f0.positions[k];
+              if (p) spheres[k].position.set(p[0], p[1], p[2]);
+            }
+          }
         }
       }
       existingGroup.userData.revision = payload?.revision || 1;
-      return { group: existingGroup, updatedInPlace: true };
+      return { group: existingGroup, updatedInPlace: true, rebuiltReason: null };
     }
   }
 
@@ -269,6 +374,7 @@ export function buildOrUpdateDynamicGroup(existingGroup, payload) {
     sceneId: payload?.scene_id || "",
     revision: payload?.revision || 1,
     schema: payload?.schema_version || "seraph.sci3d.v1",
+    rebuiltReason,
   };
   for (const g of geometries) {
     if (g.kind === "mesh") root.add(buildMeshNode(g));
@@ -281,7 +387,7 @@ export function buildOrUpdateDynamicGroup(existingGroup, payload) {
   if (payload?.representation_mode) {
     applyRepresentationMode(root, payload.representation_mode);
   }
-  return { group: root, updatedInPlace: false };
+  return { group: root, updatedInPlace: false, rebuiltReason };
 }
 
 const VALID_REP_MODES = new Set(["solid", "wireframe", "points", "lines", "transparent"]);
