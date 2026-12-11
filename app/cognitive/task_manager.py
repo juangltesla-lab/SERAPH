@@ -270,6 +270,7 @@ class CognitiveTask:
     parameters: dict[str, Any] = field(default_factory=dict)
     revisions: list[dict[str, Any]] = field(default_factory=list)
     cancellation_policy: str = "explicit_only"
+    cancellation_reason: str = ""
     strict_requirements: bool = False
     resume_checkpoint: str = ""
     created_mono: float = field(default_factory=time.monotonic)
@@ -347,6 +348,7 @@ class CognitiveTask:
             "errors": list(self.errors[-5:]),
             "added_conditions": list(self.added_conditions),
             "cancellation_policy": self.cancellation_policy,
+            "cancellation_reason": self.cancellation_reason,
             "resume_checkpoint": self.resume_checkpoint,
             "elapsed_s": self.elapsed_s(),
             "created_at": self.created_at,
@@ -522,6 +524,8 @@ class CognitiveTaskManager:
         task = self.get_task(task_id)
         if not task:
             return None
+        explicit_reason = str(reason or "cancelado explícitamente por el usuario").strip()
+        task.cancellation_reason = explicit_reason
         ev = self._pause_events.get(task.task_id)
         if ev:
             ev.set()
@@ -533,8 +537,10 @@ class CognitiveTaskManager:
         for st in task.subtasks:
             if st.status in {"PENDING", "RUNNING", "PAUSED", "VERIFYING"}:
                 st.status = "CANCELLED"
-        if reason:
-            task.errors.append(reason)
+                if not st.error:
+                    st.error = explicit_reason
+        if explicit_reason and explicit_reason not in task.errors:
+            task.errors.append(explicit_reason)
         await self._emit(task)
         return task.to_public_dict()
 
@@ -825,6 +831,10 @@ class CognitiveTaskManager:
                         await on_done(task)
             except asyncio.CancelledError:
                 task.state = "CANCELLED"
+                if not task.cancellation_reason:
+                    task.cancellation_reason = "cancelada por interrupción explícita del flujo de ejecución"
+                if task.cancellation_reason not in task.errors:
+                    task.errors.append(task.cancellation_reason)
                 task.finished_at = time.time()
                 await self._emit(task)
                 raise

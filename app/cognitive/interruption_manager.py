@@ -27,6 +27,8 @@ from .audio_filters import AudioClassification
 INTERRUPTION_INTENTS = (
     "IGNORE",
     "STOP_SPEECH",
+    "CONTINUE_SPEECH",
+    "SUPERSEDE_TURN",
     "PAUSE_SPEECH",
     "PAUSE_PRESENTATION",
     "CANCEL_TASK",
@@ -135,6 +137,8 @@ def _fold(text: str) -> str:
 class InterruptionDecision:
     intent: str
     stop_speech: bool = False
+    continue_speech: bool = False
+    supersede_turn: bool = False
     pause_presentation: bool = False
     cancel_task: bool = False
     cancel_all: bool = False
@@ -229,12 +233,28 @@ class InterruptionManager:
                 reason="habla humana no dirigida a SERAPH ignorada sin afectar tareas activas",
             )
 
+        # 1b. Continuar frase / explicación sin detener voz ni cancelar tarea («continúa», «sigue hablando», «reanuda»)
+        if _CONTINUE_TASK_RE.search(folded) and not _STOP_SPEECH_ONLY_RE.search(folded):
+            return InterruptionDecision(
+                intent="CONTINUE_SPEECH",
+                canonical_action="CONTINUE_SPEECH",
+                stop_speech=False,
+                continue_speech=True,
+                supersede_turn=False,
+                cancel_task=False,
+                payload_text=raw,
+                level_3_context="CONTROL_COMMAND",
+                reason="continuar frase/explicación activa sin cancelar turno ni tarea cognitiva",
+            )
+
         # 2. Detener SOLO voz manteniendo cálculo activo («Deja de hablar, pero sigue calculando»)
         if _STOP_SPEECH_ONLY_RE.search(folded) or (_STOP_SPEECH_SIMPLE_RE.fullmatch(folded) and has_active_task):
             return InterruptionDecision(
                 intent="STOP_SPEECH",
                 canonical_action="STOP_SPEECH",
                 stop_speech=True,
+                continue_speech=False,
+                supersede_turn=False,
                 cancel_task=False,
                 payload_text=raw,
                 level_3_context="CONTROL_COMMAND",
@@ -335,21 +355,27 @@ class InterruptionManager:
                 intent="STOP_SPEECH",
                 canonical_action="STOP_SPEECH",
                 stop_speech=True,
+                continue_speech=False,
+                supersede_turn=False,
+                cancel_task=False,
                 payload_text=raw,
                 level_3_context="CONTROL_COMMAND",
                 reason="detención de reproducción de voz activa",
             )
 
-        # 11. Interacción nueva compatible concurrentemente (NO destruye la tarea científica en curso)
+        # 11. Interacción nueva compatible concurrentemente: sustituye turno conversacional (SUPERSEDE_TURN)
+        # y corta TTS si hablaba, pero JAMÁS destruye tareas científicas activas en CognitiveTaskManager.
         return InterruptionDecision(
             intent="NEW_CONVERSATION",
-            canonical_action="NEW_TASK" if has_active_task else "NEW_CONVERSATION",
+            canonical_action="SUPERSEDE_TURN",
             stop_speech=is_speaking,
+            continue_speech=False,
+            supersede_turn=True,
             allow_concurrent_chat=True,
             cancel_task=False,
             payload_text=raw,
             level_3_context="DIRECTED_TO_SERAPH",
-            reason="nueva conversación compatible concurrente sin destruir tareas activas",
+            reason="nueva conversación compatible concurrente: sustituye turno conversacional sin destruir tareas activas",
         )
 
 

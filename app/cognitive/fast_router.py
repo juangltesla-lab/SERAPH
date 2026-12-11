@@ -370,14 +370,14 @@ class FastCommandRouter:
         if multi_cmd is not None and multi_cmd.get("action") == "hard_stop":
             return multi_cmd
 
-        # A0. Modo CONFERENCE (exposición científica ante especialistas — Sección 7)
+        # A0. Modo CONFERENCE / SILENT_LISTENING (exposición científica y silencio persistente — Secciones 7 y 12)
         conf_cmd = parse_conference_command(text)
         if conf_cmd is not None:
             return {
                 **conf_cmd,
                 "canonical_intent": "CONFERENCE_MODE",
                 "intent_class": "ACTION",
-                "requires_ack": False,
+                "requires_ack": True,
                 "silent": silent_only,
                 "reply": "" if silent_only else str(conf_cmd.get("reply") or ""),
             }

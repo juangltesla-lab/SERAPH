@@ -265,7 +265,12 @@ class ToolRegistry:
             r"\b(esfera|elipsoide|toro|toroide|cinta\s+de\s+m[oö]bius|m[oö]bius|helicoide|giroide|gyroid|"
             r"enneper|klein|cilindro|cono|paraboloide|hiperboloide|superficie\w*|campo\s+escalar|"
             r"campo\s+vectorial|plano\s+tangente|curvas?\s+de\s+nivel|vectores?\s+(?:normales?|tangentes?)|"
-            r"hessian\w*|gradiente|secci[oó]n\s+transversal|multivariable|simulaci[oó]n\s+3d|motor\s+generativo)\b|"
+            r"hessian\w*|gradiente|secci[oó]n\s+transversal|multivariable|simulaci[oó]n\s+3d|motor\s+generativo|"
+            r"part[ií]cula|trayectoria|deshaz|rehaz|deshacer|rehacer|modo\s+(?:malla|s[oó]lido|transparente|puntos|l[ií]neas)|"
+            r"cambia\s+a\s+(?:malla|s[oó]lido|transparente|wireframe|puntos|l[ií]neas)|"
+            r"(?:a[nñ]ade|agrega|quita|elimina|modifica)\s+(?:un|una|el|la)?\s*(?:objeto|part[ií]cula|trayectoria|curva)|"
+            r"c[oó]digo\s+(?:generado|cient[ií]fico)|geogebra|manim|"
+            r"(?:abre|ve\s+a|llevame\s+a|muestra)\s+(?:el\s+|la\s+)?(?:laboratorio|simulaci[oó]n(?:\s+3d)?|c[aá]lculo|cad|fluidos|astronom[ií]a|math\s+studio))\b|"
             r"\bz\s*(?:\(\s*x\s*,\s*y\s*\))?\s*=|\bf\s*\(\s*x\s*,\s*y\s*\)\s*=|\br\s*\(\s*u\s*,\s*v\s*\)|"
             r"\b(?:genera|crea|dibuja|construye|grafica|muestra(?:me)?|simula)\s+(?:un\s+|una\s+)?anillo\b",
             q,
@@ -275,9 +280,10 @@ class ToolRegistry:
             sci_store = getattr(session, "_sci3d_store", None)
             if sci_store is not None and getattr(sci_store, "active_payload", None) is not None:
                 if re.search(
-                    r"\b(cambia\w*|ajusta\w*|modifica\w*|radio|semieje\w*|parametro\w*|gradiente|"
+                    r"\b(cambia\w*|ajusta\w*|modifica\w*|pon\w*|radio|ancho|altura|velocidad|semieje\w*|parametro\w*|gradiente|"
                     r"plano\s+tangente|normal(?:es)?|tangente(?:s)?|seccion|corte|curvas?\s+de\s+nivel|"
-                    r"hessian\w*|rotacional|divergencia|tiempo|pausa|reanuda|escena\s+activa|herramientas)\b",
+                    r"hessian\w*|rotacional|divergencia|tiempo|pausa|reanuda|escena\s+activa|herramientas|"
+                    r"malla|solido|transparente|puntos|lineas|camara|objeto|particula|trayectoria|deshaz|rehaz)\b",
                     q,
                 ):
                     fams.add("sci3d")
@@ -291,7 +297,7 @@ class ToolRegistry:
             fams.add("interface")
         if re.search(
             r"\b(camara|que\s+ves|estas\s+viendo|mira\s+(?:la\s+camara|esto|aqui)|sensor(?:es)?|detecta\w*\s+mano|"
-            r"gesto(?:s)?|high\s*five|capacidad(?:es)?\s+(?:visuales|de\s+camara)|puedes\s+ver|tienes\s+camara|seguimiento\s+visual)\b",
+            r"gesto(?:s)?|capacidad(?:es)?\s+(?:visuales|de\s+camara)|puedes\s+ver|tienes\s+camara|seguimiento\s+visual)\b",
             q,
         ):
             fams.add("perception")
@@ -303,8 +309,9 @@ class ToolRegistry:
             fams.add("workspace")
         if re.search(
             r"\b(camara|gestos?(?:\s+3d)?|sensibilidad|suavizado|zona\s+muerta|volumen|silencio|callado|"
-            r"escucha\s+silenciosa|modo\s+(?:conferencia|docente|silencio)|sensores|tareas\s+activas|"
-            r"modulo\s+de|abre\s+(?:el\s+)?(?:laboratorio|cad|simulacion\s+3d|multivariable|math\s+studio))\b",
+            r"guarda\s+silencio|vuelve\s+a\s+hablar|escucha\s+silenciosa|"
+            r"modo\s+(?:conferencia|docente|silencio|normal)|sensores|tareas\s+activas|"
+            r"modulo\s+de|(?:abre|ve\s+a|cambia\s+a)\s+(?:el\s+|la\s+)?(?:laboratorio|cad|simulacion(?:\s+3d)?|calculo|multivariable|math\s+studio|fluidos|astronomia))\b",
             q,
         ):
             fams.add("settings")

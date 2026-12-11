@@ -1053,6 +1053,317 @@ class Session:
         await self.send("ui_command", action="stop_speech_only")
         await self.emit_subsystem_states()
 
+    def evaluate_contextual_utterance(
+        self,
+        text: str,
+        *,
+        phase: str = "final",  # partial | final | dictation
+        input_source: str = "voice",
+        speak: bool = True,
+    ) -> dict[str, Any]:
+        """Decisión contextual ÚNICA aplicada de forma idéntica a transcripción parcial, final y dictado.
+
+        Distingue estrictamente:
+        - `ignore` (silencio persistente / conferencia no dirigido / ruido / muletilla)
+        - `stop_speech` (detener audio únicamente sin cancelar tareas)
+        - `continue_speech` (continuar frase/explicación activa)
+        - `pause_presentation` (pausar explicación y animaciones sin cancelar cálculo)
+        - `supersede_turn` (cortar TTS y sustituir turno conversacional sin cancelar tarea cognitiva)
+        - `cancel_task` / `cancel_all` / `replace_task` (cancelar tarea con causa explícita)
+        - `modify_task` (añadir/modificar condición de la tarea activa)
+        - `process` (procesar normalmente)
+        """
+        raw = str(text or "").strip()
+        is_partial = phase == "partial"
+        if not raw:
+            return {
+                "action": "ignore",
+                "phase": phase,
+                "effective_text": "",
+                "allow_speech": False,
+                "stop_speech": False,
+                "continue_speech": False,
+                "supersede_turn": False,
+                "cancel_task": False,
+                "reason": "empty_utterance",
+                "decision": None,
+                "gate": None,
+            }
+
+        # 1. Órdenes explícitas de modo conferencia / silencio persistente («guarda silencio», «SERAPH, vuelve a hablar»)
+        conf_cmd = parse_conference_command(raw)
+        if conf_cmd is not None:
+            return {
+                "action": "process",
+                "phase": phase,
+                "effective_text": raw,
+                "allow_speech": bool(speak and not self._audio_output_muted),
+                "stop_speech": bool(conf_cmd.get("action") == "silent_listening_mode" and conf_cmd.get("enabled")),
+                "continue_speech": False,
+                "supersede_turn": False,
+                "cancel_task": False,
+                "reason": f"explicit_mode_command:{conf_cmd.get('action')}",
+                "conference_command": conf_cmd,
+                "decision": None,
+                "gate": None,
+            }
+
+        # 2. Compuerta unificada de modo SILENT_LISTENING / CONFERENCE (idéntica en parcial, final y dictado)
+        effective_text = raw
+        allow_speech = bool(speak and not self._audio_output_muted)
+        gate: dict[str, Any] | None = None
+        if self.conference.is_gated:
+            gate = self.conference.evaluate_input(
+                raw,
+                source=input_source,
+                audio_muted=self._audio_output_muted,
+                dry_run=is_partial,
+            )
+            if not gate.get("allow_response"):
+                return {
+                    "action": "ignore",
+                    "phase": phase,
+                    "effective_text": "",
+                    "allow_speech": False,
+                    "stop_speech": False,
+                    "continue_speech": False,
+                    "supersede_turn": False,
+                    "cancel_task": False,
+                    "reason": str(gate.get("reason") or "silent_or_conference_ignored"),
+                    "decision": None,
+                    "gate": gate,
+                }
+            effective_text = str(gate.get("effective_text") or raw)
+            allow_speech = bool(allow_speech and gate.get("allow_speech", True))
+
+        # 3. Árbitro de interrupciones cuando hay tarea activa o SERAPH está hablando
+        has_task = self.task_manager.has_active_task()
+        is_speaking = bool(self._client_speaking)
+        if has_task or is_speaking:
+            dec = interruption_manager.classify(
+                transcript=effective_text,
+                has_active_task=has_task,
+                is_speaking=is_speaking,
+                silent_listening=self.conference.silent_listening,
+            )
+            if dec.ignore:
+                return {
+                    "action": "ignore",
+                    "phase": phase,
+                    "effective_text": "",
+                    "allow_speech": False,
+                    "stop_speech": False,
+                    "continue_speech": False,
+                    "supersede_turn": False,
+                    "cancel_task": False,
+                    "reason": dec.reason,
+                    "decision": dec,
+                    "gate": gate,
+                }
+            if dec.intent == "STOP_SPEECH":
+                return {
+                    "action": "stop_speech",
+                    "phase": phase,
+                    "effective_text": effective_text,
+                    "allow_speech": False,
+                    "stop_speech": True,
+                    "continue_speech": False,
+                    "supersede_turn": False,
+                    "cancel_task": False,
+                    "reason": dec.reason,
+                    "decision": dec,
+                    "gate": gate,
+                }
+            if dec.intent == "CONTINUE_SPEECH":
+                return {
+                    "action": "continue_speech",
+                    "phase": phase,
+                    "effective_text": effective_text,
+                    "allow_speech": allow_speech,
+                    "stop_speech": False,
+                    "continue_speech": True,
+                    "supersede_turn": False,
+                    "cancel_task": False,
+                    "reason": dec.reason,
+                    "decision": dec,
+                    "gate": gate,
+                }
+            if dec.intent == "PAUSE_PRESENTATION":
+                return {
+                    "action": "pause_presentation",
+                    "phase": phase,
+                    "effective_text": effective_text,
+                    "allow_speech": False,
+                    "stop_speech": True,
+                    "continue_speech": False,
+                    "supersede_turn": False,
+                    "cancel_task": False,
+                    "reason": dec.reason,
+                    "decision": dec,
+                    "gate": gate,
+                }
+            if dec.intent == "CANCEL_ALL":
+                return {
+                    "action": "cancel_all",
+                    "phase": phase,
+                    "effective_text": effective_text,
+                    "allow_speech": allow_speech,
+                    "stop_speech": True,
+                    "continue_speech": False,
+                    "supersede_turn": False,
+                    "cancel_task": True,
+                    "cancellation_reason": f"cancelación global explícita ({phase}): {effective_text[:120]}",
+                    "reason": dec.reason,
+                    "decision": dec,
+                    "gate": gate,
+                }
+            if dec.intent == "CANCEL_TASK":
+                return {
+                    "action": "cancel_task",
+                    "phase": phase,
+                    "effective_text": effective_text,
+                    "allow_speech": allow_speech,
+                    "stop_speech": True,
+                    "continue_speech": False,
+                    "supersede_turn": False,
+                    "cancel_task": True,
+                    "cancellation_reason": f"cancelada explícitamente ({phase}): {effective_text[:120]}",
+                    "reason": dec.reason,
+                    "decision": dec,
+                    "gate": gate,
+                }
+            if dec.intent == "REPLACE_TASK":
+                return {
+                    "action": "replace_task",
+                    "phase": phase,
+                    "effective_text": effective_text,
+                    "allow_speech": allow_speech,
+                    "stop_speech": True,
+                    "continue_speech": False,
+                    "supersede_turn": True,
+                    "cancel_task": True,
+                    "cancellation_reason": f"reemplazada explícitamente ({phase}): {effective_text[:120]}",
+                    "reason": dec.reason,
+                    "decision": dec,
+                    "gate": gate,
+                }
+            if dec.intent in {"ADD_INFORMATION", "MODIFY_TASK"}:
+                return {
+                    "action": "modify_task",
+                    "phase": phase,
+                    "effective_text": effective_text,
+                    "allow_speech": allow_speech,
+                    "stop_speech": False,
+                    "continue_speech": False,
+                    "supersede_turn": False,
+                    "cancel_task": False,
+                    "modify_mode": "modify" if dec.intent == "MODIFY_TASK" else "add",
+                    "reason": dec.reason,
+                    "decision": dec,
+                    "gate": gate,
+                }
+            # Nueva conversación compatible / pregunta relacionada: sustituye turno conversacional SIN cancelar tareas
+            return {
+                "action": "supersede_turn",
+                "phase": phase,
+                "effective_text": effective_text,
+                "allow_speech": allow_speech,
+                "stop_speech": is_speaking,
+                "continue_speech": False,
+                "supersede_turn": True,
+                "cancel_task": False,
+                "reason": dec.reason,
+                "decision": dec,
+                "gate": gate,
+            }
+
+        return {
+            "action": "process",
+            "phase": phase,
+            "effective_text": effective_text,
+            "allow_speech": allow_speech,
+            "stop_speech": False,
+            "continue_speech": False,
+            "supersede_turn": False,
+            "cancel_task": False,
+            "reason": "directed_normal",
+            "decision": None,
+            "gate": gate,
+        }
+
+    async def _apply_contextual_action(self, ctx: dict[str, Any]) -> bool:
+        """Ejecuta acciones contextuales inmediatas; devuelve True si el turno quedó completamente resuelto."""
+        act = str(ctx.get("action") or "process")
+        if act == "ignore":
+            record(self.turn or "ctx", "contextual_ignored", 0.0, "ok", f"{ctx.get('phase')}:{ctx.get('reason')}")
+            if ctx.get("gate") is not None:
+                await self.send("conference_status", conference=self.conference.snapshot())
+            await self.emit_state("escuchando" if self.microphone else "listo")
+            await self.send("done")
+            return True
+        if act == "stop_speech":
+            await self._stop_speech_only()
+            msg = "Voz silenciada; el cálculo científico sigue activo." if self.task_manager.has_active_task() else "Reproducción de voz detenida."
+            await self.emit_system_notice(msg, level="info", code="stop_speech_only")
+            await self.send("done")
+            return True
+        if act == "continue_speech":
+            await self.send("ui_command", action="resume_all")
+            await self.emit_system_notice("Continuando explicación activa.", level="info", code="continue_speech")
+            await self.send("done")
+            return True
+        if act == "pause_presentation":
+            await self._stop_speech_only()
+            await self.send("ui_command", action="pause_all")
+            await self.send("done")
+            return True
+        if act in {"cancel_all", "cancel_task"}:
+            reason = str(ctx.get("cancellation_reason") or "cancelación explícita del usuario")
+            await self._stop_speech_only()
+            cancelled_tasks: list[dict] = []
+            if act == "cancel_all":
+                for t in list(self.task_manager.active_tasks()):
+                    snap = await self.task_manager.cancel_task(t.task_id, reason=reason)
+                    if snap:
+                        cancelled_tasks.append(snap)
+            else:
+                snap = await self.task_manager.cancel_task(reason=reason)
+                if snap:
+                    cancelled_tasks.append(snap)
+            await self.send("task_cancelled", reason=reason, tasks=cancelled_tasks)
+            await self.send("subtitle", text=f"Tarea cancelada ({reason}).")
+            await self.emit_subsystem_states()
+            await self.send("done")
+            return True
+        if act == "replace_task":
+            reason = str(ctx.get("cancellation_reason") or "reemplazada explícitamente por una nueva solicitud")
+            await self._stop_speech_only()
+            snap = await self.task_manager.cancel_task(reason=reason)
+            if snap:
+                await self.send("task_cancelled", reason=reason, tasks=[snap])
+            return False  # Continúa procesando la nueva solicitud en este mismo turno
+        if act == "modify_task":
+            eff = str(ctx.get("effective_text") or "")
+            inj = await self.task_manager.inject_condition(eff, mode=str(ctx.get("modify_mode") or "add"))
+            ack_mod = (
+                f"Entendido, incorporé esa condición conservando los {len(inj.get('preserved_completed', []))} pasos ya verificados."
+                if inj.get("ok") else "No encontré una tarea activa para modificar."
+            )
+            await self.send("subtitle", text=ack_mod)
+            await self.send("task_modified", result=inj)
+            if ctx.get("allow_speech") and not self._audio_output_muted:
+                await self._speak_serialized(ack_mod, lang=self.active_language)
+            await self.emit_subsystem_states()
+            await self.send("done")
+            return True
+        if act == "supersede_turn":
+            if ctx.get("stop_speech"):
+                await self._stop_speech_only()
+            return False  # Sustituye el turno conversacional manteniendo vivas las tareas cognitivas
+        if ctx.get("gate") is not None:
+            await self.send("conference_status", conference=self.conference.snapshot())
+        return False
+
     async def _speak_serialized(self, text: str, *, lang: str = "es", response_id: str = "", context_mode: str = "general") -> None:
         """Árbitro único de salida de voz: garantiza que jamás hablen dos motores a la vez y respeta silencio."""
         clean = str(text or "").strip()
@@ -1589,6 +1900,9 @@ class Session:
 
         elif action == "silent_listening_mode":
             enabled = bool(cmd.get("enabled", True))
+            if enabled:
+                # Cortar audio en curso inmediatamente sin cancelar ninguna tarea científica activa
+                await self._stop_speech_only()
             conf_snap = self.conference.configure(silent_listening=enabled)
             await self.send("conference_status", conference=conf_snap)
             await self.emit_subsystem_states()
@@ -2650,73 +2964,12 @@ class Session:
                 unc = detect_equation_uncertainty(text)
                 await self.send("transcript", text=text, uncertainty=unc)
 
-                # Compuerta estricta de MODO CONFERENCE / SILENT_LISTENING (Secciones 7 y 12)
-                conf_cmd_voice = parse_conference_command(text)
-                if self.conference.is_gated and conf_cmd_voice is None:
-                    gate = self.conference.evaluate_input(
-                        text,
-                        source=input_source,
-                        audio_muted=self._audio_output_muted,
-                    )
-                    if not gate["allow_response"]:
-                        record(self.turn, "conference_passive_ignored", 0.0, "ok", text[:80])
-                        await self.send("conference_status", conference=self.conference.snapshot())
-                        await self.emit_state("escuchando" if self.microphone else "listo")
-                        await self.send("done")
-                        return
-                    text = gate["effective_text"] or text
-                    speak = bool(speak and gate["allow_speech"])
-                    await self.send("conference_status", conference=self.conference.snapshot())
-
-                # Arbitraje por voz cuando existe una tarea científica activa (Sección 5 — InterruptionManager)
-                if self.task_manager.has_active_task():
-                    v_dec = interruption_manager.classify(
-                        transcript=text,
-                        has_active_task=True,
-                        is_speaking=self._client_speaking,
-                    )
-                    if v_dec.ignore:
-                        await self.send("done")
-                        return
-                    if v_dec.intent == "STOP_SPEECH":
-                        await self._stop_speech_only()
-                        await self.emit_system_notice("Voz silenciada; el cálculo científico sigue activo.", level="info", code="stop_speech_only")
-                        await self.send("done")
-                        return
-                    if v_dec.intent == "PAUSE_PRESENTATION":
-                        await self._stop_speech_only()
-                        await self.send("ui_command", action="pause_all")
-                        await self.send("done")
-                        return
-                    if v_dec.intent == "CANCEL_ALL":
-                        await self._stop_speech_only()
-                        await self.task_manager.cancel_all(reason="cancelación global por voz")
-                        await self.send("done")
-                        return
-                    if v_dec.intent == "REPLACE_TASK":
-                        await self._stop_speech_only()
-                        await self.task_manager.cancel_task(reason="reemplazada explícitamente por voz")
-                        # Continuar ejecutando la nueva solicitud en este mismo turno
-                    elif v_dec.intent == "CANCEL_TASK":
-                        await self._stop_speech_only()
-                        await self.task_manager.cancel_task(reason="cancelada por voz")
-                        await self.send("done")
-                        return
-                    if v_dec.intent in {"ADD_INFORMATION", "MODIFY_TASK"}:
-                        inj = await self.task_manager.inject_condition(
-                            text,
-                            mode="modify" if v_dec.intent == "MODIFY_TASK" else "add",
-                        )
-                        ack_mod = (
-                            f"Entendido, incorporé esa condición conservando los {len(inj.get('preserved_completed', []))} pasos ya verificados."
-                            if inj.get("ok") else "No encontré una tarea activa para modificar."
-                        )
-                        await self.send("subtitle", text=ack_mod)
-                        await self.send("task_modified", result=inj)
-                        if speak and not self._audio_output_muted:
-                            await self._speak_serialized(ack_mod, lang=self.active_language)
-                        await self.send("done")
-                        return
+                # Decisión contextual unificada (SILENT_LISTENING / CONFERENCE + InterruptionManager)
+                ctx_v = self.evaluate_contextual_utterance(text, phase="final", input_source=input_source, speak=speak)
+                if await self._apply_contextual_action(ctx_v):
+                    return
+                text = ctx_v["effective_text"] or text
+                speak = bool(ctx_v["allow_speech"])
 
                 if unc.get("uncertain"):
                     clarify_msg = (
@@ -4296,8 +4549,23 @@ class Session:
             full_text = drained["text"]
             if full_text:
                 await self.send("transcript", text=full_text, segments=drained["segments"])
-                await self.reset()
-                self.job = asyncio.create_task(self.respond(text=full_text, speak=(not self._audio_output_muted)))
+                dict_src = "ptt" if (self.conference.ptt_active or msg.get("from_ptt") is True) else "voice"
+                ctx_d = self.evaluate_contextual_utterance(
+                    full_text,
+                    phase="dictation",
+                    input_source=dict_src,
+                    speak=(not self._audio_output_muted),
+                )
+                if not await self._apply_contextual_action(ctx_d):
+                    await self.cancel_job()
+                    await self.reset()
+                    self.job = asyncio.create_task(
+                        self.respond(
+                            text=ctx_d["effective_text"] or full_text,
+                            speak=bool(ctx_d["allow_speech"]),
+                            input_source=dict_src,
+                        )
+                    )
             await self.emit_subsystem_states()
             return
         if op == "task_action":
@@ -4389,57 +4657,18 @@ class Session:
             if not isinstance(content, str) or not (0 < len(content.strip()) <= 4000):
                 raise ValueError("Escribe entre 1 y 4000 caracteres.")
             clean_txt = content.strip()
-            # Si hay una tarea científica persistente activa, arbitrar primero con InterruptionManager (Sección 5)
-            if self.task_manager.has_active_task():
-                dec = interruption_manager.classify(
-                    transcript=clean_txt,
-                    has_active_task=True,
-                    is_speaking=self._client_speaking,
-                )
-                if dec.intent == "STOP_SPEECH":
-                    await self._stop_speech_only()
-                    await self.emit_system_notice("Voz silenciada; el cálculo científico continúa en curso.", level="info", code="stop_speech_only")
-                    await self.send("done")
-                    return
-                if dec.intent == "PAUSE_PRESENTATION":
-                    await self._stop_speech_only()
-                    await self.send("ui_command", action="pause_all")
-                    await self.send("done")
-                    return
-                if dec.intent == "CANCEL_ALL":
-                    await self._stop_speech_only()
-                    await self.task_manager.cancel_all(reason="cancelación global por solicitud del usuario")
-                    await self.cancel_job()
-                    await self.send("subtitle", text="Todas las tareas activas han sido canceladas.")
-                    await self.send("done")
-                    return
-                if dec.ignore:
-                    await self.send("done")
-                    return
-                if dec.intent == "REPLACE_TASK":
-                    await self._stop_speech_only()
-                    await self.task_manager.cancel_task(reason="reemplazada explícitamente por solicitud del usuario")
-                elif dec.intent == "CANCEL_TASK":
-                    await self._stop_speech_only()
-                    await self.task_manager.cancel_task(reason="cancelada por solicitud del usuario")
-                    await self.send("subtitle", text="Tarea científica cancelada.")
-                    await self.send("done")
-                    return
-                if dec.intent in {"ADD_INFORMATION", "MODIFY_TASK"}:
-                    inj = await self.task_manager.inject_condition(
-                        clean_txt,
-                        mode="modify" if dec.intent == "MODIFY_TASK" else "add",
-                    )
-                    ack_mod = (
-                        f"Condición incorporada a la tarea activa sin perder los {len(inj.get('preserved_completed', []))} pasos ya verificados."
-                        if inj.get("ok") else "No encontré una tarea activa para modificar."
-                    )
-                    await self.send("subtitle", text=ack_mod)
-                    await self.send("task_modified", result=inj)
-                    await self.emit_subsystem_states()
-                    await self.send("done")
-                    return
-                # NEW_CONVERSATION: responder concurrentemente SIN cancelar CognitiveTaskManager (Prueba H)
+            in_src = str(msg.get("source") or ("ptt" if msg.get("from_ptt") is True else "text"))
+            req_speak = msg.get("speak") is True and not self._audio_output_muted
+            ctx_t = self.evaluate_contextual_utterance(
+                clean_txt,
+                phase="final",
+                input_source=in_src,
+                speak=req_speak,
+            )
+            if await self._apply_contextual_action(ctx_t):
+                return
+            clean_txt = ctx_t["effective_text"] or clean_txt
+            req_speak = bool(ctx_t["allow_speech"])
             if isinstance(msg.get("privacy_local_only"), bool):
                 self.privacy_local_only = msg["privacy_local_only"]
             if isinstance(msg.get("visible_equation"), dict):
@@ -4452,13 +4681,6 @@ class Session:
                 self.update_calculus_state(msg["calculus_state"])
             await self.cancel_job()
             await self.reset()
-            req_speak = msg.get("speak") is True and not self._audio_output_muted
-            in_src = "ptt" if msg.get("from_ptt") is True else "text"
-            if self.conference.is_gated and parse_conference_command(clean_txt) is None:
-                gate_t = self.conference.evaluate_input(clean_txt, source=in_src, audio_muted=self._audio_output_muted)
-                req_speak = bool(req_speak and gate_t["allow_speech"])
-                clean_txt = gate_t["effective_text"] or clean_txt
-                await self.send("conference_status", conference=self.conference.snapshot())
             self.job = asyncio.create_task(
                 self.respond(text=clean_txt, speak=req_speak, input_source=in_src)
             )
@@ -4582,15 +4804,34 @@ class Session:
                 await self.emit_state("escuchando", layer="percepcion")
             return
         elif event in {"fast_check", "fast_check_phrase"}:
-            # Ruta rápida offline (~25–45 ms Vosk acotado): interrumpe (SOLO si SERAPH está hablando/activo)
-            # o ejecuta frases multipalabra inequívocas SIN esperar 4.0 s.
+            # Ruta rápida offline (~25–45 ms Vosk acotado): aplica EXACTAMENTE la misma decisión contextual
+            # (SILENT_LISTENING / CONFERENCE + InterruptionManager) que la transcripción final y dictado.
             is_ext = event == "fast_check_phrase"
             t_spot0 = time.perf_counter()
             spotted = await asyncio.to_thread(spot_fast_command_vosk, pcm, extended=is_ext)
             spot_ms = (time.perf_counter() - t_spot0) * 1000.0
             if spotted:
-                fast_match = fast_command_router.route(
+                src_p = "ptt" if self.conference.ptt_active else "voice"
+                ctx_p = self.evaluate_contextual_utterance(
                     spotted,
+                    phase="partial",
+                    input_source=src_p,
+                    speak=(not self._audio_output_muted),
+                )
+                if ctx_p["action"] == "ignore":
+                    record(self.turn or "ctx", "stt_partial_ignored", spot_ms, "ok", f"{ctx_p['reason']}:{spotted[:40]}")
+                    return
+                if ctx_p["action"] in {"stop_speech", "continue_speech", "pause_presentation", "cancel_task", "cancel_all", "modify_task"}:
+                    self._user_mic_speaking = False
+                    await self.send("mic_speech", active=False)
+                    self.microphone.flush()
+                    self._cancel_pending_voice_timer(clear_buffer=True)
+                    self._inflight_voice_pcm = b""
+                    await self._apply_contextual_action(ctx_p)
+                    return
+                eff_spotted = ctx_p["effective_text"] or spotted
+                fast_match = fast_command_router.route(
+                    eff_spotted,
                     active_scene=self.math_studio_scene,
                     chronos_state=self.chronos.status(),
                 )
@@ -4599,6 +4840,10 @@ class Session:
                     # Jamás disparar hard_stop / "Interrupción ejecutada" cuando SERAPH está en reposo silencioso
                     if fast_match.get("action") == "hard_stop" and not seraph_busy_or_speaking:
                         return
+                    if ctx_p["action"] == "replace_task":
+                        await self._apply_contextual_action(ctx_p)
+                    elif ctx_p["action"] == "supersede_turn" and ctx_p.get("stop_speech"):
+                        await self._stop_speech_only()
                     self._user_mic_speaking = False
                     await self.send("mic_speech", active=False)
                     self.microphone.flush()
@@ -4606,13 +4851,13 @@ class Session:
                     self._inflight_voice_pcm = b""
                     await self.cancel_job()
                     await self.reset()
-                    record(self.turn, "stt_partial_fast", spot_ms, "ok", spotted)
-                    await self.send("transcript", text=spotted)
+                    record(self.turn, "stt_partial_fast", spot_ms, "ok", eff_spotted)
+                    await self.send("transcript", text=eff_spotted)
                     self.job = asyncio.create_task(
                         self.execute_fast_command(
                             fast_match,
-                            spotted,
-                            speak=fast_match.get("action") != "hard_stop",
+                            eff_spotted,
+                            speak=bool(ctx_p["allow_speech"]) and fast_match.get("action") != "hard_stop",
                             marks={"stt_partial_ms": spot_ms},
                         )
                     )

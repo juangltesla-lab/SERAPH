@@ -81,11 +81,12 @@ def _fold(text: str) -> str:
 
 _ENTER_SILENT_LISTENING_RE = re.compile(
     r"\b(?:qu[eé]date\s+callado(?:\s+hasta\s+(?:que\s+)?(?:vuelva\s+a\s+dirigirme\s+a\s+ti|te\s+llame|te\s+hable|te\s+diga|nueva\s+orden))?|"
-    r"guarda\s+silencio\s+hasta\s+(?:que\s+)?(?:te\s+llame|vuelva\s+a\s+(?:hablarte|dirigirme)|te\s+diga|nueva\s+orden)|"
+    r"guarda\s+silencio(?:\s+(?:por\s+favor|un\s+momento|hasta\s+(?:que\s+)?(?:te\s+llame|vuelva\s+a\s+(?:hablarte|dirigirme)|te\s+diga|nueva\s+orden)))?|"
+    r"mant[eé]n\s+silencio(?:\s+hasta\s+(?:que\s+)?(?:te\s+llame|vuelva\s+a\s+(?:hablarte|dirigirme)|te\s+diga|nueva\s+orden))?|"
     r"no\s+hables\s+hasta\s+(?:que\s+)?(?:te\s+llame|te\s+diga|vuelva\s+a\s+(?:hablarte|dirigirme)|nueva\s+orden)|"
     r"silencio\s+hasta\s+(?:que\s+)?(?:te\s+llame|vuelva\s+a\s+(?:hablarte|dirigirme)|nueva\s+orden)|"
     r"activa(?:r)?\s+(?:el\s+)?modo\s+(?:de\s+)?escucha\s+silenciosa|"
-    r"stay\s+quiet\s+until\s+i\s+(?:call|talk\s+to|address)\s+you|silent\s+listening\s+mode)\b",
+    r"stay\s+quiet(?:\s+until\s+i\s+(?:call|talk\s+to|address)\s+you)?|silent\s+listening\s+mode)\b",
     re.I,
 )
 
@@ -273,15 +274,21 @@ class ConferenceModeController:
         *,
         source: str = "voice",  # voice | ptt | button | text
         audio_muted: bool = False,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Decide si SERAPH puede responder y si puede hablar en voz alta (CONFERENCE y SILENT_LISTENING)."""
+        """Decide si SERAPH puede responder y si puede hablar en voz alta (CONFERENCE y SILENT_LISTENING).
+
+        Con `dry_run=True` (para transcripciones parciales), aplica exactamente la misma
+        decisión contextual sin incrementar contadores ni mutar estado persistente.
+        """
         raw = str(text or "").strip()
 
         # Compuerta persistente SILENT_LISTENING independiente (Sección 12)
         if self.silent_listening and not self.enabled:
             wants_silent = bool(_SILENT_WORK_REQ_RE.search(raw))
             if source in {"ptt", "button"} or self.ptt_active:
-                self.interventions_count += 1
+                if not dry_run:
+                    self.interventions_count += 1
                 return {
                     "allow_response": True,
                     "allow_speech": (not audio_muted) and (not wants_silent),
@@ -294,9 +301,10 @@ class ConferenceModeController:
             if source == "text":
                 # Entrada escrita explícita del usuario responde en pantalla sin violar silencio vocal salvo que pida restaurar
                 restores = bool(_RESTORE_SPEECH_FROM_SILENT_RE.search(raw))
-                if restores:
+                if restores and not dry_run:
                     self.silent_listening = False
-                self.interventions_count += 1
+                if not dry_run:
+                    self.interventions_count += 1
                 return {
                     "allow_response": True,
                     "allow_speech": (not audio_muted) and restores,
@@ -308,22 +316,24 @@ class ConferenceModeController:
                 }
             has_wake = bool(_EXPLICIT_WAKE_PREFIX_RE.search(raw) or _EXPLICIT_INTERVENE_ANYWHERE_RE.search(raw))
             if not has_wake:
-                self.ignored_count += 1
-                self.record_passive_context(raw)
+                if not dry_run:
+                    self.ignored_count += 1
+                    self.record_passive_context(raw)
                 return {
                     "allow_response": False,
                     "allow_speech": False,
                     "effective_text": "",
-                    "stored_passive": True,
+                    "stored_passive": not dry_run,
                     "restored_normal": False,
                     "single_turn_wake": False,
                     "reason": "silent_listening_ignored",
                 }
-            self.interventions_count += 1
+            if not dry_run:
+                self.interventions_count += 1
             stripped = _EXPLICIT_WAKE_PREFIX_RE.sub("", raw).strip(" ,.:;!?")
             is_single_turn = bool(_SINGLE_TURN_SILENT_WAKE_RE.search(raw)) and not bool(_RESTORE_SPEECH_FROM_SILENT_RE.search(raw))
             restores = bool(_RESTORE_SPEECH_FROM_SILENT_RE.search(raw))
-            if restores:
+            if restores and not dry_run:
                 self.silent_listening = False
             return {
                 "allow_response": True,
@@ -351,7 +361,8 @@ class ConferenceModeController:
 
         # 1. Activación explícita mediante Push-to-Talk o botón de conferencia
         if source in {"ptt", "button"} or self.ptt_active:
-            self.interventions_count += 1
+            if not dry_run:
+                self.interventions_count += 1
             allow_voice = (not audio_muted) and (not wants_silent) and ((not self.silent_work) or explicit_speak)
             return {
                 "allow_response": True,
@@ -363,7 +374,8 @@ class ConferenceModeController:
 
         # 2. Entrada manual por teclado de Juan (silenciosa por defecto en sala para no interrumpir ponencia)
         if source == "text":
-            self.interventions_count += 1
+            if not dry_run:
+                self.interventions_count += 1
             allow_voice = (not audio_muted) and (not wants_silent) and explicit_speak and (not self.silent_work)
             return {
                 "allow_response": True,
@@ -377,18 +389,20 @@ class ConferenceModeController:
         has_wake = bool(_EXPLICIT_WAKE_PREFIX_RE.search(raw) or _EXPLICIT_INTERVENE_ANYWHERE_RE.search(raw))
         if not has_wake:
             # Discurso de la exposición o pregunta de terceros -> NO responder ni hablar; guardar contexto pasivo
-            self.ignored_count += 1
-            self.record_passive_context(raw)
+            if not dry_run:
+                self.ignored_count += 1
+                self.record_passive_context(raw)
             return {
                 "allow_response": False,
                 "allow_speech": False,
                 "effective_text": "",
-                "stored_passive": True,
+                "stored_passive": not dry_run,
                 "reason": "conference_passive_non_addressed",
             }
 
         # Dirección explícita a SERAPH confirmada
-        self.interventions_count += 1
+        if not dry_run:
+            self.interventions_count += 1
         stripped = _EXPLICIT_WAKE_PREFIX_RE.sub("", raw).strip(" ,.:;!?")
         # Si Juan solo dijo «SERAPH, intervén» o «SERAPH, responde», enlazar con el último contexto pasivo captado
         if re.fullmatch(r"(?:interv[eé]n|adelante|tu\s+turno|responde|contesta|habla)?", _fold(stripped)):
