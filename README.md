@@ -1,10 +1,34 @@
-# SERAPH DROID — Asistente Científico, Laboratorio y Observatorio Astronómico Integrado
+# SERAPH DROID
 
-Para instalar la versión portátil en Windows y retomar el desarrollo, lee [Contexto para Codex y Antigravity](CONTEXTO_PORTATIL.md). Incluye la pizarra de cálculo diferencial, la configuración Gemini/Fish y las pruebas para la clase.
+**Asistente de inteligencia artificial para aprender, experimentar y explorar la ciencia.**
+
+SERAPH es un proyecto de ingeniería que busca reunir en una sola plataforma un asistente conversacional, un laboratorio científico interactivo y un observatorio astronómico digital. Su objetivo es hacer que las matemáticas, la física y el análisis de datos sean más accesibles, visuales y prácticos.
+
+En lugar de limitarse a responder preguntas, SERAPH busca acompañar al usuario durante el aprendizaje y la investigación: explicar conceptos, representar ecuaciones, explorar simulaciones y trabajar con datos científicos mediante una interfaz interactiva y comandos de voz.
+
+> **Estado del proyecto:** prototipo en desarrollo activo. Esta versión del repositorio es un punto de partida para la colaboración; algunas capacidades son experimentales y requieren pruebas adicionales.
+
+## ¿Qué podemos hacer con SERAPH?
+
+| Área | Aplicación |
+| --- | --- |
+| Matemáticas | Explorar funciones, límites, transformaciones y conceptos de cálculo mediante una pizarra interactiva. |
+| Física e ingeniería | Experimentar con modelos físicos y simulaciones, incluyendo mecánica de fluidos y robótica HIL (hardware-in-the-loop). |
+| Astronomía | Explorar el cielo, consultar catálogos astronómicos y trabajar con imágenes y datos espectrales de misiones como SPHEREx, JWST y Gaia, según la disponibilidad de los servicios. |
+| Análisis científico | Utilizar Kronox para composición de imágenes, comparación espectral, análisis de similitud y diferencias temporales. |
+| Interacción con IA | Combinar conversación por voz, memoria persistente y herramientas científicas dentro de una misma interfaz. |
+
+## Visión y colaboración
+
+SERAPH está pensado para estudiantes, docentes y equipos interesados en física, ingeniería, astronomía e inteligencia artificial aplicada. Su visión a largo plazo es evolucionar desde un laboratorio digital hacia un asistente robótico científico, con Raspberry Pi 5 como plataforma de hardware objetivo.
+
+Para esta etapa del hackathon, el repositorio sirve como base para explorar la arquitectura, identificar oportunidades de mejora y construir una demostración reproducible en equipo. La prioridad es integrar y validar las capacidades existentes antes de ampliar el alcance del prototipo.
+
+## Arquitectura de esta versión
 
 SERAPH DROID es un asistente científico multimodal con núcleo visual de 9 anillos, arquitectura cognitiva híbrida (**Gemini** principal + **Ollama** local de respaldo), síntesis vocal prioritaria (**Fish Audio** → **Google Cloud** → **Piper** local), memoria persistente SQLite, laboratorio interactivo determinista (física, matemáticas, **Mecánica de Fluidos 1D + Navier–Stokes 2D**, robótica HIL) y **Observatorio Astronómico Integrado** (**Aladin Lite v3.9.4**, **STScI MAST JWST/Hubble**, **NASA/IPAC IRSA SPHEREx**, **ESA Gaia DR3**, **CDS Sesame/SIMBAD/VizieR CfA**, **NASA Exoplanet Archive**, **NASA/JPL Horizons** y motor científico **Kronox**).
 
-## Características principales
+## Detalles técnicos
 
 - **Orquestación de tareas compuestas y ciclo multi-ronda de herramientas:** descompone órdenes múltiples en subtareas con estados explícitos (`PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `BLOCKED`, `CANCELLED`), sin abandonar subtareas ante preámbulos del modelo ni bloquear tareas independientes.
 - **Registro dinámico de capacidades (`/api/capabilities`):** informa en tiempo real sobre herramientas activas, estado del observatorio Aladin Lite, salud de servicios astronómicos y librerías científicas.
@@ -18,6 +42,8 @@ SERAPH DROID es un asistente científico multimodal con núcleo visual de 9 anil
   - 10 posiciones λ de referencia etiquetadas honestamente como no confirmatorias y exportación reproducible (`JSON`, `CSV`, `Markdown`).
 
 ## Instalación rápida
+
+Para conocer la configuración del portátil, la pizarra de cálculo y las pruebas de desarrollo, consulta la [guía de contexto técnico](CONTEXTO_PORTATIL.md).
 
 ### Windows PC
 1. Copia `.env.example` a `.env` y agrega tus claves (`GEMINI_API_KEY`, `FISH_API_KEY`, etc.).
