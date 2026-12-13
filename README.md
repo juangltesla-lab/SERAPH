@@ -41,14 +41,105 @@ SERAPH DROID es un asistente científico multimodal con núcleo visual de 9 anil
   - Motor temporal **E2** (modos A/B/C, diferencias multiépoca FITS con propagación de incertidumbre y metadatos `temporal-v1`).
   - 10 posiciones λ de referencia etiquetadas honestamente como no confirmatorias y exportación reproducible (`JSON`, `CSV`, `Markdown`).
 
-## Instalación rápida
+## Instalación y primer arranque
 
-Para conocer la configuración del portátil, la pizarra de cálculo y las pruebas de desarrollo, consulta la [guía de contexto técnico](CONTEXTO_PORTATIL.md).
+Para la demostración del hackathon recomendamos **Windows de 64 bits**. No necesitas una Raspberry Pi ni componentes robóticos para explorar la interfaz y los laboratorios digitales.
 
-### Windows PC
-1. Copia `.env.example` a `.env` y agrega tus claves (`GEMINI_API_KEY`, `FISH_API_KEY`, etc.).
-2. Ejecuta `.\iniciar.ps1` o arranca con `uvicorn app.main:app --host 127.0.0.1 --port 8765`.
-3. Abre `http://127.0.0.1:8765/`.
+### 1. Requisitos previos (Windows)
+
+Instala estos programas si aún no los tienes:
+
+| Programa | Versión / enlace |
+| --- | --- |
+| Git | [Descargar Git](https://git-scm.com/downloads) |
+| Python | [Python 3.12 de 64 bits](https://www.python.org/downloads/) |
+| Node.js | [22.12 o posterior, con npm](https://nodejs.org/en/download) |
+| Navegador | Chrome o Edge |
+
+Durante la instalación de Python, habilita la opción de agregar Python al PATH. Después de instalar las herramientas, abre una nueva ventana de PowerShell y comprueba:
+
+```powershell
+git --version
+py -3.12 --version
+node --version
+npm --version
+```
+
+Si no tienes el lanzador `py`, el script también puede detectar Python 3.12 x64 disponible en el PATH. El primer arranque requiere Internet y espacio libre para las dependencias y los modelos; la documentación del portátil estima unos 2,8 GB solo para los modelos de visión y razonamiento.
+
+### 2. Descargar SERAPH
+
+Desde PowerShell, ejecuta:
+
+```powershell
+git clone https://github.com/juangltesla-lab/SERAPH.git
+cd SERAPH
+```
+
+También puedes descargar el ZIP desde **Code → Download ZIP**, descomprimirlo y abrir una terminal en la carpeta que contiene `iniciar.cmd`.
+
+### 3. Configurar la inteligencia artificial y la voz
+
+Desde la raíz del proyecto:
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+notepad .env
+```
+
+Completa los valores que correspondan a tus proveedores, conservando el resto de la plantilla:
+
+```dotenv
+GEMINI_API_KEY=
+FISH_API_KEY=
+GOOGLE_TTS_API_KEY=
+```
+
+- **Gemini:** introduce tu propia clave de [Google AI Studio](https://aistudio.google.com/apikey) para el razonamiento en la nube.
+- **Fish Audio / Google TTS:** configura las credenciales del proveedor de voz que vayas a utilizar. Son servicios opcionales según la configuración; el proyecto contempla voz local Piper como respaldo.
+- El proyecto también incluye alternativas locales de razonamiento; su disponibilidad y rendimiento dependen de los modelos descargados y del equipo.
+
+Guarda el archivo y ciérralo. Nunca compartas tus claves ni subas el archivo `.env` a Git. No necesitas las credenciales privadas del creador para ejecutar tu propia copia.
+
+### 4. Ejecutar SERAPH
+
+En PowerShell, desde la misma carpeta:
+
+```powershell
+.\iniciar.cmd
+```
+
+También puedes abrir `iniciar.cmd` con doble clic desde el explorador de archivos. El lanzador prepara automáticamente el entorno Python, las dependencias npm y los recursos de voz; el arranque puede descargar modelos adicionales si hacen falta.
+
+Cuando la terminal indique que el servidor está disponible, abre:
+
+**[http://127.0.0.1:8765/](http://127.0.0.1:8765/)**
+
+Mantén abierta la terminal mientras utilizas SERAPH. Permite el acceso al micrófono y la cámara si vas a probar esas funciones. Si el navegador bloquea el audio, haz clic en la página para habilitar la reproducción.
+
+Para detener el servidor, presiona `Ctrl+C` en la terminal. Para volver a abrirlo, ejecuta de nuevo `.\iniciar.cmd`.
+
+### 5. Primera prueba para el equipo
+
+1. Abre la interfaz de SERAPH y comprueba que carga correctamente.
+2. Entra en **Lab → Cálculo** y escribe `x^3-3*x`.
+3. Explora la gráfica y sus controles. La pendiente debe ser cero en x = 1 y −3 en x = 0.
+4. Prueba una pregunta por texto y, después, por voz si el micrófono y los proveedores están configurados.
+5. Abre el observatorio para explorar las herramientas astronómicas disponibles; los servicios remotos requieren conexión.
+
+Esta prueba permite comprobar la interfaz, el cálculo y la comunicación por separado. No implica que todas las funciones experimentales estén validadas.
+
+### Solución de problemas
+
+| Problema | Qué revisar |
+| --- | --- |
+| Python o Node.js no se reconocen | Instala las versiones indicadas y abre una terminal nueva. |
+| El primer inicio tarda | Comprueba la conexión y deja que finalicen las descargas de dependencias y modelos. |
+| No responde la IA | Comprueba la clave del proveedor, su cuota y la conexión; reinicia SERAPH después de modificar `.env`. |
+| No se escucha la voz | Revisa el volumen, la configuración del proveedor y los permisos de reproducción del navegador. |
+| Puerto 8765 ocupado | Cierra la instancia anterior o configura otro `SERAPH_PORT` en `.env` y abre la URL correspondiente. |
+
+Para detalles de desarrollo, pruebas y configuración del portátil, consulta la [guía de contexto técnico](CONTEXTO_PORTATIL.md). Para conocer la integración robótica, consulta [SERAPH-HIL.md](SERAPH-HIL.md).
 
 ### Raspberry Pi 5 (8 GB ARM64 · Linux)
 > **Nota de verificación:** Los scripts de instalación y despliegue ARM64 están preparados para Raspberry Pi 5 sin dependencias pesadas (sin PyTorch, sin `scipy` obligatorio, caché FITS limitada a 15 MB), y requieren validación final directa sobre el hardware físico Raspberry Pi 5.
