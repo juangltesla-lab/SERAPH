@@ -744,6 +744,7 @@ class ToolRegistry:
                 check_template_compatibility,
                 is_aperiodic_fourier_request,
             )
+            from .cognitive.viz_engine import compile_visualization_spec
             session = ctx.get("session")
             raw_topic = str(args.get("prompt") or args.get("topic") or args.get("kind") or "").strip()
             # Limpiar prefijos accidentales ("simul", "simulacion de ...")

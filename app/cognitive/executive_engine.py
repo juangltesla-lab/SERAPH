@@ -1205,6 +1205,11 @@ def is_executive_or_contextual_request(text: str, state: ExecutiveOperationalSta
     q = _fold(text)
     if not q:
         return False
+    # Respetar negaciones explícitas y preguntas instructivas («¿cómo puedo abrir...», «no abras...»)
+    if re.match(r"^(?:no|nunca|jamas)\s+(?:abras?|abrir|minimices?|cierres?|elimines?|borres?|crees?|ejecutes?)\b", q):
+        return False
+    if re.match(r"^como\s+(?:puedo|se\s+puede|hago\s+para)\b", q):
+        return False
     if _NOTE_QUERY_RE.search(q) or _OPEN_NOTE_EXPLICIT_RE.match(q) or _OPEN_MD_FILE_RE.match(q):
         return True
     if _LAUNCH_APP_RE.match(q) or _WINDOW_SIDE_BY_SIDE_RE.search(q):

@@ -433,7 +433,7 @@ def infer_semantic_plan_local(
     # ------------------------------------------------------------------
     wants_brain_view = bool(re.search(
         r"\b(?:muestra(?:me)?|abre(?:me)?|pon(?:me)?|cambia\s+a|ver|volver\s+a)\s+"
-        r"(?:mi\s+|el\s+)?(?:cerebro(?:\s+neuronal)?|neural\s+brain|red\s+neuronal|grafo\s+cerebral)\b",
+        r"(?:(?:mi|el|la)\s+)?(?:cerebro(?:\s+neuronal)?|neural\s+brain|red\s+neuronal(?:\s+de\s+mi\s+cerebro)?|grafo\s+cerebral)\b",
         q,
     ))
     wants_timeline_view = bool(re.search(

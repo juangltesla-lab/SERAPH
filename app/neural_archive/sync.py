@@ -257,7 +257,7 @@ class ArchiveEventBus:
         with self._lock:
             for key in (
                 "mode", "selected_id", "selected_title", "selected_rel_path",
-                "domain_filter", "project_id", "quality", "client",
+                "domain_filter", "timeline_filter", "timeline_count", "project_id", "quality", "client",
                 "active_file", "active_leaf", "active_note_id", "active_file_visible",
             ):
                 if key in patch:
