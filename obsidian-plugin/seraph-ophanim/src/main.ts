@@ -1,7 +1,13 @@
 import { App, Notice, Plugin, PluginSettingTab, Setting, TAbstractFile, WorkspaceLeaf } from "obsidian";
 import { OphanimView, VIEW_TYPE_OPHANIM } from "./ophanimView";
-import { SeraphArchiveClient, SeraphEventMessage } from "./seraphClient";
-import { ArchiveViewMode, DEFAULT_SETTINGS, OphanimPluginSettings } from "./types";
+import { SeraphArchiveClient } from "./seraphClient";
+import {
+  ArchiveEventEnvelope,
+  ArchiveViewMode,
+  DEFAULT_SETTINGS,
+  GraphicsQuality,
+  OphanimPluginSettings,
+} from "./types";
 import { LocalVaultReader } from "./vaultReader";
 
 export default class SeraphOphanimPlugin extends Plugin {
@@ -30,37 +36,43 @@ export default class SeraphOphanimPlugin extends Plugin {
         })
     );
 
-    this.addRibbonIcon("eye", "Abrir SERAPH Neural Archive — Ophanim", () => {
+    this.addRibbonIcon("eye", "Abrir SERAPH Ophanim — Cognitive Nexus (3D)", () => {
       void this.activateView("ophanim");
     });
 
     this.addCommand({
       id: "open-ophanim-dashboard",
-      name: "Abrir Dashboard Cognitivo Ophanim",
+      name: "Abrir SERAPH Ophanim 3D (Vista principal)",
       callback: () => void this.activateView("ophanim"),
     });
 
     this.addCommand({
-      id: "open-ophanim-graph",
-      name: "Abrir Knowledge Graph Semántico",
-      callback: () => void this.activateView("graph"),
+      id: "open-ophanim-neural-brain",
+      name: "Abrir Neural Brain 3D",
+      callback: () => void this.activateView("neural-brain"),
+    });
+
+    this.addCommand({
+      id: "open-ophanim-universe",
+      name: "Abrir Knowledge Universe 3D",
+      callback: () => void this.activateView("knowledge-universe"),
     });
 
     this.addCommand({
       id: "open-research-tree",
-      name: "Abrir Research Tree (Árbol de Investigación)",
+      name: "Abrir Research Tree 3D (Árbol de Investigación)",
       callback: () => void this.activateView("research-tree"),
     });
 
     this.addCommand({
       id: "open-competency-tree",
-      name: "Abrir Competency Tree (Árbol de Competencias)",
+      name: "Abrir Competency Tree 3D (Árbol de Competencias)",
       callback: () => void this.activateView("competency-tree"),
     });
 
     this.addCommand({
       id: "open-timeline",
-      name: "Abrir Línea Temporal del Archivo",
+      name: "Abrir Timeline 3D del Archivo",
       callback: () => void this.activateView("timeline"),
     });
 
@@ -70,9 +82,9 @@ export default class SeraphOphanimPlugin extends Plugin {
       callback: async () => {
         const res = await this.client.syncVault(true);
         if (res?.ok) {
-          new Notice("SERAPH Neural Archive reindexado correctamente.");
+          new Notice("SERAPH Neural Archive sincronizado en vivo.");
         } else {
-          new Notice("SERAPH desconectado; vista local actualizada desde Obsidian.");
+          new Notice("SERAPH Runtime inactivo; vista 3D actualizada desde Obsidian.");
         }
         for (const v of this.getOpenOphanimViews()) {
           await v.refreshData();
@@ -80,12 +92,11 @@ export default class SeraphOphanimPlugin extends Plugin {
       },
     });
 
-    // Sincronización reactiva ante cambios reales de la bóveda
-    const notifyVaultChange = (ev: "create" | "modify" | "delete" | "rename", f: TAbstractFile) => {
+    const notifyVaultChange = (ev: "create" | "modify" | "delete" | "rename", f: TAbstractFile, oldPath = "") => {
       const p = f.path;
       if (!p || p.startsWith(".obsidian/") || p.startsWith(".git/") || p.startsWith(".trash/")) return;
       if (!/\.(md|canvas|base)$/i.test(p)) return;
-      this.client.notifyVaultEvent(ev, p);
+      this.client.notifyVaultEvent(ev, p, oldPath);
       for (const v of this.getOpenOphanimViews()) {
         v.scheduleRefresh();
       }
@@ -94,7 +105,7 @@ export default class SeraphOphanimPlugin extends Plugin {
     this.registerEvent(this.app.vault.on("create", (f) => notifyVaultChange("create", f)));
     this.registerEvent(this.app.vault.on("modify", (f) => notifyVaultChange("modify", f)));
     this.registerEvent(this.app.vault.on("delete", (f) => notifyVaultChange("delete", f)));
-    this.registerEvent(this.app.vault.on("rename", (f) => notifyVaultChange("rename", f)));
+    this.registerEvent(this.app.vault.on("rename", (f, oldPath) => notifyVaultChange("rename", f, oldPath)));
 
     this.addSettingTab(new SeraphOphanimSettingTab(this.app, this));
 
@@ -134,7 +145,7 @@ export default class SeraphOphanimPlugin extends Plugin {
     }
   }
 
-  private handleSeraphEvent(msg: SeraphEventMessage): void {
+  private handleSeraphEvent(msg: ArchiveEventEnvelope): void {
     for (const v of this.getOpenOphanimViews()) {
       v.onSeraphEvent(msg);
     }
@@ -163,11 +174,11 @@ class SeraphOphanimSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
-    containerEl.createEl("h2", { text: "SERAPH Neural Archive — Ophanim" });
+    containerEl.createEl("h2", { text: "SERAPH Neural Archive — Ophanim Cognitive Nexus" });
 
     new Setting(containerEl)
       .setName("URL HTTP de SERAPH")
-      .setDesc("Endpoint loopback del motor Neural Archive (por defecto http://127.0.0.1:8765).")
+      .setDesc("Endpoint loopback del motor documental (por defecto http://127.0.0.1:8765).")
       .addText((text) =>
         text.setValue(this.plugin.settings.seraphHttpUrl).onChange(async (val) => {
           this.plugin.settings.seraphHttpUrl = val.trim() || DEFAULT_SETTINGS.seraphHttpUrl;
@@ -177,7 +188,7 @@ class SeraphOphanimSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("URL WebSocket de SERAPH")
-      .setDesc("Canal de sincronización bidireccional en tiempo real.")
+      .setDesc("Canal reactivo orientado a eventos.")
       .addText((text) =>
         text.setValue(this.plugin.settings.seraphWsUrl).onChange(async (val) => {
           this.plugin.settings.seraphWsUrl = val.trim() || DEFAULT_SETTINGS.seraphWsUrl;
@@ -187,9 +198,7 @@ class SeraphOphanimSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Token local manual (opcional)")
-      .setDesc(
-        "Si se deja vacío, Ophanim lee automáticamente el token seguro de %LOCALAPPDATA%\\Seraph-PC\\neural_archive\\archive_token.key."
-      )
+      .setDesc("Vacío para lectura automática desde %LOCALAPPDATA%\\Seraph-PC\\neural_archive\\archive_token.key.")
       .addText((text) =>
         text.setValue(this.plugin.settings.authToken).onChange(async (val) => {
           this.plugin.settings.authToken = val.trim();
@@ -199,7 +208,31 @@ class SeraphOphanimSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName("Abrir Dashboard Ophanim al iniciar Obsidian")
+      .setName("Nivel de calidad gráfica WebGL")
+      .setDesc("Balanced recomendado para equipos con 8 GB de RAM.")
+      .addDropdown((dd) =>
+        dd
+          .addOption("eco", "Eco (bajo consumo / render bajo demanda)")
+          .addOption("balanced", "Balanced (escena 3D completa optimizada)")
+          .addOption("cinematic", "Cinematic (mayor densidad y halos)")
+          .setValue(this.plugin.settings.graphicsQuality)
+          .onChange(async (val) => {
+            this.plugin.settings.graphicsQuality = val as GraphicsQuality;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Modo de animaciones reducidas")
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.reducedMotion).onChange(async (val) => {
+          this.plugin.settings.reducedMotion = val;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Abrir Ophanim al iniciar Obsidian")
       .addToggle((t) =>
         t.setValue(this.plugin.settings.openDashboardOnStartup).onChange(async (val) => {
           this.plugin.settings.openDashboardOnStartup = val;
@@ -217,11 +250,11 @@ class SeraphOphanimSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName("Máximo de nodos renderizados simultáneamente")
-      .setDesc("Protege los FPS en bóvedas grandes.")
+      .setName("Límite LOD de nodos renderizados simultáneamente")
+      .setDesc("Agrupa/filtra por relevancia al superar el límite.")
       .addSlider((sl) =>
         sl
-          .setLimits(60, 360, 20)
+          .setLimits(200, 10000, 200)
           .setValue(this.plugin.settings.maxRenderedNodes)
           .setDynamicTooltip()
           .onChange(async (val) => {

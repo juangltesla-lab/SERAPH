@@ -1,11 +1,14 @@
 export type ArchiveViewMode =
   | "ophanim"
-  | "graph"
+  | "neural-brain"
+  | "knowledge-universe"
   | "research-tree"
   | "competency-tree"
   | "timeline";
 
-export type InspectorTab = "dashboard" | "node" | "actions" | "sync";
+export type GraphicsQuality = "eco" | "balanced" | "cinematic";
+
+export type InspectorMode = "eye" | "node" | "actions" | "diagnostics";
 
 export interface SemanticRelation {
   source?: string;
@@ -39,6 +42,7 @@ export interface ArchiveNode {
   evidence?: string[];
   dependencies?: string[];
   prerequisites?: string[];
+  references?: string[];
   relations?: SemanticRelation[];
   excerpt?: string;
 }
@@ -158,6 +162,8 @@ export interface DashboardSummary {
   vault_name: string;
   seraph_connected: boolean;
   obsidian_connected: boolean;
+  last_sync_utc?: string;
+  event_seq?: number;
   active_research: ProjectListItem[];
   active_projects: ProjectListItem[];
   priority_tasks: Array<{
@@ -227,6 +233,30 @@ export interface TimelineItem {
   date: string;
 }
 
+export interface ArchiveEventEnvelope {
+  event_id?: string;
+  seq?: number;
+  type: string;
+  entity_id?: string;
+  source?: string;
+  ts?: number;
+  ts_utc?: string;
+  revision?: string;
+  correlation_id?: string;
+  payload?: Record<string, unknown>;
+  vault_name?: string;
+  obsidian_connected?: boolean;
+  current_seq?: number;
+  last_sync_utc?: string;
+}
+
+export interface OphanimGestureBridge {
+  applyOrbitDelta: (dx: number, dy: number) => void;
+  applyZoomDelta: (dz: number) => void;
+  applyPanDelta: (dx: number, dy: number) => void;
+  selectAtNdc: (ndcX: number, ndcY: number) => string | null;
+}
+
 export interface OphanimPluginSettings {
   seraphHttpUrl: string;
   seraphWsUrl: string;
@@ -235,6 +265,9 @@ export interface OphanimPluginSettings {
   hideBoilerplateIndexNodes: boolean;
   maxRenderedNodes: number;
   selectedProjectId: string;
+  graphicsQuality: GraphicsQuality;
+  reducedMotion: boolean;
+  showLabels: boolean;
 }
 
 export const DEFAULT_SETTINGS: OphanimPluginSettings = {
@@ -243,24 +276,45 @@ export const DEFAULT_SETTINGS: OphanimPluginSettings = {
   authToken: "",
   openDashboardOnStartup: true,
   hideBoilerplateIndexNodes: true,
-  maxRenderedNodes: 180,
+  maxRenderedNodes: 1500,
   selectedProjectId: "project-phi",
+  graphicsQuality: "balanced",
+  reducedMotion: false,
+  showLabels: true,
 };
+
+/** Paleta cromática oficial Sección 8 (Cognitive Nexus) */
+export const NEXUS_PALETTE = {
+  deepBackground: "#05060D",
+  surface: "#0C1020",
+  seraphCore: "#E9D5FF",
+  primaryEnergy: "#A855F7",
+  secondaryFilaments: "#6366F1",
+  physics: "#38BDF8",
+  mathematics: "#A78BFA",
+  engineering: "#2DD4BF",
+  research: "#FBBF24",
+  projects: "#818CF8",
+  academic: "#F472B6",
+  library: "#94A3B8",
+  validation: "#22C55E",
+  contradiction: "#EF4444",
+} as const;
 
 export const DOMAIN_META: Record<
   string,
-  { label: string; color: string; angleDeg: number }
+  { label: string; color: string; angleDeg: number; ringIndex: number; elevation: number }
 > = {
-  physics: { label: "Física", color: "#60A5FA", angleDeg: -90 },
-  mathematics: { label: "Matemáticas", color: "#A78BFA", angleDeg: -45 },
-  engineering: { label: "Ingeniería", color: "#2DD4BF", angleDeg: 0 },
-  research: { label: "Investigación", color: "#FBBF24", angleDeg: 45 },
-  projects: { label: "Proyectos", color: "#818CF8", angleDeg: 90 },
-  academic: { label: "Formación", color: "#F472B6", angleDeg: 135 },
-  library: { label: "Biblioteca", color: "#94A3B8", angleDeg: 180 },
-  "cognitive-memory": { label: "Memoria Cognitiva", color: "#E9D5FF", angleDeg: -135 },
-  "seraph-memory": { label: "Memoria SERAPH", color: "#E9D5FF", angleDeg: -135 },
-  system: { label: "Núcleo SERAPH", color: "#8B5CF6", angleDeg: -158 },
+  physics: { label: "Física", color: NEXUS_PALETTE.physics, angleDeg: -90, ringIndex: 0, elevation: 0.25 },
+  mathematics: { label: "Matemáticas", color: NEXUS_PALETTE.mathematics, angleDeg: -45, ringIndex: 0, elevation: -0.22 },
+  engineering: { label: "Ingeniería", color: NEXUS_PALETTE.engineering, angleDeg: 0, ringIndex: 1, elevation: 0.35 },
+  research: { label: "Investigación", color: NEXUS_PALETTE.research, angleDeg: 45, ringIndex: 0, elevation: 0.45 },
+  projects: { label: "Proyectos", color: NEXUS_PALETTE.projects, angleDeg: 95, ringIndex: 1, elevation: -0.35 },
+  academic: { label: "Formación", color: NEXUS_PALETTE.academic, angleDeg: 140, ringIndex: 2, elevation: 0.2 },
+  library: { label: "Biblioteca", color: NEXUS_PALETTE.library, angleDeg: 185, ringIndex: 2, elevation: -0.25 },
+  "cognitive-memory": { label: "Memoria Cognitiva", color: NEXUS_PALETTE.seraphCore, angleDeg: -135, ringIndex: 1, elevation: 0.12 },
+  "seraph-memory": { label: "Memoria SERAPH", color: NEXUS_PALETTE.seraphCore, angleDeg: -155, ringIndex: 1, elevation: -0.15 },
+  system: { label: "Núcleo SERAPH", color: NEXUS_PALETTE.primaryEnergy, angleDeg: -170, ringIndex: 0, elevation: 0 },
 };
 
 export const STATUS_VISUALS: Record<
@@ -289,3 +343,13 @@ export const RELATION_OPTIONS = [
   "supersedes",
   "related_to",
 ] as const;
+
+export function normalizeViewMode(raw: string | undefined | null): ArchiveViewMode {
+  const k = String(raw || "ophanim").trim().toLowerCase();
+  if (k === "graph" || k === "neural-brain" || k === "brain") return "neural-brain";
+  if (k === "universe" || k === "knowledge-universe") return "knowledge-universe";
+  if (k === "research" || k === "research-tree") return "research-tree";
+  if (k === "competency" || k === "competencies" || k === "competency-tree") return "competency-tree";
+  if (k === "timeline") return "timeline";
+  return "ophanim";
+}

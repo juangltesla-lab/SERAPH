@@ -1,9 +1,13 @@
 /**
- * Cliente HTTP + WebSocket autenticado para comunicación bidireccional con SERAPH Neural Archive Engine.
- * Funciona de forma resiliente: si SERAPH está apagado, mantiene el estado offline limpio y reintenta con backoff.
+ * Cliente HTTP + WebSocket autenticado orientado a eventos para SERAPH Neural Archive Engine.
+ * - Reconexión rápida (< 4 s) con replay `since_seq` tras desconexión.
+ * - Deduplicación por `event_id` para evitar bucles Obsidian <-> SERAPH.
+ * - Propagación bidireccional de `workspace_context` y `vault_event`.
+ * - Diagnóstico explícito cuando SERAPH Runtime está apagado o el token falta.
  */
 import { requestUrl } from "obsidian";
 import type {
+  ArchiveEventEnvelope,
   CompetencyTreeData,
   DashboardSummary,
   GraphSnapshot,
@@ -12,18 +16,21 @@ import type {
   TimelineItem,
 } from "./types";
 
-export interface SeraphEventMessage {
-  seq?: number;
-  type: string;
-  ts?: number;
-  payload?: Record<string, unknown>;
-  vault_name?: string;
-  obsidian_connected?: boolean;
+export type SeraphEventMessage = ArchiveEventEnvelope;
+
+export interface ConnectionDiagnostic {
+  connected: boolean;
+  reason: string;
+  tokenFound: boolean;
+  httpUrl: string;
+  wsUrl: string;
+  lastSeq: number;
+  lastSyncUtc: string;
 }
 
 export function discoverLocalArchiveToken(): string {
   try {
-    // Disponible únicamente en Obsidian Desktop (Electron); nunca requerido en entorno restringido
+    // Disponible en Obsidian Desktop (Electron); nunca obligatorio en entorno sin FS
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const fs = require("fs") as typeof import("fs");
     // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -52,20 +59,39 @@ export function discoverLocalArchiveToken(): string {
 export class SeraphArchiveClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
-  private backoffMs = 2000;
+  private heartbeatTimer: number | null = null;
+  private backoffMs = 1000;
   private disposed = false;
+  private seenEventIds: Set<string> = new Set();
+
   public connected = false;
+  public lastSeq = 0;
+  public lastSyncUtc = "";
+  public lastDiagnostic = "Inicializando conexión local…";
 
   constructor(
     private getSettings: () => OphanimPluginSettings,
     private onStatusChange: (connected: boolean, info?: string) => void,
-    private onEvent: (msg: SeraphEventMessage) => void
+    private onEvent: (msg: ArchiveEventEnvelope) => void
   ) {}
 
   resolveToken(): string {
     const manual = (this.getSettings().authToken || "").trim();
     if (manual.length >= 16) return manual;
     return discoverLocalArchiveToken();
+  }
+
+  getDiagnostic(): ConnectionDiagnostic {
+    const tok = this.resolveToken();
+    return {
+      connected: this.connected,
+      reason: this.lastDiagnostic,
+      tokenFound: tok.length >= 16,
+      httpUrl: this.baseHttp(),
+      wsUrl: this.getSettings().seraphWsUrl || "ws://127.0.0.1:8765/ws/archive",
+      lastSeq: this.lastSeq,
+      lastSyncUtc: this.lastSyncUtc,
+    };
   }
 
   private headers(): Record<string, string> {
@@ -79,9 +105,21 @@ export class SeraphArchiveClient {
     return (this.getSettings().seraphHttpUrl || "http://127.0.0.1:8765").replace(/\/+$/, "");
   }
 
+  private updateStatus(connected: boolean, reason: string): void {
+    const changed = this.connected !== connected || this.lastDiagnostic !== reason;
+    this.connected = connected;
+    this.lastDiagnostic = reason;
+    if (changed) {
+      this.onStatusChange(connected, reason);
+    }
+  }
+
   private async reqJson<T>(method: "GET" | "POST" | "PATCH", route: string, body?: unknown): Promise<T | null> {
     const tok = this.resolveToken();
-    if (!tok) return null;
+    if (!tok) {
+      this.updateStatus(false, "Token local no encontrado (inicia SERAPH Runtime una vez)");
+      return null;
+    }
     try {
       const resp = await requestUrl({
         url: `${this.baseHttp()}${route}`,
@@ -91,28 +129,24 @@ export class SeraphArchiveClient {
         throw: false,
       });
       if (resp.status >= 200 && resp.status < 300) {
-        if (!this.connected) {
-          this.connected = true;
-          this.onStatusChange(true);
-        }
+        this.updateStatus(true, "SERAPH sincronizado en vivo");
         return resp.json as T;
+      }
+      if (resp.status === 401 || resp.status === 403) {
+        this.updateStatus(false, `Autenticación rechazada (HTTP ${resp.status})`);
+      } else {
+        this.updateStatus(false, `SERAPH respondió HTTP ${resp.status}`);
       }
       return null;
     } catch {
-      if (this.connected) {
-        this.connected = false;
-        this.onStatusChange(false, "SERAPH sin conexión (modo autónomo Obsidian)");
-      }
+      this.updateStatus(false, "SERAPH Runtime inactivo en 127.0.0.1:8765 (modo autónomo)");
       return null;
     }
   }
 
   async checkHealth(): Promise<boolean> {
     const res = await this.reqJson<{ ok?: boolean }>("GET", "/api/archive/health");
-    const ok = Boolean(res?.ok);
-    this.connected = ok;
-    this.onStatusChange(ok, ok ? "SERAPH sincronizado" : "SERAPH desconectado (modo local)");
-    return ok;
+    return Boolean(res?.ok);
   }
 
   connectWebSocket(): void {
@@ -122,24 +156,44 @@ export class SeraphArchiveClient {
     }
     const tok = this.resolveToken();
     if (!tok) {
-      this.connected = false;
-      this.onStatusChange(false, "Token local pendiente");
+      this.updateStatus(false, "Token local pendiente (inicia SERAPH Runtime)");
       this.scheduleReconnect();
       return;
     }
     const wsBase = (this.getSettings().seraphWsUrl || "ws://127.0.0.1:8765/ws/archive").replace(/\?.*$/, "");
-    const url = `${wsBase}?token=${encodeURIComponent(tok)}&client=obsidian`;
+    const url = `${wsBase}?token=${encodeURIComponent(tok)}&client=obsidian&since_seq=${this.lastSeq}`;
     try {
       const sock = new WebSocket(url);
       this.ws = sock;
       sock.onopen = () => {
-        this.backoffMs = 2000;
-        this.connected = true;
-        this.onStatusChange(true, "SERAPH sincronizado en vivo");
+        this.backoffMs = 1000;
+        this.updateStatus(true, "SERAPH sincronizado en vivo");
+        this.startHeartbeat();
       };
       sock.onmessage = (ev) => {
         try {
-          const msg = JSON.parse(String(ev.data)) as SeraphEventMessage;
+          const msg = JSON.parse(String(ev.data)) as ArchiveEventEnvelope;
+          if (msg.type === "pong") return;
+          if (msg.type === "hello") {
+            if (typeof msg.current_seq === "number" && msg.current_seq > this.lastSeq) {
+              this.lastSeq = msg.current_seq;
+            }
+            if (msg.last_sync_utc) this.lastSyncUtc = msg.last_sync_utc;
+            this.onEvent(msg);
+            return;
+          }
+          if (msg.event_id) {
+            if (this.seenEventIds.has(msg.event_id)) return;
+            this.seenEventIds.add(msg.event_id);
+            if (this.seenEventIds.size > 500) {
+              const first = this.seenEventIds.values().next().value;
+              if (first) this.seenEventIds.delete(first);
+            }
+          }
+          if (typeof msg.seq === "number" && msg.seq > this.lastSeq) {
+            this.lastSeq = msg.seq;
+          }
+          if (msg.ts_utc) this.lastSyncUtc = msg.ts_utc;
           this.onEvent(msg);
         } catch {
           // Ignorar tramas malformadas
@@ -147,10 +201,8 @@ export class SeraphArchiveClient {
       };
       sock.onclose = () => {
         this.ws = null;
-        if (this.connected) {
-          this.connected = false;
-          this.onStatusChange(false, "SERAPH desconectado (reintentando)");
-        }
+        this.stopHeartbeat();
+        this.updateStatus(false, "SERAPH Runtime desconectado (reintentando < 4s)");
         this.scheduleReconnect();
       };
       sock.onerror = () => {
@@ -165,10 +217,31 @@ export class SeraphArchiveClient {
     }
   }
 
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = window.setInterval(() => {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        try {
+          this.ws.send(JSON.stringify({ type: "ping" }));
+        } catch {
+          // Ignorar
+        }
+      }
+    }, 15000);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      window.clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
   private scheduleReconnect(): void {
     if (this.disposed || this.reconnectTimer !== null) return;
     const wait = this.backoffMs;
-    this.backoffMs = Math.min(20000, Math.round(this.backoffMs * 1.5));
+    // Reconexión rápida acotada a 4 s (objetivo Sección 11.3: < 5 s)
+    this.backoffMs = Math.min(4000, Math.round(this.backoffMs * 1.4));
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       this.connectWebSocket();
@@ -177,6 +250,7 @@ export class SeraphArchiveClient {
 
   dispose(): void {
     this.disposed = true;
+    this.stopHeartbeat();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -191,16 +265,31 @@ export class SeraphArchiveClient {
     }
   }
 
-  notifyVaultEvent(event: "create" | "modify" | "delete" | "rename", relPath: string): void {
+  notifyVaultEvent(event: "create" | "modify" | "delete" | "rename", relPath: string, oldPath = ""): void {
+    const payload = { type: "vault_event", event, rel_path: relPath, old_path: oldPath };
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
-        this.ws.send(JSON.stringify({ type: "vault_event", event, rel_path: relPath }));
+        this.ws.send(JSON.stringify(payload));
         return;
       } catch {
         // fallback HTTP
       }
     }
-    void this.reqJson("POST", "/api/archive/obsidian-event", { event, rel_path: relPath });
+    void this.reqJson("POST", "/api/archive/obsidian-event", { event, rel_path: relPath, old_path: oldPath });
+  }
+
+  sendWorkspaceContext(context: Record<string, unknown>): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({ type: "workspace_context", context }));
+        return;
+      } catch {
+        // fallback HTTP
+      }
+    }
+    if (this.connected) {
+      void this.reqJson("POST", "/api/archive/workspace-context", context);
+    }
   }
 
   async getDashboard(): Promise<DashboardSummary | null> {
@@ -227,7 +316,15 @@ export class SeraphArchiveClient {
   }
 
   async getTimeline(): Promise<{ ok: boolean; items: TimelineItem[] } | null> {
-    return this.reqJson("GET", "/api/archive/timeline?limit=120");
+    return this.reqJson("GET", "/api/archive/timeline?limit=160");
+  }
+
+  async getRecentEvents(sinceSeq = 0, limit = 60): Promise<{ ok: boolean; events: ArchiveEventEnvelope[] } | null> {
+    return this.reqJson("GET", `/api/archive/events?since_seq=${sinceSeq}&limit=${limit}`);
+  }
+
+  async getDiagnostics(): Promise<Record<string, unknown> | null> {
+    return this.reqJson("GET", "/api/archive/diagnostics");
   }
 
   async searchHybrid(query: string, filters?: Record<string, string>): Promise<{
@@ -261,6 +358,10 @@ export class SeraphArchiveClient {
 
   async updateMilestone(milestoneId: string, payload: Record<string, unknown>): Promise<Record<string, unknown> | null> {
     return this.reqJson("PATCH", `/api/archive/milestones/${encodeURIComponent(milestoneId)}`, payload);
+  }
+
+  async reopenMilestone(milestoneId: string, reason: string): Promise<Record<string, unknown> | null> {
+    return this.reqJson("POST", `/api/archive/milestones/${encodeURIComponent(milestoneId)}/reopen`, { reason });
   }
 
   async registerContradiction(projectId: string, payload: Record<string, unknown>): Promise<Record<string, unknown> | null> {

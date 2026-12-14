@@ -1,15 +1,17 @@
 import { ItemView, Notice, TFile, WorkspaceLeaf } from "obsidian";
-import { OphanimCanvas } from "./ophanimCanvas";
-import type { SeraphArchiveClient, SeraphEventMessage } from "./seraphClient";
+import { Ophanim3DScene, ScenePerfMetrics } from "./ophanim3d";
+import type { SeraphArchiveClient } from "./seraphClient";
 import {
-  ArchiveEdge,
+  ArchiveEventEnvelope,
   ArchiveNode,
   ArchiveViewMode,
   CompetencyTreeData,
   DashboardSummary,
   DOMAIN_META,
+  GraphicsQuality,
   GraphSnapshot,
-  InspectorTab,
+  InspectorMode,
+  normalizeViewMode,
   OphanimPluginSettings,
   RELATION_OPTIONS,
   ResearchTreeData,
@@ -28,9 +30,13 @@ export interface OphanimHostDeps {
 }
 
 export class OphanimView extends ItemView {
-  private canvas: OphanimCanvas | null = null;
+  private scene3d: Ophanim3DScene | null = null;
   private mode: ArchiveViewMode = "ophanim";
-  private rightTab: InspectorTab = "dashboard";
+  private inspectorMode: InspectorMode = "eye";
+  private inspectorOpen = false;
+  private activityOpen = false;
+  private isFullscreen = false;
+
   private domainFilter = "all";
   private selectedId: string | null = null;
 
@@ -42,17 +48,25 @@ export class OphanimView extends ItemView {
 
   private seraphConnected = false;
   private connectionText = "Modo local Obsidian";
-  private eventLog: string[] = [];
+  private lastPerf: ScenePerfMetrics | null = null;
+  private activityLog: Array<{ ts: string; type: string; text: string; entityId?: string; kind?: string }> = [];
 
+  private rootEl!: HTMLElement;
   private statusPillEl!: HTMLElement;
-  private hudStatsEl!: HTMLElement;
-  private rightBodyEl!: HTMLElement;
+  private hudPillEl!: HTMLElement;
+  private inspectorDrawerEl!: HTMLElement;
+  private inspectorBodyEl!: HTMLElement;
+  private activityDrawerEl!: HTMLElement;
+  private activityBodyEl!: HTMLElement;
   private searchResultsEl!: HTMLElement;
   private searchInputEl!: HTMLInputElement;
   private projectSelectEl!: HTMLSelectElement;
+  private domainSelectEl!: HTMLSelectElement;
+  private qualitySelectEl!: HTMLSelectElement;
   private modeButtons: Map<ArchiveViewMode, HTMLButtonElement> = new Map();
-  private tabButtons: Map<InspectorTab, HTMLButtonElement> = new Map();
+  private tabButtons: Map<InspectorMode, HTMLButtonElement> = new Map();
   private refreshDebounce: number | null = null;
+  private keydownHandlerBound: ((e: KeyboardEvent) => void) | null = null;
 
   constructor(leaf: WorkspaceLeaf, private deps: OphanimHostDeps) {
     super(leaf);
@@ -63,7 +77,7 @@ export class OphanimView extends ItemView {
   }
 
   getDisplayText(): string {
-    return "SERAPH Neural Archive — Ophanim";
+    return "SERAPH Ophanim — Cognitive Nexus";
   }
 
   getIcon(): string {
@@ -72,144 +86,221 @@ export class OphanimView extends ItemView {
 
   async onOpen(): Promise<void> {
     const root = this.contentEl;
+    this.rootEl = root;
     root.empty();
-    root.addClass("seraph-ophanim-root");
+    root.addClass("seraph-nexus-root");
 
-    // 1. Barra superior
-    const header = root.createDiv({ cls: "seraph-header" });
-    const brandRow = header.createDiv({ cls: "seraph-brand-row" });
-    const brandLeft = brandRow.createDiv({ cls: "seraph-brand-left" });
-    brandLeft.createSpan({ cls: "seraph-eye-badge", text: "◉" });
-    const titles = brandLeft.createDiv();
-    titles.createDiv({ cls: "seraph-title", text: "OPHANIM · SERAPH Neural Archive" });
-    titles.createDiv({
-      cls: "seraph-subtitle",
-      text: "Segundo cerebro científico, tecnológico, académico y personal",
+    // 1. Lienzo WebGL 3D a pantalla completa del contenedor (protagonista 80–100 %)
+    const stageHost = root.createDiv({ cls: "seraph-3d-stage" });
+
+    // 2. Barra superior flotante ultracompacta (~42 px)
+    const topBar = root.createDiv({ cls: "seraph-topbar" });
+
+    const leftGrp = topBar.createDiv({ cls: "seraph-top-left" });
+    const brand = leftGrp.createDiv({ cls: "seraph-brand-chip" });
+    brand.createSpan({ cls: "seraph-eye-dot", text: "◉" });
+    brand.createSpan({ cls: "seraph-brand-name", text: "OPHANIM" });
+    brand.addEventListener("click", () => {
+      this.openInspector("eye");
+      this.scene3d?.resetCamera();
     });
 
-    const brandRight = brandRow.createDiv({ cls: "seraph-brand-right" });
-    this.statusPillEl = brandRight.createSpan({ cls: "seraph-status-pill offline", text: this.connectionText });
-    const syncBtn = brandRight.createEl("button", { cls: "seraph-btn", text: "Sincronizar" });
-    syncBtn.addEventListener("click", () => void this.handleSyncClick());
+    this.statusPillEl = leftGrp.createEl("button", {
+      cls: "seraph-conn-pill offline",
+      text: "Local",
+      title: this.connectionText,
+    });
+    this.statusPillEl.addEventListener("click", () => this.openInspector("diagnostics"));
 
-    // 2. Barra de modos + filtros + buscador universal
-    const toolbar = header.createDiv({ cls: "seraph-toolbar" });
-    const modesGroup = toolbar.createDiv({ cls: "seraph-modes" });
+    const modeGrp = topBar.createDiv({ cls: "seraph-mode-strip" });
     const modes: Array<[ArchiveViewMode, string]> = [
       ["ophanim", "Ophanim"],
-      ["graph", "Knowledge Graph"],
-      ["research-tree", "Research Tree"],
+      ["neural-brain", "Brain"],
+      ["knowledge-universe", "Universe"],
+      ["research-tree", "Research"],
       ["competency-tree", "Competencias"],
       ["timeline", "Timeline"],
     ];
     for (const [m, label] of modes) {
-      const btn = modesGroup.createEl("button", { cls: "seraph-mode-btn", text: label });
+      const btn = modeGrp.createEl("button", { cls: "seraph-mode-pill", text: label });
       if (m === this.mode) btn.addClass("active");
       btn.addEventListener("click", () => void this.setMode(m));
       this.modeButtons.set(m, btn);
     }
 
-    const controlsGroup = toolbar.createDiv({ cls: "seraph-controls" });
-    const searchWrap = controlsGroup.createDiv({ cls: "seraph-search-wrap" });
+    const rightGrp = topBar.createDiv({ cls: "seraph-top-right" });
+    const searchWrap = rightGrp.createDiv({ cls: "seraph-search-wrap" });
     this.searchInputEl = searchWrap.createEl("input", {
       cls: "seraph-search-input",
       type: "text",
-      placeholder: "Buscar conceptos, ecuaciones, hitos, notas...",
+      placeholder: "Buscar (/)…",
     });
     this.searchResultsEl = searchWrap.createDiv({ cls: "seraph-search-results hidden" });
     this.searchInputEl.addEventListener("input", () => void this.handleSearchInput());
     this.searchInputEl.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") this.searchResultsEl.addClass("hidden");
+      if (e.key === "Escape") {
+        this.searchResultsEl.addClass("hidden");
+        this.scene3d?.setSearchHighlights([]);
+      }
     });
 
-    const domainSelect = controlsGroup.createEl("select", { cls: "seraph-select" });
-    domainSelect.createEl("option", { value: "all", text: "Todos los dominios" });
+    this.domainSelectEl = rightGrp.createEl("select", { cls: "seraph-mini-select", title: "Filtrar dominio" });
+    this.domainSelectEl.createEl("option", { value: "all", text: "Dominios" });
     for (const [dom, meta] of Object.entries(DOMAIN_META)) {
       if (dom === "seraph-memory") continue;
-      domainSelect.createEl("option", { value: dom, text: meta.label });
+      this.domainSelectEl.createEl("option", { value: dom, text: meta.label });
     }
-    domainSelect.addEventListener("change", () => {
-      this.domainFilter = domainSelect.value;
-      this.canvas?.setDomainFilter(this.domainFilter);
-      this.updateHud();
+    this.domainSelectEl.addEventListener("change", () => {
+      this.domainFilter = this.domainSelectEl.value;
+      this.scene3d?.setDomainFilter(this.domainFilter);
+      this.pushWorkspaceContext();
     });
 
-    this.projectSelectEl = controlsGroup.createEl("select", { cls: "seraph-select" });
-    this.projectSelectEl.createEl("option", { value: "project-phi", text: "Proyecto: Campo Φ" });
+    this.projectSelectEl = rightGrp.createEl("select", { cls: "seraph-mini-select", title: "Investigación activa" });
+    this.projectSelectEl.createEl("option", { value: "project-phi", text: "Campo Φ" });
     this.projectSelectEl.value = this.deps.getSettings().selectedProjectId || "project-phi";
     this.projectSelectEl.addEventListener("change", async () => {
       this.deps.getSettings().selectedProjectId = this.projectSelectEl.value;
       await this.deps.saveSettings();
       await this.refreshData();
+      this.pushWorkspaceContext();
     });
 
-    const boilerBtn = controlsGroup.createEl("button", {
-      cls: `seraph-btn ${this.deps.getSettings().hideBoilerplateIndexNodes ? "active" : ""}`,
-      text: "Ocultar Índice/Base",
-    });
-    boilerBtn.addEventListener("click", async () => {
-      const s = this.deps.getSettings();
-      s.hideBoilerplateIndexNodes = !s.hideBoilerplateIndexNodes;
-      boilerBtn.toggleClass("active", s.hideBoilerplateIndexNodes);
+    this.qualitySelectEl = rightGrp.createEl("select", { cls: "seraph-mini-select", title: "Calidad WebGL" });
+    for (const [q, lbl] of [
+      ["eco", "Eco"],
+      ["balanced", "Balanced"],
+      ["cinematic", "Cinematic"],
+    ] as Array<[GraphicsQuality, string]>) {
+      this.qualitySelectEl.createEl("option", { value: q, text: lbl });
+    }
+    this.qualitySelectEl.value = this.deps.getSettings().graphicsQuality || "balanced";
+    this.qualitySelectEl.addEventListener("change", async () => {
+      const q = this.qualitySelectEl.value as GraphicsQuality;
+      this.deps.getSettings().graphicsQuality = q;
       await this.deps.saveSettings();
-      await this.refreshData();
+      this.scene3d?.setQuality(q);
+      this.pushWorkspaceContext();
     });
 
-    // 3. Cuerpo dividido: Canvas cognitivo + Panel contextual
-    const workspace = root.createDiv({ cls: "seraph-workspace" });
-    const stagePane = workspace.createDiv({ cls: "seraph-stage-pane" });
-    const canvasHost = stagePane.createDiv({ cls: "seraph-canvas-host" });
-    const hudBar = stagePane.createDiv({ cls: "seraph-hud-bar" });
-    this.hudStatsEl = hudBar.createSpan({ cls: "seraph-hud-stats", text: "Cargando bóveda…" });
-    const zoomGroup = hudBar.createDiv({ cls: "seraph-zoom-group" });
-    const zOut = zoomGroup.createEl("button", { cls: "seraph-btn-sm", text: "−" });
-    const zReset = zoomGroup.createEl("button", { cls: "seraph-btn-sm", text: "1:1" });
-    const zIn = zoomGroup.createEl("button", { cls: "seraph-btn-sm", text: "+" });
-    const expBtn = zoomGroup.createEl("button", { cls: "seraph-btn-sm", text: "Solo vecinos" });
-    zOut.addEventListener("click", () => this.canvas?.zoomOut());
-    zReset.addEventListener("click", () => this.canvas?.resetCamera());
-    zIn.addEventListener("click", () => this.canvas?.zoomIn());
-    expBtn.addEventListener("click", () => {
-      if (!this.canvas) return;
-      const focused = this.canvas.toggleNeighborsExpansion();
-      expBtn.toggleClass("active", focused);
-      this.updateHud();
-    });
+    const resetBtn = rightGrp.createEl("button", { cls: "seraph-icon-btn", text: "1:1", title: "Restablecer cámara (R)" });
+    resetBtn.addEventListener("click", () => this.scene3d?.resetCamera());
 
-    this.canvas = new OphanimCanvas(canvasHost, {
+    const fsBtn = rightGrp.createEl("button", { cls: "seraph-icon-btn", text: "⛶", title: "Pantalla completa" });
+    fsBtn.addEventListener("click", () => this.toggleFullscreen());
+
+    const inspToggleBtn = rightGrp.createEl("button", { cls: "seraph-icon-btn", text: "Panel", title: "Abrir/ocultar inspector (I)" });
+    inspToggleBtn.addEventListener("click", () => this.toggleInspector());
+
+    // 3. HUD Cognitivo compacto inferior izquierdo + botón de actividad
+    const bottomBar = root.createDiv({ cls: "seraph-bottom-hud" });
+    this.hudPillEl = bottomBar.createDiv({ cls: "seraph-hud-pill", text: "Inicializando motor 3D…" });
+
+    const bottomActions = bottomBar.createDiv({ cls: "seraph-hud-actions" });
+    const zOut = bottomActions.createEl("button", { cls: "seraph-icon-btn", text: "−", title: "Alejar" });
+    const zIn = bottomActions.createEl("button", { cls: "seraph-icon-btn", text: "+", title: "Acercar" });
+    const isoBtn = bottomActions.createEl("button", { cls: "seraph-icon-btn", text: "Vecindario", title: "Aislar vecindario" });
+    const actBtn = bottomActions.createEl("button", { cls: "seraph-icon-btn", text: "Actividad", title: "Panel de actividad real (A)" });
+    zOut.addEventListener("click", () => this.scene3d?.zoomStep(1.22));
+    zIn.addEventListener("click", () => this.scene3d?.zoomStep(0.82));
+    isoBtn.addEventListener("click", () => {
+      const active = this.scene3d?.toggleNeighborsIsolation();
+      isoBtn.toggleClass("active", Boolean(active));
+    });
+    actBtn.addEventListener("click", () => this.toggleActivityDrawer());
+
+    // 4. Panel lateral flotante plegable (Inspector contextual / Estado SERAPH Eye / Acciones)
+    this.inspectorDrawerEl = root.createDiv({ cls: "seraph-inspector-drawer collapsed" });
+    const inspHead = this.inspectorDrawerEl.createDiv({ cls: "seraph-drawer-head" });
+    const tabsWrap = inspHead.createDiv({ cls: "seraph-drawer-tabs" });
+    const tabs: Array<[InspectorMode, string]> = [
+      ["eye", "Núcleo"],
+      ["node", "Entidad"],
+      ["actions", "Acciones"],
+      ["diagnostics", "Sync"],
+    ];
+    for (const [tb, lbl] of tabs) {
+      const b = tabsWrap.createEl("button", { cls: "seraph-drawer-tab", text: lbl });
+      if (tb === this.inspectorMode) b.addClass("active");
+      b.addEventListener("click", () => this.openInspector(tb));
+      this.tabButtons.set(tb, b);
+    }
+    const closeInsp = inspHead.createEl("button", { cls: "seraph-close-btn", text: "✕", title: "Plegar inspector" });
+    closeInsp.addEventListener("click", () => this.setInspectorOpen(false));
+    this.inspectorBodyEl = this.inspectorDrawerEl.createDiv({ cls: "seraph-drawer-body" });
+
+    // 5. Panel inferior plegable de actividad real
+    this.activityDrawerEl = root.createDiv({ cls: "seraph-activity-drawer collapsed" });
+    const actHead = this.activityDrawerEl.createDiv({ cls: "seraph-drawer-head" });
+    actHead.createSpan({ cls: "seraph-activity-title", text: "Actividad cognitiva y eventos reales" });
+    const closeAct = actHead.createEl("button", { cls: "seraph-close-btn", text: "✕" });
+    closeAct.addEventListener("click", () => this.toggleActivityDrawer(false));
+    this.activityBodyEl = this.activityDrawerEl.createDiv({ cls: "seraph-activity-body" });
+
+    // 6. Instanciar escena WebGL 3D (Three.js)
+    const settings = this.deps.getSettings();
+    this.scene3d = new Ophanim3DScene(stageHost, {
       onSelectNode: (id) => {
         this.selectedId = id;
         if (id) {
-          this.setRightTab("node");
+          this.openInspector("node");
         } else {
-          this.renderRightPanel();
+          this.renderInspector();
         }
+        this.pushWorkspaceContext();
       },
       onOpenNote: (relPath) => void this.openNoteInObsidian(relPath),
       onEyeClick: () => {
         this.selectedId = null;
-        this.setRightTab("dashboard");
-        new Notice("SERAPH Eye · Panel de memoria global y estado activo");
+        this.openInspector("eye");
+        this.pushWorkspaceContext();
+      },
+      onMetrics: (m) => {
+        this.lastPerf = m;
+        this.updateHud();
       },
     });
-    this.canvas.setMaxNodes(this.deps.getSettings().maxRenderedNodes || 180);
-    this.canvas.start();
+    this.scene3d.setQuality(settings.graphicsQuality || "balanced");
+    this.scene3d.setReducedMotion(Boolean(settings.reducedMotion));
+    this.scene3d.setShowLabels(settings.showLabels !== false);
+    this.scene3d.setMaxNodes(settings.maxRenderedNodes || 1500);
+    this.scene3d.start();
 
-    const rightPane = workspace.createDiv({ cls: "seraph-right-pane" });
-    const rightTabs = rightPane.createDiv({ cls: "seraph-right-tabs" });
-    const tabs: Array<[InspectorTab, string]> = [
-      ["dashboard", "Dashboard"],
-      ["node", "Inspector"],
-      ["actions", "Acciones"],
-      ["sync", "SERAPH"],
-    ];
-    for (const [tab, label] of tabs) {
-      const btn = rightTabs.createEl("button", { cls: "seraph-tab-btn", text: label });
-      if (tab === this.rightTab) btn.addClass("active");
-      btn.addEventListener("click", () => this.setRightTab(tab));
-      this.tabButtons.set(tab, btn);
-    }
-    this.rightBodyEl = rightPane.createDiv({ cls: "seraph-right-body" });
+    // 7. Atajos de teclado dentro de la vista
+    this.keydownHandlerBound = (e: KeyboardEvent) => {
+      if (!this.rootEl.isConnected) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "/") {
+        e.preventDefault();
+        this.searchInputEl.focus();
+      } else if (e.key === "r" || e.key === "R") {
+        this.scene3d?.resetCamera();
+      } else if (e.key === "f" || e.key === "F") {
+        if (this.selectedId) this.scene3d?.focusNode(this.selectedId);
+      } else if (e.key === "i" || e.key === "I") {
+        this.toggleInspector();
+      } else if (e.key === "a" || e.key === "A") {
+        this.toggleActivityDrawer();
+      } else if (e.key === "1") {
+        void this.setMode("ophanim");
+      } else if (e.key === "2") {
+        void this.setMode("neural-brain");
+      } else if (e.key === "3") {
+        void this.setMode("knowledge-universe");
+      } else if (e.key === "4") {
+        void this.setMode("research-tree");
+      } else if (e.key === "5") {
+        void this.setMode("competency-tree");
+      } else if (e.key === "6") {
+        void this.setMode("timeline");
+      } else if (e.key === "Escape") {
+        this.searchResultsEl.addClass("hidden");
+        this.scene3d?.setSearchHighlights([]);
+      }
+    };
+    this.rootEl.tabIndex = 0;
+    this.rootEl.addEventListener("keydown", this.keydownHandlerBound);
 
     await this.refreshData();
   }
@@ -219,53 +310,197 @@ export class OphanimView extends ItemView {
       window.clearTimeout(this.refreshDebounce);
       this.refreshDebounce = null;
     }
-    this.canvas?.dispose();
-    this.canvas = null;
+    if (this.keydownHandlerBound) {
+      this.rootEl.removeEventListener("keydown", this.keydownHandlerBound);
+      this.keydownHandlerBound = null;
+    }
+    this.scene3d?.dispose();
+    this.scene3d = null;
   }
 
   async setMode(mode: ArchiveViewMode): Promise<void> {
-    this.mode = mode;
+    const clean = normalizeViewMode(mode);
+    this.mode = clean;
     for (const [m, btn] of this.modeButtons.entries()) {
-      btn.toggleClass("active", m === mode);
+      btn.toggleClass("active", m === clean);
     }
-    this.canvas?.setMode(mode);
+    this.scene3d?.setMode(clean);
     this.updateHud();
+    this.pushWorkspaceContext();
   }
 
-  setRightTab(tab: InspectorTab): void {
-    this.rightTab = tab;
-    for (const [t, btn] of this.tabButtons.entries()) {
-      btn.toggleClass("active", t === tab);
+  private setInspectorOpen(open: boolean): void {
+    this.inspectorOpen = open;
+    this.inspectorDrawerEl?.toggleClass("collapsed", !open);
+    if (open) this.renderInspector();
+  }
+
+  private toggleInspector(): void {
+    this.setInspectorOpen(!this.inspectorOpen);
+  }
+
+  openInspector(tab: InspectorMode): void {
+    this.inspectorMode = tab;
+    for (const [k, b] of this.tabButtons.entries()) {
+      b.toggleClass("active", k === tab);
     }
-    this.renderRightPanel();
+    this.setInspectorOpen(true);
+  }
+
+  private toggleActivityDrawer(force?: boolean): void {
+    this.activityOpen = force !== undefined ? force : !this.activityOpen;
+    this.activityDrawerEl?.toggleClass("collapsed", !this.activityOpen);
+    if (this.activityOpen) this.renderActivityLog();
+  }
+
+  private toggleFullscreen(): void {
+    this.isFullscreen = !this.isFullscreen;
+    this.rootEl.toggleClass("seraph-fullscreen", this.isFullscreen);
+    if (this.isFullscreen && document.fullscreenElement === null && this.rootEl.requestFullscreen) {
+      void this.rootEl.requestFullscreen().catch(() => {});
+    } else if (!this.isFullscreen && document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    }
+  }
+
+  private pushWorkspaceContext(): void {
+    const sel = this.findSelectedArchiveNode();
+    this.deps.client.sendWorkspaceContext({
+      mode: this.mode,
+      selected_id: this.selectedId,
+      selected_title: sel?.title || "",
+      selected_rel_path: sel?.rel_path || "",
+      domain_filter: this.domainFilter,
+      project_id: this.deps.getSettings().selectedProjectId || "project-phi",
+      quality: this.deps.getSettings().graphicsQuality || "balanced",
+      client: "obsidian",
+    });
+  }
+
+  private pushActivity(type: string, text: string, entityId?: string): void {
+    this.activityLog.unshift({
+      ts: new Date().toLocaleTimeString(),
+      type,
+      text,
+      entityId,
+    });
+    if (this.activityLog.length > 60) this.activityLog.length = 60;
+    if (this.activityOpen) this.renderActivityLog();
   }
 
   onSeraphStatus(connected: boolean, info?: string): void {
     this.seraphConnected = connected;
-    this.connectionText = info || (connected ? "SERAPH sincronizado" : "Modo local Obsidian");
+    this.connectionText = info || (connected ? "SERAPH sincronizado en vivo" : "Modo local Obsidian");
     if (this.statusPillEl) {
-      this.statusPillEl.setText(this.connectionText);
+      this.statusPillEl.setText(connected ? "SERAPH En vivo" : "Modo local");
+      this.statusPillEl.setAttr("title", this.connectionText);
       this.statusPillEl.toggleClass("online", connected);
       this.statusPillEl.toggleClass("offline", !connected);
     }
-    this.canvas?.setSeraphConnected(connected);
-    if (this.rightTab === "sync") this.renderRightPanel();
+    this.scene3d?.setSeraphConnected(connected);
+    this.pushActivity(connected ? "seraph.connected" : "seraph.disconnected", this.connectionText);
+    if (this.inspectorOpen && (this.inspectorMode === "diagnostics" || this.inspectorMode === "eye")) {
+      this.renderInspector();
+    }
+    this.updateHud();
   }
 
-  onSeraphEvent(msg: SeraphEventMessage): void {
-    const line = `${new Date().toLocaleTimeString()} · ${msg.type}`;
-    this.eventLog = [line, ...this.eventLog].slice(0, 35);
-    this.scheduleRefresh();
+  onSeraphEvent(msg: ArchiveEventEnvelope): void {
+    const p = msg.payload || {};
+    const eid = msg.entity_id || String(p.note_id || p.milestone_id || p.project_id || "");
+
+    if (msg.type === "hello") {
+      this.pushActivity("seraph.connected", `Sincronizado con bóveda ${msg.vault_name || ""}`);
+      this.pushWorkspaceContext();
+      return;
+    }
+
+    if (msg.type === "open_view") {
+      const vid = String(p.view_id || "ophanim");
+      const ctx = (p.context as Record<string, unknown>) || {};
+      if (vid === "note" && typeof ctx.rel_path === "string") {
+        void this.openNoteInObsidian(ctx.rel_path);
+      } else {
+        if (typeof ctx.project_id === "string" && ctx.project_id) {
+          this.deps.getSettings().selectedProjectId = ctx.project_id;
+        }
+        if (typeof ctx.domain === "string") {
+          this.domainFilter = ctx.domain;
+          if (this.domainSelectEl) this.domainSelectEl.value = ctx.domain;
+          this.scene3d?.setDomainFilter(ctx.domain);
+        }
+        void this.setMode(normalizeViewMode(vid));
+      }
+      this.pushActivity("open_view", `SERAPH abrió vista ${vid}`);
+      return;
+    }
+
+    if (msg.type === "workspace.focus_requested") {
+      if (typeof p.mode === "string" && p.mode) {
+        void this.setMode(normalizeViewMode(p.mode));
+      }
+      if (typeof p.node_id === "string" && p.node_id) {
+        this.selectedId = p.node_id;
+        this.scene3d?.focusNode(p.node_id);
+        this.openInspector("node");
+      } else if (typeof p.domain === "string" && p.domain) {
+        this.scene3d?.focusDomain(p.domain);
+      }
+      this.pushActivity("workspace.focus_requested", `Enfoque 3D: ${String(p.title || p.target || "")}`, eid);
+      return;
+    }
+
+    if (msg.type === "search.completed") {
+      const hits = Array.isArray(p.hit_ids) ? (p.hit_ids as string[]) : [];
+      this.scene3d?.setSearchHighlights(hits);
+      this.pushActivity("search.completed", `Búsqueda «${String(p.query || "")}» (${hits.length} nodos)`, hits[0]);
+      return;
+    }
+
+    if (msg.type === "graph.updated" && p.incremental) {
+      this.scene3d?.applyIncrementalDelta({
+        addedNodes: (p.added_nodes as ArchiveNode[]) || [],
+        updatedNodes: (p.updated_nodes as ArchiveNode[]) || [],
+        removedIds: (p.removed_ids as string[]) || [],
+        addedEdges: (p.added_edges as Array<{ source: string; target: string; relation: string }>) || [],
+      });
+      this.pushActivity("graph.updated", "Grafo actualizado incrementalmente", eid);
+      this.updateHud();
+      return;
+    }
+
+    // Pulsos reales según tipo de evento verificable (Sección 4.6)
+    if (msg.type === "note.created" || msg.type === "entity.created") {
+      if (eid) this.scene3d?.triggerActivityPulse("create", [eid]);
+      this.pushActivity(msg.type, `Nueva entidad: ${String(p.title || eid)}`, eid);
+    } else if (msg.type === "entity.linked") {
+      const ids = [String(p.source_id || ""), String(p.target_id || "")].filter(Boolean);
+      this.scene3d?.triggerActivityPulse("link", ids);
+      this.pushActivity(msg.type, `Relación ${String(p.relation || "")}: ${ids.join(" → ")}`, ids[0]);
+    } else if (msg.type === "milestone.validated") {
+      if (eid) this.scene3d?.triggerActivityPulse("validate", [eid]);
+      this.pushActivity(msg.type, `Hito validado: ${eid}`, eid);
+      this.scheduleRefresh();
+    } else if (msg.type === "contradiction.registered" || msg.type === "milestone.reopened") {
+      if (eid) this.scene3d?.triggerActivityPulse("contradiction", [eid]);
+      this.pushActivity(msg.type, `${msg.type === "contradiction.registered" ? "Contradicción" : "Hito reabierto"}: ${eid}`, eid);
+      this.scheduleRefresh();
+    } else if (msg.type === "session.recorded") {
+      if (eid) this.scene3d?.triggerActivityPulse("session", [eid]);
+      this.pushActivity(msg.type, `Sesión registrada: ${eid}`, eid);
+      this.scheduleRefresh();
+    } else if (msg.type === "project.updated" || msg.type === "index.updated") {
+      this.pushActivity(msg.type, `Actualización: ${msg.type}`, eid);
+      this.scheduleRefresh();
+    }
   }
 
   scheduleRefresh(): void {
-    if (this.refreshDebounce !== null) {
-      window.clearTimeout(this.refreshDebounce);
-    }
+    if (this.refreshDebounce !== null) window.clearTimeout(this.refreshDebounce);
     this.refreshDebounce = window.setTimeout(() => {
       this.refreshDebounce = null;
       void this.refreshData();
-    }, 350);
+    }, 320);
   }
 
   async refreshData(): Promise<void> {
@@ -273,7 +508,6 @@ export class OphanimView extends ItemView {
     const projectId = settings.selectedProjectId || "project-phi";
     const includeBoiler = !settings.hideBoilerplateIndexNodes;
 
-    // Intenta SERAPH Engine primero; si está apagado o falla, usa lectura autónoma local de Obsidian
     const online = await this.deps.client.checkHealth();
     let dash: DashboardSummary | null = null;
     let graph: GraphSnapshot | null = null;
@@ -282,18 +516,29 @@ export class OphanimView extends ItemView {
     let timeline: TimelineItem[] = [];
 
     if (online) {
-      const [d, g, r, c, tl] = await Promise.all([
+      const [d, g, r, c, tl, evs] = await Promise.all([
         this.deps.client.getDashboard(),
         this.deps.client.getGraph(includeBoiler),
         this.deps.client.getResearchTree(projectId),
         this.deps.client.getCompetencies(),
         this.deps.client.getTimeline(),
+        this.deps.client.getRecentEvents(0, 25),
       ]);
       dash = d;
       graph = g;
       research = r;
       comp = c;
       timeline = tl?.items ?? [];
+      if (evs?.events?.length && this.activityLog.length === 0) {
+        for (const e of [...evs.events].reverse()) {
+          this.activityLog.push({
+            ts: e.ts_utc ? new Date(e.ts_utc).toLocaleTimeString() : "",
+            type: e.type,
+            text: e.entity_id ? `${e.type} · ${e.entity_id}` : e.type,
+            entityId: e.entity_id,
+          });
+        }
+      }
     }
 
     if (!dash) dash = await this.deps.vaultReader.getDashboardSummary();
@@ -309,14 +554,16 @@ export class OphanimView extends ItemView {
     this.timelineData = timeline;
 
     if (dash) this.populateProjectDropdown(dash, projectId);
-    this.canvas?.setData({
+
+    this.scene3d?.setData({
       graph: this.graphData,
       research: this.researchData,
       competencies: this.competencyData,
       timeline: this.timelineData,
     });
     this.updateHud();
-    this.renderRightPanel();
+    if (this.inspectorOpen) this.renderInspector();
+    if (this.activityOpen) this.renderActivityLog();
   }
 
   private populateProjectDropdown(dash: DashboardSummary, currentId: string): void {
@@ -334,27 +581,19 @@ export class OphanimView extends ItemView {
   }
 
   private updateHud(): void {
-    if (!this.hudStatsEl || !this.canvas) return;
-    const stats = this.canvas.getRenderStats();
-    const edgesCount = this.graphData?.edge_count ?? 0;
-    const projPct =
-      this.researchData?.progress?.progress_pct !== null && this.researchData?.progress?.progress_pct !== undefined
-        ? `${this.researchData.progress.progress_pct}% validado`
-        : "Sin hitos validados";
-    const capText = stats.truncated ? ` (acotado a ${stats.rendered})` : "";
-    this.hudStatsEl.setText(
-      `Nodos: ${stats.rendered}/${stats.total}${capText} · Relaciones: ${edgesCount} · ${this.researchData?.title || "Proyecto"}: ${projPct}`
+    if (!this.hudPillEl) return;
+    const dash = this.dashboardData;
+    const nodesN = dash?.graph_stats.substantive_nodes ?? this.graphData?.node_count ?? 0;
+    const edgesN = dash?.graph_stats.relations ?? this.graphData?.edge_count ?? 0;
+    const resN = dash?.active_research.length ?? 0;
+    const valMs = this.researchData?.progress.validated_milestones ?? 0;
+    const totMs = this.researchData?.progress.total_milestones ?? 0;
+    const ctrN = dash?.contradictions.length ?? 0;
+    const fpsTxt = this.lastPerf ? ` · ${this.lastPerf.fps} FPS` : "";
+    const syncLabel = this.seraphConnected ? "Live" : "Local";
+    this.hudPillEl.setText(
+      `Entidades: ${nodesN} · Relaciones: ${edgesN} · Inv: ${resN} · Hitos: ${valMs}/${totMs} · Contradicciones: ${ctrN} · ${syncLabel}${fpsTxt}`
     );
-  }
-
-  private async handleSyncClick(): Promise<void> {
-    if (this.seraphConnected) {
-      const res = await this.deps.client.syncVault(true);
-      new Notice(res ? "SERAPH Neural Archive sincronizado." : "Reconexión local completada.");
-    } else {
-      new Notice("SERAPH desconectado: índice actualizado desde MetadataCache de Obsidian.");
-    }
-    await this.refreshData();
   }
 
   private async handleSearchInput(): Promise<void> {
@@ -362,6 +601,7 @@ export class OphanimView extends ItemView {
     this.searchResultsEl.empty();
     if (!q) {
       this.searchResultsEl.addClass("hidden");
+      this.scene3d?.setSearchHighlights([]);
       return;
     }
     this.searchResultsEl.removeClass("hidden");
@@ -370,16 +610,17 @@ export class OphanimView extends ItemView {
       const filters = this.domainFilter !== "all" ? { domain: this.domainFilter } : undefined;
       const hybrid = await this.deps.client.searchHybrid(q, filters);
       if (hybrid?.results?.length) {
+        this.scene3d?.setSearchHighlights(hybrid.results.slice(0, 6).map((r) => r.note_id));
         for (const r of hybrid.results.slice(0, 10)) {
           const row = this.searchResultsEl.createDiv({ cls: "seraph-search-item" });
           row.createDiv({ cls: "seraph-search-item-title", text: r.title });
           row.createDiv({
             cls: "seraph-search-item-meta",
-            text: `${r.domain} · ${r.entity_type} · score ${r.hybrid_score.toFixed(2)}`,
+            text: `${r.domain} · ${r.entity_type} · ${r.hybrid_score.toFixed(2)}`,
           });
           row.addEventListener("click", () => {
             this.searchResultsEl.addClass("hidden");
-            this.selectAndFocusNode(r.note_id, r.rel_path);
+            this.focusAndInspect(r.note_id, r.rel_path);
           });
         }
         return;
@@ -387,6 +628,7 @@ export class OphanimView extends ItemView {
     }
 
     const local = this.deps.vaultReader.localSearch(q);
+    this.scene3d?.setSearchHighlights(local.slice(0, 6).map((n) => n.id));
     if (!local.length) {
       this.searchResultsEl.createDiv({ cls: "seraph-muted", text: "Sin coincidencias en la bóveda." });
       return;
@@ -397,16 +639,17 @@ export class OphanimView extends ItemView {
       row.createDiv({ cls: "seraph-search-item-meta", text: `${nd.domain} · ${nd.entity_type}` });
       row.addEventListener("click", () => {
         this.searchResultsEl.addClass("hidden");
-        this.selectAndFocusNode(nd.id, nd.rel_path);
+        this.focusAndInspect(nd.id, nd.rel_path);
       });
     }
   }
 
-  private selectAndFocusNode(id: string, relPath?: string): void {
+  private focusAndInspect(id: string, relPath?: string): void {
     this.selectedId = id;
-    this.canvas?.setSelectedId(id, true);
-    this.setRightTab("node");
-    if (relPath && !this.graphData?.nodes.some((n) => n.id === id)) {
+    const focused = this.scene3d?.focusNode(id);
+    this.openInspector("node");
+    this.pushWorkspaceContext();
+    if (!focused && relPath) {
       void this.openNoteInObsidian(relPath);
     }
   }
@@ -417,221 +660,184 @@ export class OphanimView extends ItemView {
       const leaf = this.app.workspace.getLeaf(false);
       await leaf.openFile(file);
     } else {
-      new Notice(`No se encontró la nota en bóveda: ${relPath}`);
+      new Notice(`Nota no encontrada en bóveda: ${relPath}`);
     }
   }
 
-  private renderRightPanel(): void {
-    if (!this.rightBodyEl) return;
-    this.rightBodyEl.empty();
-
-    if (this.rightTab === "dashboard") {
-      this.renderDashboardTab();
-    } else if (this.rightTab === "node") {
-      this.renderInspectorTab();
-    } else if (this.rightTab === "actions") {
-      this.renderActionsTab();
-    } else {
-      this.renderSyncTab();
-    }
-  }
-
-  private renderDashboardTab(): void {
-    const dash = this.dashboardData;
-    if (!dash) {
-      this.rightBodyEl.createDiv({ cls: "seraph-muted", text: "Sin datos disponibles todavía." });
+  private renderActivityLog(): void {
+    if (!this.activityBodyEl) return;
+    this.activityBodyEl.empty();
+    if (!this.activityLog.length) {
+      this.activityBodyEl.createDiv({ cls: "seraph-muted", text: "Sin eventos registrados todavía en esta sesión." });
       return;
     }
+    for (const item of this.activityLog.slice(0, 40)) {
+      const row = this.activityBodyEl.createDiv({ cls: "seraph-act-row" });
+      row.createSpan({ cls: "seraph-act-time", text: item.ts || "—" });
+      row.createSpan({ cls: "seraph-act-type", text: item.type });
+      row.createSpan({ cls: "seraph-act-text", text: item.text });
+      if (item.entityId) {
+        row.addClass("clickable");
+        row.addEventListener("click", () => this.focusAndInspect(item.entityId!));
+      }
+    }
+  }
 
-    // Acciones rápidas reales
-    const quick = this.rightBodyEl.createDiv({ cls: "seraph-card" });
-    quick.createDiv({ cls: "seraph-card-h", text: "Acciones rápidas" });
-    const qRow = quick.createDiv({ cls: "seraph-btn-row" });
-    const bNote = qRow.createEl("button", { cls: "seraph-btn", text: "+ Nota semántica" });
-    const bMile = qRow.createEl("button", { cls: "seraph-btn", text: "+ Hito" });
-    const bTree = qRow.createEl("button", { cls: "seraph-btn", text: "Ver Árbol Φ" });
-    bNote.addEventListener("click", () => this.setRightTab("actions"));
-    bMile.addEventListener("click", () => this.setRightTab("actions"));
-    bTree.addEventListener("click", () => void this.setMode("research-tree"));
+  private renderInspector(): void {
+    if (!this.inspectorBodyEl) return;
+    this.inspectorBodyEl.empty();
+    if (this.inspectorMode === "eye") {
+      this.renderSeraphEyePanel();
+    } else if (this.inspectorMode === "node") {
+      this.renderEntityInspector();
+    } else if (this.inspectorMode === "actions") {
+      this.renderActionsPanel();
+    } else {
+      this.renderDiagnosticsPanel();
+    }
+  }
+
+  /** Sección 4.1 — Estado cognitivo global al seleccionar SERAPH EYE */
+  private renderSeraphEyePanel(): void {
+    const dash = this.dashboardData;
+    const head = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
+    head.createDiv({ cls: "seraph-card-h", text: "SERAPH EYE · Estado Cognitivo Global" });
+    head.createDiv({ cls: "seraph-meta-line", text: `Conexión: ${this.connectionText}` });
+    if (dash?.last_sync_utc) {
+      head.createDiv({ cls: "seraph-meta-line", text: `Última sync: ${new Date(dash.last_sync_utc).toLocaleTimeString()}` });
+    }
+    if (dash?.embeddings?.active_model) {
+      head.createDiv({ cls: "seraph-meta-line", text: `Motor semántico: ${dash.embeddings.active_model}` });
+    }
+
+    if (!dash) return;
 
     // Investigaciones activas
-    this.renderProjectSection("Investigaciones activas", dash.active_research);
-    this.renderProjectSection("Proyectos activos", dash.active_projects);
-
-    // Hitos pendientes
-    const msCard = this.rightBodyEl.createDiv({ cls: "seraph-card" });
-    msCard.createDiv({ cls: "seraph-card-h", text: `Hitos pendientes (${dash.pending_milestones.length})` });
-    if (!dash.pending_milestones.length) {
-      msCard.createDiv({ cls: "seraph-muted", text: "No hay hitos pendientes sin validar." });
-    } else {
-      for (const m of dash.pending_milestones.slice(0, 8)) {
-        const vis = STATUS_VISUALS[m.status] ?? STATUS_VISUALS.pending;
-        const item = msCard.createDiv({ cls: "seraph-list-item" });
-        item.createSpan({ cls: "seraph-glyph", text: vis.symbol }).style.color = vis.color;
-        item.createSpan({ cls: "seraph-item-title", text: `${m.title}` });
-        item.createSpan({ cls: "seraph-badge", text: `${m.weight ?? 0}%` });
-        item.addEventListener("click", () => void this.openNoteInObsidian(m.rel_path));
-      }
-    }
-
-    // Tareas prioritarias
-    const taskCard = this.rightBodyEl.createDiv({ cls: "seraph-card" });
-    taskCard.createDiv({ cls: "seraph-card-h", text: `Tareas activas (${dash.priority_tasks.length})` });
-    if (!dash.priority_tasks.length) {
-      taskCard.createDiv({ cls: "seraph-muted", text: "Sin tareas pendientes [ ] detectadas en notas." });
-    } else {
-      for (const t of dash.priority_tasks.slice(0, 8)) {
-        const item = taskCard.createDiv({ cls: "seraph-list-item" });
-        item.createSpan({ cls: "seraph-item-title", text: t.text });
-        if (t.priority === "high") item.createSpan({ cls: "seraph-badge warn", text: "Prioritaria" });
-        item.addEventListener("click", () => void this.openNoteInObsidian(t.rel_path));
-      }
-    }
-
-    // Contradicciones y preguntas abiertas
-    const ctrCard = this.rightBodyEl.createDiv({ cls: "seraph-card" });
-    ctrCard.createDiv({
-      cls: "seraph-card-h",
-      text: `Contradicciones y preguntas (${dash.contradictions.length})`,
-    });
-    if (!dash.contradictions.length) {
-      ctrCard.createDiv({ cls: "seraph-muted", text: "Sin contradicciones registradas." });
-    } else {
-      for (const c of dash.contradictions.slice(0, 6)) {
-        const item = ctrCard.createDiv({ cls: "seraph-list-item" });
-        item.createSpan({
-          cls: "seraph-glyph",
-          text: c.entity_type === "contradiction" ? "⚡" : "?",
-        }).style.color = c.entity_type === "contradiction" ? "#EF4444" : "#F59E0B";
-        item.createSpan({ cls: "seraph-item-title", text: c.title });
-        item.addEventListener("click", () => void this.openNoteInObsidian(c.rel_path));
-      }
-    }
-
-    // Competencias en desarrollo
-    const compCard = this.rightBodyEl.createDiv({ cls: "seraph-card" });
-    compCard.createDiv({
-      cls: "seraph-card-h",
-      text: `Competencias en desarrollo (${dash.developing_competencies.length})`,
-    });
-    for (const c of dash.developing_competencies.slice(0, 6)) {
-      const item = compCard.createDiv({ cls: "seraph-list-item" });
-      item.createSpan({
-        cls: "seraph-glyph",
-        text: c.ready_to_study ? "◐" : "○",
-      }).style.color = c.ready_to_study ? "#38BDF8" : "#94A3B8";
-      item.createSpan({ cls: "seraph-item-title", text: c.title });
-      item.createSpan({
-        cls: "seraph-badge",
-        text: c.ready_to_study ? "Lista" : `${c.unmet_prerequisites.length} prerreq.`,
-      });
-      item.addEventListener("click", () => void this.openNoteInObsidian(c.rel_path));
-    }
-
-    // Sesiones recientes y documentos incorporados
-    const recCard = this.rightBodyEl.createDiv({ cls: "seraph-card" });
-    recCard.createDiv({ cls: "seraph-card-h", text: "Sesiones y documentos recientes" });
-    const combined = [...dash.recent_sessions.slice(0, 3), ...dash.recent_documents.slice(0, 5)];
-    for (const d of combined) {
-      const item = recCard.createDiv({ cls: "seraph-list-item" });
-      item.createSpan({ cls: "seraph-item-title", text: d.title });
-      item.createSpan({ cls: "seraph-badge", text: d.updated || "reciente" });
-      item.addEventListener("click", () => void this.openNoteInObsidian(d.rel_path));
-    }
-  }
-
-  private renderProjectSection(title: string, items: DashboardSummary["active_research"]): void {
-    const card = this.rightBodyEl.createDiv({ cls: "seraph-card" });
-    card.createDiv({ cls: "seraph-card-h", text: `${title} (${items.length})` });
-    if (!items.length) {
-      card.createDiv({ cls: "seraph-muted", text: "Ninguno activo actualmente." });
-      return;
-    }
-    for (const p of items) {
-      const wrap = card.createDiv({ cls: "seraph-proj-item" });
+    const resCard = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
+    resCard.createDiv({ cls: "seraph-card-h", text: `Investigaciones activas (${dash.active_research.length})` });
+    for (const p of dash.active_research) {
+      const wrap = resCard.createDiv({ cls: "seraph-proj-item" });
       const top = wrap.createDiv({ cls: "seraph-proj-top" });
       top.createSpan({ cls: "seraph-item-title", text: p.title });
-      const pctText =
-        p.progress.progress_pct !== null ? `${p.progress.progress_pct}%` : "Sin avance validado";
-      top.createSpan({ cls: "seraph-badge", text: pctText });
-
+      top.createSpan({
+        cls: "seraph-badge",
+        text: p.progress.progress_pct !== null ? `${p.progress.progress_pct}%` : "Sin ruta",
+      });
       const bar = wrap.createDiv({ cls: "seraph-progress-track" });
-      const fill = bar.createDiv({ cls: "seraph-progress-fill" });
-      fill.style.width = `${p.progress.progress_pct ?? 0}%`;
-
+      bar.createDiv({ cls: "seraph-progress-fill" }).style.width = `${p.progress.progress_pct ?? 0}%`;
       wrap.createDiv({
         cls: "seraph-muted-xs",
         text: `${p.progress.validated_milestones}/${p.progress.total_milestones} hitos validados · ${p.contradictions_count} contradicciones`,
       });
-      wrap.addEventListener("click", () => void this.openNoteInObsidian(p.rel_path));
+      wrap.addEventListener("click", () => this.focusAndInspect(p.project_id, p.rel_path));
+    }
+
+    // Contradicciones y preguntas abiertas
+    const ctrCard = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
+    ctrCard.createDiv({ cls: "seraph-card-h", text: `Contradicciones y preguntas (${dash.contradictions.length})` });
+    if (!dash.contradictions.length) {
+      ctrCard.createDiv({ cls: "seraph-muted", text: "Sin contradicciones registradas." });
+    } else {
+      for (const c of dash.contradictions.slice(0, 6)) {
+        const row = ctrCard.createDiv({ cls: "seraph-list-item" });
+        row.createSpan({ text: c.entity_type === "contradiction" ? "⚡" : "?" }).style.color =
+          c.entity_type === "contradiction" ? "#EF4444" : "#FBBF24";
+        row.createSpan({ cls: "seraph-item-title", text: c.title });
+        row.addEventListener("click", () => this.focusAndInspect(c.note_id, c.rel_path));
+      }
+    }
+
+    // Tareas pendientes reales
+    const tCard = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
+    tCard.createDiv({ cls: "seraph-card-h", text: `Tareas pendientes (${dash.priority_tasks.length})` });
+    if (!dash.priority_tasks.length) {
+      tCard.createDiv({ cls: "seraph-muted", text: "Sin tareas pendientes [ ] detectadas." });
+    } else {
+      for (const t of dash.priority_tasks.slice(0, 7)) {
+        const row = tCard.createDiv({ cls: "seraph-list-item" });
+        row.createSpan({ cls: "seraph-item-title", text: t.text });
+        row.addEventListener("click", () => void this.openNoteInObsidian(t.rel_path));
+      }
+    }
+
+    // Sesiones recientes y documentos
+    const memCard = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
+    memCard.createDiv({ cls: "seraph-card-h", text: "Memoria reciente y actividad" });
+    const recent = [...dash.recent_sessions.slice(0, 3), ...dash.recent_documents.slice(0, 5)];
+    for (const r of recent) {
+      const row = memCard.createDiv({ cls: "seraph-list-item" });
+      row.createSpan({ cls: "seraph-item-title", text: r.title });
+      row.createSpan({ cls: "seraph-badge", text: r.updated || "" });
+      row.addEventListener("click", () => this.focusAndInspect(r.note_id, r.rel_path));
     }
   }
 
-  private renderInspectorTab(): void {
+  private renderEntityInspector(): void {
     const nd = this.findSelectedArchiveNode();
     if (!nd) {
-      const card = this.rightBodyEl.createDiv({ cls: "seraph-card" });
-      card.createDiv({ cls: "seraph-card-h", text: "SERAPH Eye · Inspección cognitiva" });
-      card.createDiv({
-        cls: "seraph-muted",
-        text: "Selecciona un nodo en el lienzo Ophanim o un hito para inspeccionar su semántica, evidencias y relaciones verificadas.",
-      });
-      if (this.researchData) {
-        card.createDiv({
-          cls: "seraph-meta-line",
-          text: `${this.researchData.title}: ${this.researchData.progress.validated_milestones}/${this.researchData.progress.total_milestones} hitos validados (${this.researchData.progress.progress_pct ?? 0}%). ${this.researchData.progress.disclaimer}`,
-        });
-      }
+      this.renderSeraphEyePanel();
       return;
     }
 
-    const card = this.rightBodyEl.createDiv({ cls: "seraph-card" });
+    const card = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
     const meta = DOMAIN_META[nd.domain] ?? DOMAIN_META.system;
     const vis = STATUS_VISUALS[(nd.status || "").toLowerCase()] ?? STATUS_VISUALS.pending;
 
     card.createDiv({ cls: "seraph-card-h", text: nd.title });
     const badges = card.createDiv({ cls: "seraph-badge-row" });
-    const domB = badges.createSpan({ cls: "seraph-badge", text: meta.label });
-    domB.style.borderColor = meta.color;
-    domB.style.color = meta.color;
+    const dB = badges.createSpan({ cls: "seraph-badge", text: meta.label });
+    dB.style.borderColor = meta.color;
+    dB.style.color = meta.color;
     badges.createSpan({ cls: "seraph-badge", text: nd.entity_type });
-    const stB = badges.createSpan({ cls: "seraph-badge", text: `${vis.symbol} ${vis.label}` });
-    stB.style.color = vis.color;
+    const sB = badges.createSpan({ cls: "seraph-badge", text: `${vis.symbol} ${vis.label}` });
+    sB.style.color = vis.color;
 
     card.createDiv({ cls: "seraph-meta-line", text: `ID: ${nd.id}` });
     card.createDiv({ cls: "seraph-meta-line", text: `Ruta: ${nd.rel_path}` });
     card.createDiv({ cls: "seraph-meta-line", text: `Estado epistémico: ${nd.epistemic_status}` });
-    card.createDiv({
-      cls: "seraph-meta-line",
-      text: `Validado con evidencia: ${nd.validated ? "Sí" : "No"} · Origen: ${nd.provenance || "no declarado"}`,
-    });
+    card.createDiv({ cls: "seraph-meta-line", text: `Validado: ${nd.validated ? "Sí (con evidencia)" : "No"} · Origen: ${nd.provenance || "no declarado"}` });
+    if (nd.updated) card.createDiv({ cls: "seraph-meta-line", text: `Modificado: ${nd.updated}` });
+    if (nd.evidence?.length) {
+      card.createDiv({ cls: "seraph-meta-line", text: `Evidencias: ${nd.evidence.join(" · ")}` });
+    }
     if (nd.excerpt) {
       card.createDiv({ cls: "seraph-excerpt", text: nd.excerpt });
     }
 
-    const actRow = card.createDiv({ cls: "seraph-btn-row" });
-    const openBtn = actRow.createEl("button", { cls: "seraph-btn primary", text: "Abrir nota" });
+    const actions = card.createDiv({ cls: "seraph-btn-row" });
+    const openBtn = actions.createEl("button", { cls: "seraph-btn primary", text: "Abrir nota" });
     openBtn.addEventListener("click", () => void this.openNoteInObsidian(nd.rel_path));
-    const focusBtn = actRow.createEl("button", { cls: "seraph-btn", text: "Centrar cámara" });
-    focusBtn.addEventListener("click", () => this.canvas?.setSelectedId(nd.id, true));
+    const focusBtn = actions.createEl("button", { cls: "seraph-btn", text: "Enfocar 3D" });
+    focusBtn.addEventListener("click", () => this.scene3d?.focusNode(nd.id));
+
+    if (nd.entity_type === "milestone" && nd.validated && this.seraphConnected) {
+      const reopenBtn = actions.createEl("button", { cls: "seraph-btn", text: "Reabrir hito" });
+      reopenBtn.addEventListener("click", async () => {
+        const res = await this.deps.client.reopenMilestone(nd.id, "Reabierto desde Ophanim 3D");
+        if (res?.ok) {
+          new Notice(`Hito ${nd.id} reabierto.`);
+          await this.refreshData();
+        }
+      });
+    }
 
     // Relaciones verificadas vs IA propuestas
     const edges = (this.graphData?.edges ?? []).filter((e) => e.source === nd.id || e.target === nd.id);
-    const relCard = this.rightBodyEl.createDiv({ cls: "seraph-card" });
-    relCard.createDiv({ cls: "seraph-card-h", text: `Conexiones semánticas (${edges.length})` });
+    const relCard = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
+    relCard.createDiv({ cls: "seraph-card-h", text: `Relaciones explícitas (${edges.length})` });
     if (!edges.length) {
-      relCard.createDiv({ cls: "seraph-muted", text: "Sin relaciones semánticas explícitas aún." });
+      relCard.createDiv({ cls: "seraph-muted", text: "Sin relaciones declaradas." });
     } else {
       for (const e of edges.slice(0, 20)) {
-        const row = relCard.createDiv({ cls: "seraph-list-item" });
         const other = e.source === nd.id ? e.target : e.source;
         const dir = e.source === nd.id ? "→" : "←";
+        const row = relCard.createDiv({ cls: "seraph-list-item" });
         row.createSpan({ cls: "seraph-item-title", text: `${e.relation} ${dir} ${other}` });
         row.createSpan({
           cls: `seraph-badge ${e.ai_proposed ? "warn" : ""}`,
           text: e.ai_proposed ? "Propuesta IA" : "Verificada",
         });
-        row.addEventListener("click", () => this.selectAndFocusNode(other));
+        row.addEventListener("click", () => this.focusAndInspect(other));
       }
     }
   }
@@ -677,11 +883,10 @@ export class OphanimView extends ItemView {
     return null;
   }
 
-  private renderActionsTab(): void {
-    // 1. Crear nota semántica
-    const noteCard = this.rightBodyEl.createDiv({ cls: "seraph-card" });
-    noteCard.createDiv({ cls: "seraph-card-h", text: "Crear entidad en el archivo" });
-    const nTitle = noteCard.createEl("input", { cls: "seraph-input", placeholder: "Título (ej. Curvatura escalar de Ricci)" });
+  private renderActionsPanel(): void {
+    const noteCard = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
+    noteCard.createDiv({ cls: "seraph-card-h", text: "Crear entidad documental" });
+    const nTitle = noteCard.createEl("input", { cls: "seraph-input", placeholder: "Título de la entidad" });
     const nType = noteCard.createEl("select", { cls: "seraph-select full" });
     for (const t of ["concept", "equation", "theorem", "hypothesis", "experiment", "document", "study-session", "decision"]) {
       nType.createEl("option", { value: t, text: t });
@@ -691,31 +896,27 @@ export class OphanimView extends ItemView {
       if (dom === "seraph-memory") continue;
       nDom.createEl("option", { value: dom, text: meta.label });
     }
-    const nBody = noteCard.createEl("textarea", { cls: "seraph-textarea", placeholder: "Contenido o formulación inicial…" });
-    const nSubmit = noteCard.createEl("button", { cls: "seraph-btn primary full", text: "Crear nota semántica" });
-    nSubmit.addEventListener("click", async () => {
+    const nBody = noteCard.createEl("textarea", { cls: "seraph-textarea", placeholder: "Contenido o formulación…" });
+    const nBtn = noteCard.createEl("button", { cls: "seraph-btn primary full", text: "Crear entidad" });
+    nBtn.addEventListener("click", async () => {
       const title = nTitle.value.trim();
-      if (!title) {
-        new Notice("Ingresa un título.");
-        return;
-      }
+      if (!title) return;
       if (this.seraphConnected) {
         const res = await this.deps.client.createNote({
           title,
           entity_type: nType.value,
           domain: nDom.value,
-          body: nBody.value.trim() || `# ${title}\n\n`,
+          body: nBody.value.trim() || `# ${title}\n`,
           provenance: "user_stated",
         });
         if (res?.ok) {
-          new Notice(`Nota creada vía SERAPH: ${String(res.rel_path || title)}`);
+          new Notice(`Entidad creada vía SERAPH: ${String(res.rel_path || title)}`);
           nTitle.value = "";
           nBody.value = "";
           await this.refreshData();
           return;
         }
       }
-      // Autonomía offline directa vía Obsidian API pública
       const folderMap: Record<string, string> = {
         physics: "02_Physics",
         mathematics: "03_Mathematics",
@@ -727,124 +928,106 @@ export class OphanimView extends ItemView {
         "cognitive-memory": "09_Cognitive Memory",
         system: "01_Inbox",
       };
-      const folder = folderMap[nDom.value] || "01_Inbox";
       const safeName = title.replace(/[\\/:*?"<>|]/g, "-");
-      const relPath = `${folder}/${safeName}.md`;
+      const relPath = `${folderMap[nDom.value] || "01_Inbox"}/${safeName}.md`;
       const today = new Date().toISOString().slice(0, 10);
       const id = `note-${safeName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${Date.now().toString(36)}`;
-      const content = `---\nid: ${id}\ntitle: ${title}\ntype: ${nType.value}\ndomain: ${nDom.value}\nstatus: pending\nepistemic_status: exploratory\nvalidated: false\nprovenance: user_stated\ncreated: ${today}\nupdated: ${today}\n---\n\n# ${title}\n\n${nBody.value.trim()}\n`;
-      await this.app.vault.create(relPath, content);
+      await this.app.vault.create(
+        relPath,
+        `---\nid: ${id}\ntitle: ${title}\ntype: ${nType.value}\ndomain: ${nDom.value}\nstatus: pending\nepistemic_status: exploratory\nvalidated: false\nprovenance: user_stated\ncreated: ${today}\nupdated: ${today}\n---\n\n# ${title}\n\n${nBody.value.trim()}\n`
+      );
       new Notice(`Nota creada localmente: ${relPath}`);
       nTitle.value = "";
       nBody.value = "";
       await this.refreshData();
     });
 
-    // 2. Añadir relación semántica explícita
-    const relCard = this.rightBodyEl.createDiv({ cls: "seraph-card" });
-    relCard.createDiv({ cls: "seraph-card-h", text: "Enlazar entidades semánticamente" });
-    const rSrc = relCard.createEl("input", {
-      cls: "seraph-input",
-      placeholder: "ID o ruta origen",
-      value: this.selectedId || "",
-    });
-    const rType = relCard.createEl("select", { cls: "seraph-select full" });
-    for (const r of RELATION_OPTIONS) {
-      rType.createEl("option", { value: r, text: r });
-    }
-    const rDst = relCard.createEl("input", { cls: "seraph-input", placeholder: "ID o ruta destino" });
-    const rJust = relCard.createEl("input", { cls: "seraph-input", placeholder: "Justificación científica o conceptual" });
-    const rBtn = relCard.createEl("button", { cls: "seraph-btn full", text: "Registrar relación" });
+    const relCard = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
+    relCard.createDiv({ cls: "seraph-card-h", text: "Enlazar entidades semánticas" });
+    const rSrc = relCard.createEl("input", { cls: "seraph-input", placeholder: "ID origen", value: this.selectedId || "" });
+    const rRel = relCard.createEl("select", { cls: "seraph-select full" });
+    for (const r of RELATION_OPTIONS) rRel.createEl("option", { value: r, text: r });
+    const rDst = relCard.createEl("input", { cls: "seraph-input", placeholder: "ID destino" });
+    const rJust = relCard.createEl("input", { cls: "seraph-input", placeholder: "Justificación científica" });
+    const rBtn = relCard.createEl("button", { cls: "seraph-btn full", text: "Crear filamento verificado" });
     rBtn.addEventListener("click", async () => {
-      if (!rSrc.value.trim() || !rDst.value.trim()) {
-        new Notice("Especifica origen y destino.");
-        return;
-      }
+      if (!rSrc.value.trim() || !rDst.value.trim()) return;
       if (!this.seraphConnected) {
-        new Notice("Conecta SERAPH para enlazar con validación anticolisión de ciclos y grafo.");
+        new Notice("Inicia SERAPH Runtime para registrar relaciones con validación de grafo.");
         return;
       }
       const res = await this.deps.client.linkEntities({
-        source: rSrc.value.trim(),
-        target: rDst.value.trim(),
-        relation: rType.value,
+        source_id: rSrc.value.trim(),
+        target_id: rDst.value.trim(),
+        relation: rRel.value,
         justification: rJust.value.trim(),
-        provenance: "user_stated",
         ai_proposed: false,
         verified: true,
       });
       if (res?.ok) {
-        new Notice("Relación semántica registrada.");
+        new Notice("Relación semántica creada.");
         rDst.value = "";
         rJust.value = "";
-        await this.refreshData();
-      } else {
-        new Notice("No se pudo registrar la relación.");
-      }
-    });
-
-    // 3. Añadir hito de investigación
-    const mCard = this.rightBodyEl.createDiv({ cls: "seraph-card" });
-    mCard.createDiv({ cls: "seraph-card-h", text: "Añadir hito al proyecto activo" });
-    const mTitle = mCard.createEl("input", { cls: "seraph-input", placeholder: "Título del hito" });
-    const mWeight = mCard.createEl("input", { cls: "seraph-input", type: "number", value: "5", placeholder: "Peso numérico" });
-    const mBtn = mCard.createEl("button", { cls: "seraph-btn full", text: "Añadir hito" });
-    mBtn.addEventListener("click", async () => {
-      const pid = this.deps.getSettings().selectedProjectId || "project-phi";
-      if (!mTitle.value.trim()) return;
-      if (!this.seraphConnected) {
-        new Notice("Conecta SERAPH para registrar hitos y recalcular el árbol DAG automáticamente.");
-        return;
-      }
-      const res = await this.deps.client.createMilestone(pid, {
-        title: mTitle.value.trim(),
-        weight: Number(mWeight.value) || 5,
-      });
-      if (res?.ok) {
-        new Notice("Hito añadido al árbol de investigación.");
-        mTitle.value = "";
         await this.refreshData();
       }
     });
   }
 
-  private renderSyncTab(): void {
-    const card = this.rightBodyEl.createDiv({ cls: "seraph-card" });
-    card.createDiv({ cls: "seraph-card-h", text: "Coordinación SERAPH Engine" });
-    card.createDiv({
-      cls: "seraph-meta-line",
-      text: `Estado: ${this.seraphConnected ? "Conectado (bidireccional en vivo)" : "Desconectado (autonomía local de Obsidian)"}`,
-    });
-    card.createDiv({ cls: "seraph-meta-line", text: `Endpoint HTTP: ${this.deps.getSettings().seraphHttpUrl}` });
-    card.createDiv({
-      cls: "seraph-meta-line",
-      text: `Embeddings activos: ${this.dashboardData?.embeddings?.active_model || "índice local"}`,
-    });
-    if (this.dashboardData?.graph_stats) {
-      const gs = this.dashboardData.graph_stats;
+  private renderDiagnosticsPanel(): void {
+    const diag = this.deps.client.getDiagnostic();
+    const s = this.deps.getSettings();
+    const card = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
+    card.createDiv({ cls: "seraph-card-h", text: "Sincronización y diagnóstico real" });
+    card.createDiv({ cls: "seraph-meta-line", text: `Estado: ${diag.connected ? "Conectado" : "Desconectado"}` });
+    card.createDiv({ cls: "seraph-meta-line", text: `Detalle: ${diag.reason}` });
+    card.createDiv({ cls: "seraph-meta-line", text: `Token local hallado: ${diag.tokenFound ? "Sí" : "No"}` });
+    card.createDiv({ cls: "seraph-meta-line", text: `HTTP: ${diag.httpUrl}` });
+    card.createDiv({ cls: "seraph-meta-line", text: `Secuencia de eventos: #${diag.lastSeq}` });
+    if (this.lastPerf) {
       card.createDiv({
         cls: "seraph-meta-line",
-        text: `Estadísticas reales: ${gs.substantive_nodes} entidades · ${gs.relations} relaciones · ${gs.broken_links} enlaces rotos`,
+        text: `WebGL 3D: ${this.lastPerf.fps} FPS · ${this.lastPerf.drawCalls} draw calls · ${this.lastPerf.renderedNodes}/${this.lastPerf.totalNodes} nodos`,
       });
     }
 
     const row = card.createDiv({ cls: "seraph-btn-row" });
-    const reconBtn = row.createEl("button", { cls: "seraph-btn primary", text: "Reconectar" });
-    reconBtn.addEventListener("click", async () => {
+    const recBtn = row.createEl("button", { cls: "seraph-btn primary", text: "Reconectar" });
+    recBtn.addEventListener("click", async () => {
       this.deps.client.connectWebSocket();
       await this.refreshData();
     });
-    const fullSyncBtn = row.createEl("button", { cls: "seraph-btn", text: "Reindexar todo" });
-    fullSyncBtn.addEventListener("click", () => void this.handleSyncClick());
+    const syncBtn = row.createEl("button", { cls: "seraph-btn", text: "Reindexar" });
+    syncBtn.addEventListener("click", async () => {
+      await this.deps.client.syncVault(true);
+      await this.refreshData();
+      new Notice("Índice de Neural Archive sincronizado.");
+    });
 
-    const logCard = this.rightBodyEl.createDiv({ cls: "seraph-card" });
-    logCard.createDiv({ cls: "seraph-card-h", text: "Registro de eventos en tiempo real" });
-    if (!this.eventLog.length) {
-      logCard.createDiv({ cls: "seraph-muted", text: "Sin eventos recibidos aún en esta sesión." });
-    } else {
-      for (const l of this.eventLog) {
-        logCard.createDiv({ cls: "seraph-log-line", text: l });
-      }
-    }
+    const optCard = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
+    optCard.createDiv({ cls: "seraph-card-h", text: "Preferencias rápidas del visor 3D" });
+
+    const mkToggle = (label: string, val: boolean, onChange: (next: boolean) => void) => {
+      const l = optCard.createEl("label", { cls: "seraph-check-row" });
+      const cb = l.createEl("input", { type: "checkbox" });
+      cb.checked = val;
+      l.createSpan({ text: label });
+      cb.addEventListener("change", () => onChange(cb.checked));
+    };
+
+    mkToggle("Animaciones reducidas", s.reducedMotion, async (v) => {
+      s.reducedMotion = v;
+      await this.deps.saveSettings();
+      this.scene3d?.setReducedMotion(v);
+    });
+    mkToggle("Mostrar etiquetas 3D anti-colisión", s.showLabels, async (v) => {
+      s.showLabels = v;
+      await this.deps.saveSettings();
+      this.scene3d?.setShowLabels(v);
+    });
+    mkToggle("Ocultar nodos Índice / .base", s.hideBoilerplateIndexNodes, async (v) => {
+      s.hideBoilerplateIndexNodes = v;
+      await this.deps.saveSettings();
+      await this.refreshData();
+    });
   }
 }

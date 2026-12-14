@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import subprocess
-import sys
 import unittest
 from pathlib import Path
 
@@ -13,7 +12,7 @@ INSTALLED_PLUGIN_DIR = VAULT_DIR / ".obsidian" / "plugins" / "seraph-ophanim"
 
 
 class ObsidianPluginOphanimTests(unittest.TestCase):
-    def test_01_typescript_typecheck_and_production_bundle(self) -> None:
+    def test_01_typescript_typecheck_and_threejs_bundle(self) -> None:
         tc = subprocess.run(
             ["npm.cmd", "run", "typecheck"],
             cwd=str(PLUGIN_DIR),
@@ -34,7 +33,12 @@ class ObsidianPluginOphanimTests(unittest.TestCase):
         dist = PLUGIN_DIR / "dist"
         for req in ("main.js", "manifest.json", "styles.css"):
             self.assertTrue((dist / req).exists(), f"Falta artefacto compilado: {req}")
-        self.assertGreater((dist / "main.js").stat().st_size, 15000)
+        # Bundle 3D con Three.js + OrbitControls + ShaderMaterial
+        bundle = (dist / "main.js").read_text(encoding="utf-8")
+        self.assertGreater(len(bundle), 200_000)
+        self.assertIn("WebGLRenderer", bundle)
+        self.assertIn("InstancedMesh", bundle)
+        self.assertIn("OrbitControls", bundle)
 
     def test_02_vault_installation_contains_only_compiled_artifacts(self) -> None:
         if not VAULT_DIR.exists():
@@ -53,41 +57,53 @@ class ObsidianPluginOphanimTests(unittest.TestCase):
         enabled = json.loads(comm_file.read_text(encoding="utf-8"))
         self.assertIn("seraph-ophanim", enabled)
 
-    def test_03_visual_palette_five_modes_and_offline_autonomy(self) -> None:
+    def test_03_cognitive_nexus_3d_palette_six_modes_lod_and_autonomy(self) -> None:
         types_src = (PLUGIN_DIR / "src" / "types.ts").read_text(encoding="utf-8")
-        canvas_src = (PLUGIN_DIR / "src" / "ophanimCanvas.ts").read_text(encoding="utf-8")
+        layouts_src = (PLUGIN_DIR / "src" / "layouts3d.ts").read_text(encoding="utf-8")
+        scene_src = (PLUGIN_DIR / "src" / "ophanim3d.ts").read_text(encoding="utf-8")
         css_src = (PLUGIN_DIR / "styles.css").read_text(encoding="utf-8")
-        palette_haystack = types_src + "\n" + canvas_src + "\n" + css_src
         view_src = (PLUGIN_DIR / "src" / "ophanimView.ts").read_text(encoding="utf-8")
         main_src = (PLUGIN_DIR / "src" / "main.ts").read_text(encoding="utf-8")
         reader_src = (PLUGIN_DIR / "src" / "vaultReader.ts").read_text(encoding="utf-8")
 
+        palette_haystack = (types_src + "\n" + scene_src + "\n" + css_src).upper()
         required_colors = [
-            "#080910",
-            "#141421",
-            "#8B5CF6",
-            "#60A5FA",
+            "#05060D",
+            "#0C1020",
+            "#E9D5FF",
+            "#A855F7",
+            "#6366F1",
+            "#38BDF8",
             "#A78BFA",
             "#2DD4BF",
             "#FBBF24",
-            "#818CF8",
             "#F472B6",
             "#94A3B8",
-            "#E9D5FF",
+            "#22C55E",
+            "#EF4444",
         ]
         for color in required_colors:
             self.assertIn(color, palette_haystack, f"Falta color oficial {color}")
 
-        for mode in ("ophanim", "graph", "research-tree", "competency-tree", "timeline"):
+        for mode in ("ophanim", "neural-brain", "knowledge-universe", "research-tree", "competency-tree", "timeline"):
             self.assertIn(mode, view_src)
-            self.assertIn(mode, canvas_src)
+            self.assertIn(mode, layouts_src.lower())
 
-        self.assertIn("SERAPH EYE", canvas_src)
+        for quality in ("eco", "balanced", "cinematic"):
+            self.assertIn(quality, scene_src)
+            self.assertIn(quality, view_src)
+
+        self.assertIn("EYE_FRAGMENT_SHADER", scene_src)
+        self.assertIn("InstancedMesh", scene_src)
+        self.assertIn("QuadraticBezierCurve3", scene_src)
+        self.assertIn("triggerActivityPulse", scene_src)
+        self.assertIn("applyIncrementalDelta", scene_src)
+        self.assertIn("getGestureBridge", scene_src)
         self.assertIn("LocalVaultReader", reader_src)
-        self.assertIn("vault.on(\"create\"", main_src)
-        self.assertIn("vault.on(\"modify\"", main_src)
-        self.assertIn("vault.on(\"delete\"", main_src)
-        self.assertIn("vault.on(\"rename\"", main_src)
+        self.assertIn('vault.on("create"', main_src)
+        self.assertIn('vault.on("modify"', main_src)
+        self.assertIn('vault.on("delete"', main_src)
+        self.assertIn('vault.on("rename"', main_src)
         # Autonomía offline: fallback a vaultReader cuando SERAPH no responde
         self.assertIn("vaultReader.getDashboardSummary()", view_src)
         self.assertIn("vaultReader.getResearchTree(", view_src)
