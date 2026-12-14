@@ -146,7 +146,17 @@ def classify_cognitive_layer(
             "escalated_from_realtime": True,
         }
 
-    # 2. Si el encuadre es conversacional, emocional, preparatorio o de conferencia (p. ej. "estoy nervioso por exponer
+    # 2. Herramientas ejecutivas/operativas activas tienen prioridad sobre charla rápida para jamás dejar ciego al modelo
+    if has_tools:
+        return {
+            "layer": "SCIENTIFIC_COGNITION",
+            "reason": "tools_required",
+            "language": lang_info["code"],
+            "mixed_language": lang_info["mixed"],
+            "escalated_from_realtime": True,
+        }
+
+    # 3. Si el encuadre es conversacional, emocional, preparatorio o de conferencia (p. ej. "estoy nervioso por exponer
     # nuestra hipótesis gravitacional en Palmira" o "qué tal nos ves para el jueves"): mantener ruta rápida contextual
     # CON identidad, personalidad y memoria de Juan, sin disparar derivaciones ni ensayos largos.
     if has_conversational_frame:
@@ -158,11 +168,11 @@ def classify_cognitive_layer(
             "escalated_from_realtime": False,
         }
 
-    # 3. Herramientas activas explícitas (observatorio, fluidos, cálculo, simulaciones)
-    if has_tools or (plan is not None and plan.needs_cards):
+    # 4. Ciencia estructurada con tarjetas pedagógicas
+    if plan is not None and plan.needs_cards:
         return {
             "layer": "SCIENTIFIC_COGNITION",
-            "reason": "tools_or_structured_science_required",
+            "reason": "structured_science_required",
             "language": lang_info["code"],
             "mixed_language": lang_info["mixed"],
             "escalated_from_realtime": True,

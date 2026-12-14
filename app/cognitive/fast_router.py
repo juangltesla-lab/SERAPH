@@ -38,7 +38,7 @@ def _norm(text: str) -> str:
         if not unicodedata.combining(c)
     )
     clean = re.sub(r"^[¿¡\s]+", "", clean)
-    clean = re.sub(r"^(?:hola\s+|oye\s+|ok\s+|bueno\s+|a\s+ver\s+)?seraph\s*[,.:;!¡¿?]*\s*", "", clean, flags=re.I)
+    clean = re.sub(r"^(?:hola\s+|oye\s+|ok\s+|bueno\s+|a\s+ver\s+)?(?:seraph|seraf|serap)\b\s*[,.:;!¡¿?]*\s*", "", clean, flags=re.I)
     clean = re.sub(r"^(?:por\s+favor\s*[,.:;]?\s*)+", "", clean, flags=re.I)
     clean = re.sub(r"(?:\s*[,.:;]?\s*por\s+favor)+$", "", clean, flags=re.I)
     return re.sub(r"[¿?¡!.,;]+$", "", clean).strip().lower()
@@ -251,11 +251,34 @@ MULTISTEP_CONNECTORS = re.compile(
 )
 
 
+_STEP_BREAK = re.compile(
+    r"(?:[.;,]\s*|\s+(?:y|e|despu[eé]s|luego|adem[aá]s|finalmente)\s+)"
+    r"(?:(?:y|despu[eé]s|luego|adem[aá]s|finalmente|por\s+[uú]ltimo|tambi[eé]n)[,\s]+)*"
+    r"(?=(?:activa|desactiva|enciende|apaga|abre|cierra|sube|baja|ajusta|pon|pausa|reanuda|"
+    r"muestra|mu[eé]stra\w*|representa|genera|crea|ilustra|dibuja|simula|grafica|a[nñ]ade|agrega|"
+    r"explica\w*|expl[ií]ca\w*|calcula\w*|analiza\w*|deriva\w*|desarrolla\w*|compara\w*|"
+    r"busca|enfoca|centra|encuentra|lista|recupera|guarda|cambia|mueve|desplaza|ajusta|anima|resuelve|demuestra|verifica|modifica|quiero|necesito)\b)", re.I,
+)
+
+
+def request_steps(text: str) -> list[str]:
+    """Mantener las expresiones, coordenadas y unidades dentro de su propia instrucción."""
+    if "\x60\x60\x60" in text or re.search(r"\b(?:si|cuando)\s+.+\b(?:entonces|solo si)\b", text, re.I):
+        return [text]
+    body = re.sub(r"^(?:(?:[¿¡\s]*)(?:seraph|seraf|oye|por favor|primero|para empezar)[,\s]+)+", "", text, flags=re.I)
+    parts = [p.strip() for p in _STEP_BREAK.split(body) if p.strip()]
+    if len(parts) < 2:
+        return [text]
+    parts[0] = re.sub(r"^(?:primero|para empezar)[,\s]+", "", parts[0], flags=re.I)
+    return parts
+
+
 def classify_teaching_intent(
     text: str,
     *,
     fast_match: dict[str, Any] | None = None,
     teaching_mode: bool = False,
+    executive_state: Any = None,
 ) -> str:
     """Clasifica el turno en STOP | ACTION | SHORT_ANSWER | EXPLANATION | MULTISTEP_TASK."""
     q = _norm(text)
@@ -269,11 +292,15 @@ def classify_teaching_intent(
         return "EXPLANATION"
     if MULTISTEP_CONNECTORS.search(q):
         return "MULTISTEP_TASK"
+    # Peticiones ejecutivas o referencias operativas activas (Secciones 2 y 3) jamás se degradan a SHORT_ANSWER
+    from .executive_engine import is_executive_or_contextual_request
+    if is_executive_or_contextual_request(text, executive_state):
+        return "ACTION"
     # Peticiones imperativas cortas que disparan una herramienta concreta
     if re.match(
-        r"^(?:grafica|dibuja|traza|abre|muestra|activa|desactiva|oculta|quita|cambia|ajusta|"
-        r"pon|navega|ve\s+a|apunta\s+a|centra|enfoca|busca|captura|analiza\s+lo\s+que\s+estoy\s+senalando|"
-        r"demuestra\s+geometricamente|ilustra|representa|simplifica)\b",
+        r"^(?:grafica|dibuja|traza|abre|abrir|muestra|activa|desactiva|oculta|quita|cambia|ajusta|"
+        r"pon|navega|ve\s+a|apunta\s+a|centra|enfoca|busca|captura|minimiza|maximiza|restaura|"
+        r"analiza\s+lo\s+que\s+estoy\s+senalando|demuestra\s+geometricamente|ilustra|representa|simplifica)\b",
         q,
     ):
         return "ACTION"
@@ -353,7 +380,7 @@ class FastCommandRouter:
         chronos_state: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         q = _norm(text)
-        if not q or len(q) > 420:
+        if not q:
             return None
 
         silent_only = is_silent_only_request(text)
@@ -383,10 +410,33 @@ class FastCommandRouter:
                 "reply": "" if silent_only else str(conf_cmd.get("reply") or ""),
             }
 
+        # Las consultas explícitas de la bóveda tienen precedencia sobre el laboratorio.
+        if re.search(r"\b(?:obsidiana?|ophanim|off?ani[mn]?|neural archive|boveda)\b", q):
+            from app.system_agent import is_desktop_os_agent_enabled
+            if is_desktop_os_agent_enabled():
+                direct = parse_archive_fast_command(text)
+                if direct and direct["tool_name"].startswith("archive."):
+                    return direct
+
+        from .lesson_motion import motion_command
+        motion = motion_command(q)
+        if motion:
+            if motion["action"] == "sci3d_build":
+                motion["prompt"] = text.strip()
+            return {**motion, "silent": silent_only, "intent_class": "ACTION"}
+
+        if re.search(r"\b(?:onda\s+electromagnetica|vector\s+de\s+poynting|taza\s+topologica)\b", q) and re.search(
+            r"\b(?:muestr\w*|ilustr\w*|dibuj\w*|genera\w*|represent\w*|visualiza\w*|simula\w*|laboratorio|3d)\b", q
+        ) and not re.search(r"\b(?:no\s+(?:quiero|muestres|dibujes)|2d|cad|codigo)\b", q):
+            return {"action": "sci3d_build", "prompt": text.strip(), "intent_class": "ACTION",
+                    "requires_ack": True, "silent": is_silent_only_request(text)}
+        if len(q) > 420:
+            return None
+
         # A0b. Apertura/recuperación directa del laboratorio y última simulación (Prueba 8 — sin 2 llamadas LLM)
         if re.search(
             r"\b(?:no\s+estoy\s+viendo\s+nada\s+en\s+el\s+laboratorio|"
-            r"muestrame\s+(?:la\s+simulacion|eso\s+en\s+el\s+laboratorio|lo\s+que\s+(?:hiciste|simulaste|acab\w*\s+de\s+(?:hacer|realizar)))|"
+            r"muestrame\s+(?:la\s+simulacion(?!\s+(?:de|del|sobre|para|con)\b)|eso\s+en\s+el\s+laboratorio|lo\s+que\s+(?:hiciste|simulaste|acab\w*\s+de\s+(?:hacer|realizar)))|"
             r"(?:dirigete|llevame|ve|abre)\s+(?:al\s+|el\s+|ahi\s+al\s+)?laboratorio(?:\s+y\s+muestra\w*)?|"
             r"show\s+me\s+the\s+simulation|open\s+the\s+lab)\b",
             q,
@@ -654,7 +704,7 @@ class FastCommandRouter:
                 "reply": "Curvas de nivel activadas.",
             }
         m_param3d = re.search(
-            r"\b(?:cambia|ajusta|pon|modifica|sube|baja)\s+(?:el\s+)?(?:parametro\s+)?([a-zA-Z]\w{0,10})\s+(?:a|por|=|en)\s+([+-]?\d+(?:[.,]\d+)?)\b",
+            r"\b(?:cambia|ajusta|pon|modifica|sube|baja)\s+(?:(?:el|la)\s+)?(?:parametro\s+)?([a-zA-Z]\w{0,10})\s+(?:a|por|=|en)\s+([+-]?\d+(?:[.,]\d+)?)\b",
             q,
             re.I,
         )
