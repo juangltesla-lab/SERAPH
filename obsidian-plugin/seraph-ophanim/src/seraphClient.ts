@@ -120,12 +120,63 @@ export class SeraphArchiveClient {
       this.updateStatus(false, "Token local no encontrado (inicia SERAPH Runtime una vez)");
       return null;
     }
+    const payloadStr = body !== undefined ? JSON.stringify(body) : undefined;
+    const hdrs = this.headers();
+
+    // En Obsidian Desktop (Electron), usar `http` nativo directo a loopback evita que proxies del sistema (p. ej. 127.0.0.1:60436) bloqueen 127.0.0.1
+    try {
+      const fullUrl = new URL(`${this.baseHttp()}${route}`);
+      if (fullUrl.protocol === "http:" && (fullUrl.hostname === "127.0.0.1" || fullUrl.hostname === "localhost")) {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const httpMod = require("http") as typeof import("http");
+        const directRes = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+          const req = httpMod.request(
+            {
+              hostname: fullUrl.hostname,
+              port: Number(fullUrl.port || 80),
+              path: `${fullUrl.pathname}${fullUrl.search}`,
+              method,
+              headers: payloadStr
+                ? { ...hdrs, "Content-Length": String(Buffer.byteLength(payloadStr, "utf-8")) }
+                : hdrs,
+              timeout: 4500,
+            },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (c: Buffer) => chunks.push(c));
+              res.on("end", () => {
+                resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf-8") });
+              });
+            }
+          );
+          req.on("timeout", () => {
+            req.destroy(new Error("timeout"));
+          });
+          req.on("error", reject);
+          if (payloadStr) req.write(payloadStr);
+          req.end();
+        });
+        if (directRes.status >= 200 && directRes.status < 300) {
+          this.updateStatus(true, "SERAPH sincronizado en vivo");
+          return JSON.parse(directRes.text) as T;
+        }
+        if (directRes.status === 401 || directRes.status === 403) {
+          this.updateStatus(false, `Autenticación rechazada (HTTP ${directRes.status})`);
+        } else {
+          this.updateStatus(false, `SERAPH respondió HTTP ${directRes.status}`);
+        }
+        return null;
+      }
+    } catch {
+      // Si el módulo http no está disponible o falla la conexión loopback, caer a requestUrl / modo autónomo
+    }
+
     try {
       const resp = await requestUrl({
         url: `${this.baseHttp()}${route}`,
         method,
-        headers: this.headers(),
-        body: body !== undefined ? JSON.stringify(body) : undefined,
+        headers: hdrs,
+        body: payloadStr,
         throw: false,
       });
       if (resp.status >= 200 && resp.status < 300) {

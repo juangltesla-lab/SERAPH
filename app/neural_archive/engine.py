@@ -763,10 +763,15 @@ class NeuralArchiveEngine:
         ]
         return {"ok": True, "state": st, "count": len(items), "items": items}
 
-    def get_domain_overview(self) -> dict[str, Any]:
+    def get_domain_overview(
+        self,
+        *,
+        notes_cache: list[dict[str, Any]] | None = None,
+        comp_tree_cache: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Resumen diferenciado por los 12 macro-dominios cognitivos (Sección 24 y 25 — cero % global de dominio)."""
-        notes = self.indexer.list_notes(include_templates=False, include_index_boiler=False, limit=1500)
-        comp_tree = self.get_competency_tree()
+        notes = notes_cache if notes_cache is not None else self.indexer.list_notes(include_templates=False, include_index_boiler=False, limit=1500)
+        comp_tree = comp_tree_cache if comp_tree_cache is not None else self.get_competency_tree()
         comps_by_macro: dict[str, list[dict[str, Any]]] = {m["id"]: [] for m in MACRO_DOMAINS}
         for c in comp_tree["nodes"]:
             md = resolve_macro_domain(c["domain"])
@@ -836,9 +841,14 @@ class NeuralArchiveEngine:
             ),
         }
 
-    def prioritize_focus(self) -> dict[str, Any]:
+    def prioritize_focus(
+        self,
+        *,
+        projects_cache: list[dict[str, Any]] | None = None,
+        comp_tree_cache: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Guía anti-dispersión: prioriza áreas activas, detecta cuellos de botella y visibiliza líneas suspendidas (Sección 25)."""
-        projects = self.list_projects()
+        projects = projects_cache if projects_cache is not None else self.list_projects()
         active_res = [
             p for p in projects
             if p["entity_type"] == "research-project"
@@ -853,7 +863,7 @@ class NeuralArchiveEngine:
         exploratory = self.list_entities_by_state("exploratory-interest")["items"]
 
         # Calcular competencias puente con mayor impacto aguas abajo (cuántas competencias dependen de ellas)
-        comp_tree = self.get_competency_tree()
+        comp_tree = comp_tree_cache if comp_tree_cache is not None else self.get_competency_tree()
         downstream: dict[str, int] = {n["id"]: 0 for n in comp_tree["nodes"]}
         for ed in comp_tree["edges"]:
             if ed["source"] in downstream:
@@ -1183,8 +1193,8 @@ class NeuralArchiveEngine:
             "recent_sessions": recent_sessions,
             "developing_competencies": developing_comps,
             "recent_documents": recent_docs,
-            "macro_domains": self.get_domain_overview()["domains"],
-            "focus_guidance": self.prioritize_focus(),
+            "macro_domains": self.get_domain_overview(comp_tree_cache=comp_tree)["domains"],
+            "focus_guidance": self.prioritize_focus(projects_cache=projects, comp_tree_cache=comp_tree),
             "graph_stats": {
                 "substantive_nodes": graph["node_count"],
                 "relations": graph["edge_count"],

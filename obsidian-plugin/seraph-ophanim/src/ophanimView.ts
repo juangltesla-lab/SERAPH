@@ -305,6 +305,30 @@ export class OphanimView extends ItemView {
     this.rootEl.tabIndex = 0;
     this.rootEl.addEventListener("keydown", this.keydownHandlerBound);
 
+    // Sincronizar estado inmediato si el WebSocket conectó antes de montar esta pestaña diferida
+    if (this.deps.client.connected) {
+      this.onSeraphStatus(true, this.deps.client.lastDiagnostic);
+    }
+
+    // Pintado instantáneo desde bóveda local (t=0 ms, cero pantalla vacía) antes de hidratar en vivo desde SERAPH
+    try {
+      const projId0 = settings.selectedProjectId || "project-phi";
+      const hideBoiler0 = settings.hideBoilerplateIndexNodes;
+      this.graphData = this.deps.vaultReader.getGraphSnapshot(hideBoiler0);
+      this.researchData = this.deps.vaultReader.getResearchTree(projId0);
+      this.competencyData = this.deps.vaultReader.getCompetencyTree();
+      this.timelineData = this.deps.vaultReader.getTimeline();
+      this.scene3d.setData({
+        graph: this.graphData,
+        research: this.researchData,
+        competencies: this.competencyData,
+        timeline: this.timelineData,
+      });
+      this.updateHud();
+    } catch {
+      // Continuar con refreshData()
+    }
+
     await this.refreshData();
   }
 
@@ -444,8 +468,17 @@ export class OphanimView extends ItemView {
       }
       if (typeof p.node_id === "string" && p.node_id) {
         this.selectedId = p.node_id;
-        this.scene3d?.focusNode(p.node_id);
+        const okFocus = this.scene3d?.focusNode(p.node_id);
         this.openInspector("node");
+        if (!okFocus) {
+          // Si la vista se acaba de montar, esperar hidratación y re-enfocar el nodo
+          void this.refreshData().then(() => {
+            if (this.selectedId === p.node_id) {
+              this.scene3d?.focusNode(p.node_id as string);
+              this.renderInspector();
+            }
+          });
+        }
       } else if (typeof p.domain === "string" && p.domain) {
         this.scene3d?.focusDomain(p.domain);
       }
@@ -512,6 +545,9 @@ export class OphanimView extends ItemView {
     const includeBoiler = !settings.hideBoilerplateIndexNodes;
 
     const online = await this.deps.client.checkHealth();
+    if (online !== this.seraphConnected) {
+      this.onSeraphStatus(online, this.deps.client.lastDiagnostic);
+    }
     let dash: DashboardSummary | null = null;
     let graph: GraphSnapshot | null = null;
     let research: ResearchTreeData | null = null;
@@ -519,28 +555,32 @@ export class OphanimView extends ItemView {
     let timeline: TimelineItem[] = [];
 
     if (online) {
-      const [d, g, r, c, tl, evs] = await Promise.all([
-        this.deps.client.getDashboard(),
-        this.deps.client.getGraph(includeBoiler),
-        this.deps.client.getResearchTree(projectId),
-        this.deps.client.getCompetencies(),
-        this.deps.client.getTimeline(),
-        this.deps.client.getRecentEvents(0, 25),
-      ]);
-      dash = d;
-      graph = g;
-      research = r;
-      comp = c;
-      timeline = tl?.items ?? [];
-      if (evs?.events?.length && this.activityLog.length === 0) {
-        for (const e of [...evs.events].reverse()) {
-          this.activityLog.push({
-            ts: e.ts_utc ? new Date(e.ts_utc).toLocaleTimeString() : "",
-            type: e.type,
-            text: e.entity_id ? `${e.type} · ${e.entity_id}` : e.type,
-            entityId: e.entity_id,
-          });
+      try {
+        const [d, g, r, c, tl, evs] = await Promise.all([
+          this.deps.client.getDashboard(),
+          this.deps.client.getGraph(includeBoiler),
+          this.deps.client.getResearchTree(projectId),
+          this.deps.client.getCompetencies(),
+          this.deps.client.getTimeline(),
+          this.deps.client.getRecentEvents(0, 25),
+        ]);
+        dash = d;
+        graph = g;
+        research = r;
+        comp = c;
+        timeline = tl?.items ?? [];
+        if (evs?.events?.length && this.activityLog.length === 0) {
+          for (const e of [...evs.events].reverse()) {
+            this.activityLog.push({
+              ts: e.ts_utc ? new Date(e.ts_utc).toLocaleTimeString() : "",
+              type: e.type,
+              text: e.entity_id ? `${e.type} · ${e.entity_id}` : e.type,
+              entityId: e.entity_id,
+            });
+          }
         }
+      } catch {
+        // Fallback automático al lector nativo de la bóveda
       }
     }
 

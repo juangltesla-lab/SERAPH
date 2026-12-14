@@ -198,7 +198,13 @@
 }
 
 .seraph-search-input {
-  width: 148px;
+  width: 136px;
+}
+
+.seraph-mini-select {
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .seraph-search-input:focus {

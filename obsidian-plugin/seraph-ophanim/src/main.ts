@@ -146,6 +146,23 @@ export default class SeraphOphanimPlugin extends Plugin {
   }
 
   private handleSeraphEvent(msg: ArchiveEventEnvelope): void {
+    const p = msg.payload || {};
+    const wantsOphanimForeground =
+      msg.type === "workspace.focus_requested" ||
+      (msg.type === "open_view" && String(p.view_id || "ophanim").toLowerCase() !== "note");
+    if (wantsOphanimForeground) {
+      const existing = this.app.workspace.getLeavesOfType(VIEW_TYPE_OPHANIM)[0];
+      if (existing) {
+        this.app.workspace.revealLeaf(existing);
+      } else {
+        void this.activateView("ophanim").then(() => {
+          for (const v of this.getOpenOphanimViews()) {
+            v.onSeraphEvent(msg);
+          }
+        });
+        return;
+      }
+    }
     for (const v of this.getOpenOphanimViews()) {
       v.onSeraphEvent(msg);
     }
