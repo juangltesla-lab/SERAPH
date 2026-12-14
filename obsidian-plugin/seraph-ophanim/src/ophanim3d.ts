@@ -244,7 +244,7 @@ export class Ophanim3DScene {
     const h = Math.max(240, rect.height || 560);
 
     this.camera = new THREE.PerspectiveCamera(50, w / h, 0.2, 420);
-    this.camera.position.set(0, 14, 46);
+    this.camera.position.set(0, 16, 58);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -810,12 +810,12 @@ export class Ophanim3DScene {
 
   resetCamera(): void {
     const defaults: Record<ArchiveViewMode, [THREE.Vector3, THREE.Vector3]> = {
-      ophanim: [new THREE.Vector3(0, 14, 46), new THREE.Vector3(0, 0, 0)],
-      "neural-brain": [new THREE.Vector3(0, 10, 42), new THREE.Vector3(0, 0, 0)],
-      "knowledge-universe": [new THREE.Vector3(0, 26, 62), new THREE.Vector3(0, 0, 0)],
-      "research-tree": [new THREE.Vector3(0, 1, 36), new THREE.Vector3(0, -1, 0)],
-      "competency-tree": [new THREE.Vector3(0, 3, 34), new THREE.Vector3(0, 1.5, 0)],
-      timeline: [new THREE.Vector3(0, 9, 44), new THREE.Vector3(0, 0, 0)],
+      ophanim: [new THREE.Vector3(0, 16, 58), new THREE.Vector3(0, 0, 0)],
+      "neural-brain": [new THREE.Vector3(0, 10, 48), new THREE.Vector3(0, 0, 0)],
+      "knowledge-universe": [new THREE.Vector3(0, 28, 68), new THREE.Vector3(0, 0, 0)],
+      "research-tree": [new THREE.Vector3(0, 1, 46), new THREE.Vector3(0, -1, 0)],
+      "competency-tree": [new THREE.Vector3(0, 3, 40), new THREE.Vector3(0, 1.5, 0)],
+      timeline: [new THREE.Vector3(0, 10, 56), new THREE.Vector3(0, 0, 0)],
     };
     const [pos, tgt] = defaults[this.mode] ?? defaults.ophanim;
     this.startCameraTween(pos, tgt);
@@ -961,11 +961,11 @@ export class Ophanim3DScene {
 
       // Halos suaves aditivos para hubs, nodos validados y resultados
       if (this.quality !== "eco") {
-        const haloGeo = new THREE.SphereGeometry(1.48, 12, 10);
+        const haloGeo = new THREE.SphereGeometry(1.3, 12, 10);
         const haloMat = new THREE.MeshBasicMaterial({
           color: 0xffffff,
           transparent: true,
-          opacity: this.quality === "cinematic" ? 0.22 : 0.14,
+          opacity: this.quality === "cinematic" ? 0.16 : 0.1,
           blending: THREE.AdditiveBlending,
           depthWrite: false,
         });
@@ -974,7 +974,7 @@ export class Ophanim3DScene {
           const nd = this.layout.nodes[i];
           const showHalo = nd.isHub || nd.isValidated || nd.isContradiction || nCount <= 120;
           dummy.position.set(nd.x, nd.y, nd.z);
-          dummy.scale.setScalar(showHalo ? nd.radius * (nd.isHub ? 1.35 : 1.1) : 0.001);
+          dummy.scale.setScalar(showHalo ? nd.radius * (nd.isHub ? 1.22 : 1.05) : 0.001);
           dummy.updateMatrix();
           this.haloInstMesh.setMatrixAt(i, dummy.matrix);
           col.set(nd.isValidated ? NEXUS_PALETTE.validation : nd.color);
@@ -1040,7 +1040,7 @@ export class Ophanim3DScene {
       const dMat = new THREE.LineBasicMaterial({
         vertexColors: true,
         transparent: true,
-        opacity: this.quality === "cinematic" ? 0.44 : 0.32,
+        opacity: this.quality === "cinematic" ? 0.62 : 0.48,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       });

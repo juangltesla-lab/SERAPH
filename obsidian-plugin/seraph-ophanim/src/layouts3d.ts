@@ -350,9 +350,9 @@ function buildOphanimNexus3D(
       }
 
       const rad = clamp(
-        0.48 + Math.sqrt(n.degree || 0) * 0.16 + (isProjectHub ? 0.55 : n.entity_type === "milestone" ? 0.14 : 0),
-        0.44,
-        1.55
+        0.38 + Math.sqrt(n.degree || 0) * 0.12 + (isProjectHub ? 0.36 : n.entity_type === "milestone" ? 0.08 : 0),
+        0.36,
+        1.08
       );
       const priority =
         (isProjectHub ? 100 : 0) +
