@@ -171,7 +171,7 @@ def parse_system_fast_command(text: str) -> dict[str, Any] | None:
     if not q:
         return None
 
-    if re.search(r"\b(?:procesos?\s+que\s+estan\s+consumiendo\s+mas\s+recursos|consumo\s+de\s+(?:ram|cpu|recursos)|telemetria\s+del\s+sistema)\b", q):
+    if re.search(r"\b(?:procesos?\s+(?:que\s+)?estan\s+consumiendo\s+mas\s+recursos|consumo\s+de\s+(?:ram|cpu|recursos)|telemetria\s+del\s+sistema)\b", q):
         return {"action": "system_tool", "tool_name": "governor.get_telemetry", "tool_args": {"top_processes": 8}}
 
     if re.search(r"\blibera\s+(?:los\s+)?recursos\s+(?:utilizados\s+por\s+tus\s+motores|de\s+tus\s+motores|que\s+no\s+necesitamos)\b", q):

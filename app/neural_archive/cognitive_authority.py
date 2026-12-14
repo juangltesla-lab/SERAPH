@@ -293,14 +293,22 @@ class CognitiveAuthorityManager:
         if preview.get("destructive") and not confirm_destructive:
             raise DestructiveConfirmationRequired(
                 f"La transacción '{tx_id}' contiene eliminaciones definitivas sobre {len(preview.get('removed_or_archived') or [])} "
-                f"archivos. Se requiere confirmación explícita (`confirm_destructive=True`)."
+                f"archivos. Se requiere confirmación explícita (`confirm_destructive=True`).",
+                rel_path=str(preview.get("branch_id") or tx_id),
+                action=str(preview.get("kind") or "delete_branch"),
             )
 
         # 1. Verificación previa de revisiones (evitar sobrescribir ediciones concurrentes)
         for rel_p, expected_rev in (preview.get("revision_checks") or {}).items():
             _, _, cur_rev = self.vault_io.read_text(rel_p)
             if cur_rev != expected_rev:
-                raise StaleNoteRevisionError(rel_p, expected_rev, cur_rev)
+                raise StaleNoteRevisionError(
+                    f"Revisión obsoleta detectada en '{rel_p}' al aplicar transacción '{tx_id}'.",
+                    rel_path=rel_p,
+                    expected_revision=str(expected_rev),
+                    actual_revision=str(cur_rev),
+                    note_id=str(preview.get("branch_id") or ""),
+                )
 
         # 2. Captura de pre-snapshots completos de todos los archivos afectados
         snap_root = self.tx_dir / f"{tx_id}_snapshots"
@@ -387,6 +395,16 @@ class CognitiveAuthorityManager:
             preview["applied_before_failure"] = applied_count
             preview["updated_utc"] = _utc_now()
             self._tx_meta_path(tx_id).write_text(json.dumps(preview, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._record_epistemic_event(
+                {
+                    "action": f"{preview['kind']}:rolled_back_on_error",
+                    "tx_id": tx_id,
+                    "branch_id": preview.get("branch_id", ""),
+                    "reason": str(exc),
+                    "actor": actor,
+                    "applied_before_failure": applied_count,
+                }
+            )
             self.engine.sync_incremental(force_full=True)
             raise
 
@@ -1361,6 +1379,8 @@ class CognitiveAuthorityManager:
         affected_relations: list[dict[str, Any]] = []
         dependent_research: set[str] = set()
 
+        member_ids = {m["note_id"] for m in members}
+        preserved_ids_seen: set[str] = set()
         for m in members:
             is_found = keep_established_foundations and self._is_established_foundation(m, branch_root_id=root_id)
             item = {
@@ -1372,17 +1392,35 @@ class CognitiveAuthorityManager:
             }
             if is_found:
                 preserved_foundations.append(item)
+                preserved_ids_seen.add(m["note_id"])
             else:
                 prune_candidates.append(item)
 
             for rel in m.get("incoming_relations") or []:
                 src = self.indexer.get_note(rel["source_id"])
-                if src and src["note_id"] not in {x["note_id"] for x in members}:
+                if src and src["note_id"] not in member_ids:
                     affected_relations.append({"source": src["note_id"], "target": m["note_id"], "relation": rel["relation_type"]})
                     if src.get("project") and src["project"] != root_id:
                         dependent_research.add(src["project"])
                     if not is_found:
                         requires_review.append({"note_id": src["note_id"], "title": src["title"], "via": m["note_id"]})
+
+            # Identificar también fundamentos científicos establecidos externos referenciados por la rama (reutilizables y conservados intactos)
+            if keep_established_foundations:
+                for rel in m.get("outgoing_relations") or []:
+                    tgt = self.indexer.get_note(rel["target_id"])
+                    if tgt and tgt["note_id"] not in member_ids and tgt["note_id"] not in preserved_ids_seen:
+                        if self._is_established_foundation(tgt, branch_root_id=root_id):
+                            preserved_ids_seen.add(tgt["note_id"])
+                            preserved_foundations.append(
+                                {
+                                    "note_id": tgt["note_id"],
+                                    "title": tgt["title"],
+                                    "rel_path": tgt["rel_path"],
+                                    "entity_type": tgt["entity_type"],
+                                    "epistemic_status": tgt["epistemic_status"],
+                                }
+                            )
 
         # Construir plan transaccional de archivado reversible (sin ejecutarlo aún)
         ops: list[dict[str, Any]] = []

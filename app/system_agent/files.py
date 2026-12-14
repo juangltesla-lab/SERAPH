@@ -260,8 +260,9 @@ class AuthorizedFileManager:
             clauses.append("LOWER(ext) = LOWER(?)")
             params.append(e_clean)
         if root:
+            root_norm = str(Path(root).resolve()) if Path(root).exists() else str(root)
             clauses.append("LOWER(root) LIKE LOWER(?)")
-            params.append(f"%{root}%")
+            params.append(f"%{root_norm}%")
         if query and query.strip():
             q_like = f"%{query.strip()}%"
             clauses.append("(LOWER(name) LIKE LOWER(?) OR LOWER(path) LIKE LOWER(?) OR LOWER(snippet) LIKE LOWER(?))")
@@ -318,8 +319,9 @@ class AuthorizedFileManager:
         clauses = ["sha256 != ''", "size_bytes > 0"]
         params: list[Any] = []
         if root:
+            root_norm = str(Path(root).resolve()) if Path(root).exists() else str(root)
             clauses.append("LOWER(root) LIKE LOWER(?)")
-            params.append(f"%{root}%")
+            params.append(f"%{root_norm}%")
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 f"SELECT sha256, COUNT(*) AS cnt, SUM(size_bytes) AS total_bytes FROM indexed_files WHERE {' AND '.join(clauses)} GROUP BY sha256 HAVING cnt > 1 ORDER BY total_bytes DESC LIMIT 50",

@@ -180,7 +180,7 @@ class DigitalEnvironmentMap:
 
         pol = self.permissions.get_policy()
         roots = list(pol.get("authorized_roots") or [])
-        counts = {"apps": 0, "folders": 0, "repos": 0, "scripts": 0, "simulations": 0, "research": 0}
+        counts = {"apps": 0, "folders": 0, "repos": 0, "scripts": 0, "simulations": 0, "documents": 0, "research": 0}
 
         # 1. Aplicaciones y herramientas científicas realmente descubiertas
         caps = self.apps.discover_capabilities()
@@ -200,15 +200,17 @@ class DigitalEnvironmentMap:
                 self.register_resource(kind="repo", name=rp.name, path=str(rp.resolve()), archive_project_id="project-seraph" if "seraph" in rp.name.lower() else "")
                 counts["repos"] += 1
 
-        # 3. Scripts y simulaciones destacados del índice autorizado (sin duplicar archivos)
+        # 3. Scripts, simulaciones y documentos científicos destacados del índice autorizado (sin duplicar archivos)
         with self.files._connect() as fconn:
             code_rows = fconn.execute(
-                "SELECT file_id, path, name, ext, category, sha256, snippet, project_hint FROM indexed_files WHERE ext IN ('.py', '.m', '.ipynb', '.fits') LIMIT 400"
+                "SELECT file_id, path, name, ext, category, sha256, snippet, project_hint FROM indexed_files "
+                "WHERE ext IN ('.py', '.m', '.ipynb', '.fits', '.pdf', '.txt', '.csv', '.json', '.docx', '.xlsx') LIMIT 600"
             ).fetchall()
         for row in code_rows:
             low_all = f"{row['name']} {row['snippet'][:800]}".lower()
-            is_sim = any(k in low_all for k in ("runge", "rk4", "nbody", "orbit", "simulat", "higgs", "pendul", "schrodinger", "spherex", "kepler"))
-            kind = "simulation" if is_sim else "script"
+            is_code = row["ext"] in {".py", ".m", ".ipynb", ".fits"}
+            is_sim = is_code and any(k in low_all for k in ("runge", "rk4", "nbody", "orbit", "simulat", "higgs", "pendul", "schrodinger", "spherex", "kepler"))
+            kind = "simulation" if is_sim else ("script" if is_code else "document")
             proj_id = ""
             if "spherex" in low_all or "kronox" in low_all or "ic 1805" in low_all:
                 proj_id = "project-astral-sentinels-spherex"
@@ -226,7 +228,7 @@ class DigitalEnvironmentMap:
                 archive_project_id=proj_id,
                 meta={"category": row["category"], "project_hint": row["project_hint"]},
             )
-            counts["simulations" if is_sim else "scripts"] += 1
+            counts["simulations" if is_sim else ("scripts" if is_code else "documents")] += 1
 
         # 4. Proyectos e investigaciones de Neural Archive
         if self.archive_engine is not None:

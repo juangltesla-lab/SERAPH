@@ -196,6 +196,17 @@ class ResourceGovernor:
         swap = psutil.swap_memory()
         cpu_total = psutil.cpu_percent(interval=0.05)
         disk_io = psutil.disk_io_counters()
+        disk_usage_info: dict[str, Any] = {"total_gb": 0.0, "free_gb": 0.0, "used_gb": 0.0, "percent": 0.0}
+        try:
+            du = psutil.disk_usage(os.path.abspath(os.sep))
+            disk_usage_info = {
+                "total_gb": round(du.total / (1024 ** 3), 2),
+                "free_gb": round(du.free / (1024 ** 3), 2),
+                "used_gb": round(du.used / (1024 ** 3), 2),
+                "percent": float(du.percent),
+            }
+        except Exception:
+            pass
         me = psutil.Process(os.getpid())
         me_mem = me.memory_info()
         children_mb = 0.0
@@ -254,6 +265,7 @@ class ResourceGovernor:
                 "cores_logical": psutil.cpu_count(logical=True) or 1,
                 "cores_physical": psutil.cpu_count(logical=False) or 1,
             },
+            "disk": disk_usage_info,
             "disk_io": {
                 "read_mb": round(disk_io.read_bytes / (1024 * 1024), 1) if disk_io else 0.0,
                 "write_mb": round(disk_io.write_bytes / (1024 * 1024), 1) if disk_io else 0.0,
