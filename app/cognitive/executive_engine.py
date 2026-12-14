@@ -1238,6 +1238,21 @@ class ExecutiveCycleRunner:
                 args.setdefault("rel_path", src_data.get("rel_path"))
                 return args, ""
 
+        # Reanudación tras interrupción (Sección 9 · Caso G): si el paso previo ya se completó antes de interrumpir,
+        # hidratar desde las entidades verificadas conservadas en ExecutiveOperationalState.
+        if action.from_step not in step_outputs:
+            if action.tool_name == "archive.open_note" and self.state.last_search_results:
+                idx = min(action.candidate_index, len(self.state.last_search_results) - 1)
+                chosen = self.state.last_search_results[idx]
+                args.setdefault("note_id", chosen.get("note_id"))
+                args.setdefault("rel_path", chosen.get("rel_path"))
+                return args, ""
+            if action.tool_name == "archive.focus_node":
+                ent = self.state.active_document or (self.state.last_search_results[0] if self.state.last_search_results else self.state.last_entity)
+                if ent and (ent.get("note_id") or ent.get("id")):
+                    args.setdefault("target", ent.get("note_id") or ent.get("id"))
+                    return args, ""
+
         return args, f"El paso previo ({action.from_step}) no produjo una entidad real verificada para «{action.title}»."
 
     async def execute_goal(

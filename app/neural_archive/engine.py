@@ -11,6 +11,7 @@ import os
 import re
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -1026,7 +1027,7 @@ class NeuralArchiveEngine:
             try:
                 norm_rel, full = self.vault_io.resolve_safe_path(cand_rel)
                 if full.is_file():
-                    by_path = self.indexer.get_note_by_path(norm_rel)
+                    by_path = self.indexer.get_note(norm_rel)
                     if by_path:
                         return {"ok": True, "status": "resolved", "note": _verify_on_disk(by_path)}
                     return {
@@ -1337,7 +1338,7 @@ class NeuralArchiveEngine:
 
         ctx = self.events.get_workspace_context()
         active_file = str(ctx.get("active_file") or "")
-        note_meta = self.indexer.get_note_by_path(active_file) if active_file else None
+        note_meta = self.indexer.get_note(active_file) if active_file else None
         return {
             "ok": bool(active_file) or self.events.obsidian_connected,
             "obsidian_connected": self.events.obsidian_connected,
