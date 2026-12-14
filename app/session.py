@@ -619,11 +619,15 @@ class Session:
         return st
 
     def _tool_ctx(self) -> dict:
+        exec_st = self._ensure_executive()
         return {
             "profile": self.profile,
             "providers": self.providers,
             "session": self,
-            "executive_state": self._ensure_executive(),
+            "executive_state": exec_st,
+            "user_text": str(getattr(self, "_current_turn_text", "") or ""),
+            "turn": self.turn,
+            "active_goal": exec_st.active_goal,
         }
 
     async def send(self, event: str, **data):
@@ -688,6 +692,18 @@ class Session:
                 if action == "math_studio_open":
                     visible, _, _ = await self._wait_scene_visible(req_id)
                     ack_ok = ack_ok and visible
+                if ack_ok and action in {"sci3d_load", "math_studio_open", "simulation_loaded"}:
+                    sc = ev.get("scene") if isinstance(ev.get("scene"), dict) else {}
+                    self._ensure_executive().sync_simulation(
+                        str(sc.get("scene_id") or ev.get("scene_id") or action),
+                        revision=sc.get("revision") or ev.get("revision"),
+                        title=str(sc.get("title") or ev.get("title") or ""),
+                        params=sc.get("parameters") if isinstance(sc.get("parameters"), dict) else None,
+                        rendered=True,
+                        visible=True,
+                        discipline=str(sc.get("discipline") or ""),
+                        kind=str(sc.get("kind") or sc.get("scene_type") or action),
+                    )
                 record(self.turn, "frontend_ack", ack_ms, "ok" if ack_ok else "timeout", f"{action}:{detail}")
                 confirmations.append({"action": action, "ok": ack_ok, "ms": round(ack_ms, 1), "detail": detail})
             else:
@@ -3182,6 +3198,7 @@ class Session:
 
             lang_info = detect_language_info(text, fallback=self.active_language)
             self.active_language = lang_info["code"]
+            self._current_turn_text = text
 
             t_int0 = time.perf_counter()
             # Un deíctico recupera el tema reciente, nunca la última plantilla arbitraria.
@@ -3761,7 +3778,7 @@ class Session:
                             self._ensure_executive().record_tool_outcome(
                                 str(res.get("tool") or chunk.tool_name),
                                 dict(chunk.tool_args or {}),
-                                {**res, "ok": effective_ok, "summary": summary_txt},
+                                {**res, "ok": effective_ok, "summary": summary_txt, "frontend_confirmations": confs},
                                 request_id=self.turn,
                                 action_id=tool_call_id,
                             )
@@ -4029,6 +4046,13 @@ class Session:
                             "data": rdata,
                             "sipe": ares.get("sipe"),
                         })
+                        self._ensure_executive().record_tool_outcome(
+                            rec_tool,
+                            dict(rec_args),
+                            {**ares, "ok": eff_ok, "frontend_confirmations": confs},
+                            request_id=self.turn,
+                            action_id=rec_call_id,
+                        )
                         if ares.get("summary"):
                             executed_summaries.append(ares["summary"])
                     elif self.astro_viewport_state or re.search(
@@ -4147,10 +4171,18 @@ class Session:
                                     rec2 = {
                                         "tool": res2.get("tool") or ch2.tool_name,
                                         "ok": bool(res2.get("ok")),
+                                        "frontend_confirmations": confirmations,
                                         "summary": res2.get("summary") or res2.get("error", ""),
                                         "data": res2.get("data", {}),
                                         "sipe": res2.get("sipe"),
                                     }
+                                    self._ensure_executive().record_tool_outcome(
+                                        str(res2.get("tool") or ch2.tool_name),
+                                        dict(ch2.tool_args or {}),
+                                        {**res2, "frontend_confirmations": confirmations},
+                                        request_id=self.turn,
+                                        action_id=f"{self.turn}-fc-{fc_index}",
+                                    )
                                     round_records.append(rec2)
                                     executed_tool_records.append(rec2)
                                     new_calls_in_round.append(rec2)
@@ -4214,14 +4246,20 @@ class Session:
                     meta["structured_card"] = sipe_card_merged
                     meta["card_type"] = "cientifica_estructurada"
 
-                # GUARDIA GENERAL DE INTEGRIDAD EJECUTIVA (Sección 5):
+                # GUARDIA GENERAL DE INTEGRIDAD EJECUTIVA (Secciones 1.2, 1.5, 5 y 12):
                 # Verifica todas las afirmaciones ejecutivas y nombres de documentos contra las evidencias estructuradas reales
                 # ANTES de producir tarjetas, texto definitivo o audio TTS.
+                _arch_eng = None
+                try:
+                    from .neural_archive import archive_engine as _arch_eng
+                except Exception:
+                    _arch_eng = None
                 exec_audit = verify_executive_claims(
                     full_raw_text,
                     executed_tool_records,
                     self._ensure_executive(),
                     user_text=text,
+                    archive_engine=_arch_eng,
                 )
                 if not exec_audit["ok"]:
                     v_kinds = ",".join(v["kind"] for v in exec_audit["violations"][:4])

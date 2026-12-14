@@ -51,10 +51,13 @@ def _fold(text: str) -> str:
 class ExecutiveGoalState(str, Enum):
     PLANNED = "PLANNED"
     EXECUTING = "EXECUTING"
+    WAITING_FOR_EVIDENCE = "WAITING_FOR_EVIDENCE"
     QUEUED = "QUEUED"
     WAITING_CONFIRMATION = "WAITING_CONFIRMATION"
     VERIFIED = "VERIFIED"
     PARTIALLY_COMPLETED = "PARTIALLY_COMPLETED"
+    NEEDS_REPLANNING = "NEEDS_REPLANNING"
+    BLOCKED = "BLOCKED"
     FAILED = "FAILED"
     INTERRUPTED = "INTERRUPTED"
     CANCELLED = "CANCELLED"
@@ -70,18 +73,33 @@ class ActionStage(str, Enum):
     VISIBLE = "visible"
 
 
+class EntityProvenance(str, Enum):
+    MENTIONED = "mentioned"
+    INFERRED = "inferred"
+    RETRIEVED = "retrieved"
+    CREATED = "created"
+    MODIFIED = "modified"
+    VERIFIED = "verified"
+
+
 @dataclass
 class ActionEvidence:
     request_id: str
     action_id: str
     tool_name: str
+    goal_id: str = ""
     stage: ActionStage = ActionStage.RECEIVED
     ok: bool = False
     verified: bool = False
     visible: bool = False
     queued: bool = False
-    entity_kind: str = ""  # note | file | window | app | node | view | simulation | other
+    entity_kind: str = ""  # note | project | file | window | app | node | view | timeline | simulation | astronomy | other
     entity_id: str = ""
+    expected_result: str = ""
+    observed_result: str = ""
+    revision: Any = None
+    verification_method: str = ""
+    confidence: float = 0.0
     title: str = ""
     rel_path: str = ""
     path: str = ""
@@ -99,6 +117,7 @@ class ActionEvidence:
     def to_dict(self) -> dict[str, Any]:
         return {
             "request_id": self.request_id,
+            "goal_id": self.goal_id,
             "action_id": self.action_id,
             "tool_name": self.tool_name,
             "stage": self.stage.value,
@@ -108,6 +127,11 @@ class ActionEvidence:
             "queued": self.queued,
             "entity_kind": self.entity_kind,
             "entity_id": self.entity_id,
+            "expected_result": self.expected_result,
+            "observed_result": self.observed_result,
+            "revision": self.revision,
+            "verification_method": self.verification_method,
+            "confidence": round(float(self.confidence), 3),
             "title": self.title,
             "rel_path": self.rel_path,
             "path": self.path,
@@ -169,7 +193,13 @@ class ExecutiveGoal:
     def pending_actions(self) -> list[ExecutiveAction]:
         return [
             a for a in self.actions
-            if a.status in {ExecutiveGoalState.PLANNED, ExecutiveGoalState.INTERRUPTED, ExecutiveGoalState.QUEUED}
+            if a.status in {
+                ExecutiveGoalState.PLANNED,
+                ExecutiveGoalState.INTERRUPTED,
+                ExecutiveGoalState.QUEUED,
+                ExecutiveGoalState.WAITING_FOR_EVIDENCE,
+                ExecutiveGoalState.NEEDS_REPLANNING,
+            }
         ]
 
     def recompute_status(self) -> ExecutiveGoalState:
@@ -180,8 +210,14 @@ class ExecutiveGoal:
         states = [a.status for a in self.actions]
         if any(s == ExecutiveGoalState.WAITING_CONFIRMATION for s in states):
             self.status = ExecutiveGoalState.WAITING_CONFIRMATION
+        elif any(s == ExecutiveGoalState.BLOCKED for s in states):
+            self.status = ExecutiveGoalState.BLOCKED
         elif any(s == ExecutiveGoalState.EXECUTING for s in states):
             self.status = ExecutiveGoalState.EXECUTING
+        elif any(s == ExecutiveGoalState.WAITING_FOR_EVIDENCE for s in states):
+            self.status = ExecutiveGoalState.WAITING_FOR_EVIDENCE
+        elif any(s == ExecutiveGoalState.NEEDS_REPLANNING for s in states):
+            self.status = ExecutiveGoalState.NEEDS_REPLANNING
         elif all(s == ExecutiveGoalState.VERIFIED for s in states):
             self.status = ExecutiveGoalState.VERIFIED
         elif any(s == ExecutiveGoalState.QUEUED for s in states) and not any(s == ExecutiveGoalState.FAILED for s in states):
@@ -222,6 +258,7 @@ class ExecutiveOperationalState:
         self.goal_history: list[ExecutiveGoal] = []
         self.last_entity: dict[str, Any] | None = None
         self.previous_entity: dict[str, Any] | None = None
+        self.active_project: dict[str, Any] | None = None
         self.last_search_query: str = ""
         self.last_search_results: list[dict[str, Any]] = []
         self.verified_entities: dict[str, dict[str, Any]] = {}
@@ -234,41 +271,96 @@ class ExecutiveOperationalState:
             "selected_title": "",
             "visible": False,
             "connected": False,
+            "timeline_filter": None,
         }
         self.active_simulation: dict[str, Any] | None = None
+        self.pending_simulation_spec: dict[str, Any] | None = None
+        self.last_scientific_data: dict[str, Any] | None = None
+        self.artifacts: list[dict[str, Any]] = []
+        self.decision_log: list[dict[str, Any]] = []
+        self.interrupted_context: dict[str, Any] | None = None
         self.pending_choice: dict[str, Any] | None = None
         self.last_failed_action: dict[str, Any] | None = None
         self.recent_evidences: list[ActionEvidence] = []
-        self._recent_domain: str = ""  # "archive" | "windows" | "lab" | ""
+        self._recent_domain: str = ""  # "archive" | "windows" | "lab" | "astronomy" | ""
+
+    def record_decision(
+        self,
+        kind: str,
+        detail: str,
+        *,
+        request_id: str = "",
+        goal_id: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Registro operativo resumido de decisiones (NUNCA expone razonamiento privado)."""
+        self.decision_log.append({
+            "kind": str(kind or "decision"),
+            "detail": str(detail or "")[:300],
+            "request_id": str(request_id or ""),
+            "goal_id": str(goal_id or ""),
+            "metadata": dict(metadata or {}),
+            "timestamp": _utc_now(),
+        })
+        if len(self.decision_log) > 60:
+            self.decision_log = self.decision_log[-60:]
+
+    def _register_artifact(self, kind: str, entity_id: str, title: str = "", path: str = "", metadata: dict[str, Any] | None = None) -> None:
+        self.artifacts.append({
+            "kind": kind,
+            "id": entity_id,
+            "title": title,
+            "path": path,
+            "metadata": dict(metadata or {}),
+            "timestamp": _utc_now(),
+        })
+        if len(self.artifacts) > 40:
+            self.artifacts = self.artifacts[-40:]
 
     def _set_last_entity(self, ent: dict[str, Any]) -> None:
         if self.last_entity and self.last_entity.get("id") != ent.get("id"):
             self.previous_entity = dict(self.last_entity)
         self.last_entity = dict(ent)
 
-    def register_verified_note(self, item: dict[str, Any]) -> dict[str, Any]:
-        nid = str(item.get("note_id") or item.get("id") or "").strip()
-        rel = str(item.get("rel_path") or "").strip()
+    def register_verified_note(
+        self,
+        item: dict[str, Any],
+        *,
+        provenance: str = EntityProvenance.RETRIEVED.value,
+    ) -> dict[str, Any]:
+        nid = str(item.get("note_id") or item.get("project_id") or item.get("id") or "").strip()
+        rel = str(item.get("rel_path") or item.get("overview_path") or "").strip()
         title = str(item.get("title") or "").strip()
         rec = {
-            "kind": "note",
+            "kind": str(item.get("kind") or "note"),
             "id": nid or rel,
             "note_id": nid,
             "rel_path": rel,
             "title": title,
             "domain": str(item.get("domain") or ""),
+            "secondary_domains": list(item.get("secondary_domains") or []),
+            "project": str(item.get("project") or ""),
             "status": str(item.get("status") or ""),
+            "provenance": provenance,
             "verified_at": _utc_now(),
         }
         if nid:
             self.verified_entities[nid] = rec
         if rel:
             self.verified_entities[rel] = rec
+            base = rel.replace("\\", "/").rsplit("/", 1)[-1]
+            if base:
+                self.verified_entities[base.lower()] = rec
         if title:
             self.verified_entities[_fold(title)] = rec
         return rec
 
-    def register_verified_file(self, item: dict[str, Any]) -> dict[str, Any]:
+    def register_verified_file(
+        self,
+        item: dict[str, Any],
+        *,
+        provenance: str = EntityProvenance.RETRIEVED.value,
+    ) -> dict[str, Any]:
         p = str(item.get("path") or "").strip()
         name = str(item.get("name") or "").strip()
         rec = {
@@ -276,6 +368,7 @@ class ExecutiveOperationalState:
             "id": str(item.get("file_id") or p),
             "path": p,
             "title": name or p,
+            "provenance": provenance,
             "verified_at": _utc_now(),
         }
         if p:
@@ -292,11 +385,18 @@ class ExecutiveOperationalState:
         *,
         request_id: str = "",
         action_id: str = "",
+        goal_id: str = "",
+        expected_result: str = "",
         duration_ms: float = 0.0,
     ) -> ActionEvidence:
-        """Actualiza la memoria operativa a partir de un resultado real de herramienta."""
+        """Actualiza la memoria operativa a partir de un resultado real de herramienta (Sección 4).
+
+        Regla de oro V2: JAMÁS promover un simple `ok=True` a `verified=True` sin verificación
+        específica del dominio de la herramienta.
+        """
         req_id = request_id or f"req-{uuid4().hex[:10]}"
         act_id = action_id or f"act-{uuid4().hex[:8]}"
+        g_id = goal_id or (self.active_goal.goal_id if self.active_goal else "")
         ok = bool(result.get("ok"))
         data = result.get("data") if isinstance(result.get("data"), dict) else (result.get("result") if isinstance(result.get("result"), dict) else {})
         summary = str(result.get("summary") or result.get("reply") or "")
@@ -304,25 +404,49 @@ class ExecutiveOperationalState:
 
         ev = ActionEvidence(
             request_id=str(data.get("request_id") or req_id),
+            goal_id=str(data.get("goal_id") or g_id),
             action_id=str(data.get("action_id") or act_id),
             tool_name=tool_name,
             ok=ok,
+            expected_result=expected_result or f"{tool_name}:verified",
+            revision=data.get("revision") or data.get("revision_id"),
             error=err,
             summary=summary,
             data=data,
             duration_ms=duration_ms,
         )
 
+        # Rechazo de pertinencia (P0.1): jamás marcar verificado ni contaminar entidades
+        if result.get("state") == "rejected_impertinent":
+            ev.ok = False
+            ev.verified = False
+            ev.stage = ActionStage.RECEIVED
+            ev.verification_method = "tool_pertinence_guard"
+            ev.observed_result = "rejected_impertinent"
+            ev.confidence = 0.0
+            self.record_decision("pertinence_reject", f"{tool_name}: {err or summary}", request_id=ev.request_id, goal_id=ev.goal_id)
+            self.recent_evidences.append(ev)
+            if len(self.recent_evidences) > 40:
+                self.recent_evidences = self.recent_evidences[-40:]
+            return ev
+
         # --- ARCHIVE TOOLS ---
         if tool_name in {"archive.search", "archive.list_notes"}:
             self._recent_domain = "archive"
             raw_items = data.get("results") if isinstance(data.get("results"), list) else (data.get("notes") if isinstance(data.get("notes"), list) else [])
-            verified_list = [self.register_verified_note(it) for it in raw_items if isinstance(it, dict) and (it.get("note_id") or it.get("rel_path"))]
+            verified_list = [
+                self.register_verified_note(it, provenance=EntityProvenance.RETRIEVED.value)
+                for it in raw_items
+                if isinstance(it, dict) and (it.get("note_id") or it.get("rel_path"))
+            ]
             self.last_search_query = str(args.get("query") or data.get("query") or "")
             self.last_search_results = verified_list
             ev.entity_kind = "note"
             ev.verified = ok
             ev.stage = ActionStage.VERIFIED if ok else ActionStage.EXECUTED
+            ev.verification_method = "archive_index_query"
+            ev.observed_result = f"count={len(verified_list)}"
+            ev.confidence = 1.0 if ok else 0.0
             if verified_list:
                 self._set_last_entity(verified_list[0])
                 ev.entity_id = verified_list[0]["note_id"]
@@ -343,15 +467,19 @@ class ExecutiveOperationalState:
         elif tool_name == "archive.read_note":
             self._recent_domain = "archive"
             ev.entity_kind = "note"
+            ev.verification_method = "archive_disk_read"
             if ok and (data.get("note_id") or data.get("rel_path")):
-                rec = self.register_verified_note(data)
+                rec = self.register_verified_note(data, provenance=EntityProvenance.RETRIEVED.value)
                 self._set_last_entity(rec)
                 ev.entity_id = rec["note_id"]
                 ev.title = rec["title"]
                 ev.rel_path = rec["rel_path"]
                 ev.verified = True
+                ev.observed_result = "note_read"
+                ev.confidence = 1.0
                 ev.stage = ActionStage.VERIFIED
             else:
+                ev.observed_result = err or "read_failed"
                 ev.stage = ActionStage.EXECUTED
 
         elif tool_name == "archive.open_note":
@@ -368,6 +496,9 @@ class ExecutiveOperationalState:
             ev.verified = confirmed
             ev.visible = visible
             ev.queued = queued
+            ev.verification_method = "obsidian_ack" if confirmed else ("obsidian_queue" if queued else "obsidian_unconfirmed")
+            ev.observed_result = "opened_visible" if (confirmed and visible) else ("opened_confirmed" if confirmed else ("queued" if queued else (err or "not_confirmed")))
+            ev.confidence = 1.0 if (confirmed and visible) else (0.9 if confirmed else (0.4 if queued else 0.0))
             if confirmed and visible:
                 ev.stage = ActionStage.VISIBLE
             elif confirmed:
@@ -378,7 +509,7 @@ class ExecutiveOperationalState:
                 ev.stage = ActionStage.EXECUTED
 
             if ev.rel_path and data.get("exists", True) is not False and data.get("status") != "not_found":
-                rec = self.register_verified_note(data)
+                rec = self.register_verified_note(data, provenance=EntityProvenance.VERIFIED.value if confirmed else EntityProvenance.RETRIEVED.value)
                 self._set_last_entity(rec)
             if confirmed:
                 self.active_document = {
@@ -388,15 +519,19 @@ class ExecutiveOperationalState:
                     "active_file": ev.active_file or ev.rel_path,
                     "active_leaf": ev.active_leaf,
                     "visible": visible,
+                    "provenance": EntityProvenance.VERIFIED.value,
                     "verified_at": ev.timestamp,
                 }
                 self.pending_choice = None
                 self.last_failed_action = None
             else:
-                # Si devolvió alternativas reales (p. ej. documento no encontrado o ruta ambigua), guardarlas
                 alts = data.get("related") or data.get("options") or []
                 if isinstance(alts, list) and alts:
-                    verified_alts = [self.register_verified_note(a) for a in alts if isinstance(a, dict) and (a.get("note_id") or a.get("rel_path"))]
+                    verified_alts = [
+                        self.register_verified_note(a, provenance=EntityProvenance.RETRIEVED.value)
+                        for a in alts
+                        if isinstance(a, dict) and (a.get("note_id") or a.get("rel_path"))
+                    ]
                     if verified_alts:
                         self.last_search_results = verified_alts
                         self.pending_choice = {
@@ -416,6 +551,9 @@ class ExecutiveOperationalState:
             ev.title = str(data.get("title") or "")
             ev.verified = bool(ok)
             ev.visible = bool(data.get("visible"))
+            ev.verification_method = "obsidian_workspace_state"
+            ev.observed_result = ev.active_file or "no_active_note"
+            ev.confidence = 1.0 if ok else 0.0
             ev.stage = ActionStage.VERIFIED if ok else ActionStage.EXECUTED
             if ok and ev.active_file:
                 self.active_document = {
@@ -425,6 +563,7 @@ class ExecutiveOperationalState:
                     "active_file": ev.active_file,
                     "active_leaf": str(data.get("active_leaf") or ""),
                     "visible": ev.visible,
+                    "provenance": EntityProvenance.VERIFIED.value,
                     "verified_at": ev.timestamp,
                 }
 
@@ -440,6 +579,9 @@ class ExecutiveOperationalState:
             ev.verified = confirmed
             ev.visible = confirmed and data.get("scene", {}).get("visible", True) is not False
             ev.queued = queued
+            ev.verification_method = "obsidian_ophanim_ack"
+            ev.observed_result = "node_focused_visible" if ev.visible else ("node_focused" if confirmed else ("queued" if queued else "unconfirmed"))
+            ev.confidence = 1.0 if ev.visible else (0.85 if confirmed else 0.3)
             if ev.visible:
                 ev.stage = ActionStage.VISIBLE
             elif confirmed:
@@ -458,7 +600,10 @@ class ExecutiveOperationalState:
                     "visible": ev.visible,
                 })
                 if data.get("node_id") and data.get("rel_path"):
-                    rec = self.register_verified_note({"note_id": data["node_id"], "rel_path": data["rel_path"], "title": ev.title})
+                    rec = self.register_verified_note(
+                        {"note_id": data["node_id"], "rel_path": data["rel_path"], "title": ev.title},
+                        provenance=EntityProvenance.VERIFIED.value if confirmed else EntityProvenance.RETRIEVED.value,
+                    )
                     self._set_last_entity(rec)
 
         elif tool_name == "archive.open_view":
@@ -467,27 +612,205 @@ class ExecutiveOperationalState:
             ev.entity_id = str(data.get("view_id") or args.get("view_id") or "ophanim")
             confirmed = bool(data.get("confirmed"))
             queued = bool(data.get("queued_for_reconnect"))
-            ev.verified = confirmed
-            ev.visible = confirmed and data.get("scene", {}).get("visible", True) is not False
+            req_ctx = args.get("context") if isinstance(args.get("context"), dict) else {}
+            req_filter = req_ctx.get("filter") if isinstance(req_ctx.get("filter"), dict) else (args.get("filter") if isinstance(args.get("filter"), dict) else None)
+            applied_filter = data.get("filter") or (data.get("scene") or {}).get("timeline_filter") if isinstance(data.get("scene"), dict) else data.get("filter")
+            filter_ok = True
+            if req_filter and ev.entity_id == "timeline":
+                filter_ok = bool(data.get("filter_applied") or (isinstance(applied_filter, dict) and any(applied_filter.get(k) for k in ("project_id", "note_id", "domain", "entity_type"))))
+                ev.data["filter_verified"] = filter_ok
+            ev.verified = bool(confirmed and filter_ok)
+            ev.visible = bool(confirmed and data.get("scene", {}).get("visible", True) is not False)
             ev.queued = queued
-            ev.stage = ActionStage.VISIBLE if ev.visible else (ActionStage.VERIFIED if confirmed else (ActionStage.SENT if queued else ActionStage.EXECUTED))
+            ev.verification_method = "obsidian_view_ack"
+            ev.observed_result = (
+                "global_timeline_unfiltered"
+                if (confirmed and not filter_ok)
+                else ("view_visible" if ev.visible else ("view_confirmed" if confirmed else ("queued" if queued else "unconfirmed")))
+            )
+            ev.confidence = 1.0 if (ev.verified and ev.visible) else (0.45 if (confirmed and not filter_ok) else 0.3)
+            ev.stage = ActionStage.VISIBLE if (ev.verified and ev.visible) else (ActionStage.VERIFIED if ev.verified else (ActionStage.SENT if queued else ActionStage.EXECUTED))
             self.ophanim_state.update({
                 "mode": ev.entity_id,
                 "connected": bool(data.get("obsidian_connected", self.ophanim_state.get("connected"))),
                 "visible": ev.visible,
+                "timeline_filter": applied_filter if ev.entity_id == "timeline" else self.ophanim_state.get("timeline_filter"),
             })
 
-        elif tool_name == "archive.create_note":
+        elif tool_name == "archive.get_timeline":
+            self._recent_domain = "archive"
+            ev.entity_kind = "timeline"
+            req_filter = {k: args.get(k) for k in ("project_id", "note_id", "domain", "entity_type", "date_from", "date_to", "status") if args.get(k)}
+            applied_filter = data.get("filter") if isinstance(data.get("filter"), dict) else {}
+            filter_matched = all(str(applied_filter.get(k) or "") == str(v) for k, v in req_filter.items()) if req_filter else True
+            events = data.get("events") if isinstance(data.get("events"), list) else []
+            ev.entity_id = str(applied_filter.get("project_id") or applied_filter.get("domain") or "global")
+            ev.verified = bool(ok and filter_matched)
+            ev.verification_method = "archive_timeline_query"
+            ev.observed_result = f"events={len(events)};filtered={bool(req_filter and filter_matched)}" if filter_matched else "unfiltered_timeline"
+            ev.confidence = 1.0 if ev.verified else 0.3
+            ev.stage = ActionStage.VERIFIED if ev.verified else ActionStage.EXECUTED
+            ev.data["filter_verified"] = bool(req_filter and filter_matched)
+            self.ophanim_state["timeline_filter"] = applied_filter or None
+
+        elif tool_name == "archive.create_research_line":
+            self._recent_domain = "archive"
+            ev.entity_kind = "project"
+            pid = str(data.get("project_id") or data.get("note_id") or "")
+            rel = str(data.get("rel_path") or data.get("overview_path") or "")
+            disk_ok = data.get("file_exists_on_disk", True) is not False
+            idx_ok = data.get("indexed", True) is not False
+            ev.entity_id = pid
+            ev.title = str(data.get("title") or args.get("title") or "")
+            ev.rel_path = rel
+            ev.verified = bool(ok and (pid or rel) and disk_ok and idx_ok)
+            ev.verification_method = "disk_and_index_check"
+            ev.observed_result = "research_line_created" if ev.verified else (err or "creation_unverified")
+            ev.confidence = 1.0 if ev.verified else 0.0
+            ev.stage = ActionStage.VERIFIED if ev.verified else ActionStage.EXECUTED
+            if ev.verified:
+                rec = self.register_verified_note(
+                    {
+                        "kind": "project",
+                        "note_id": pid,
+                        "rel_path": rel,
+                        "title": ev.title,
+                        "domain": data.get("domain") or args.get("domain") or "",
+                        "secondary_domains": data.get("secondary_domains") or [],
+                        "status": "active",
+                    },
+                    provenance=EntityProvenance.CREATED.value,
+                )
+                self.active_project = dict(rec)
+                self._set_last_entity(rec)
+                self._register_artifact("project", pid or rel, ev.title, rel, {"domain": rec["domain"]})
+
+        elif tool_name in {"archive.create_note", "archive.update_note"}:
             self._recent_domain = "archive"
             ev.entity_kind = "note"
-            if ok and data.get("note_id"):
-                rec = self.register_verified_note(data)
+            prov = EntityProvenance.CREATED.value if tool_name == "archive.create_note" else EntityProvenance.MODIFIED.value
+            ev.verification_method = "disk_and_index_check"
+            if ok and (data.get("note_id") or data.get("rel_path")):
+                rec = self.register_verified_note(data, provenance=prov)
                 self._set_last_entity(rec)
                 ev.entity_id = rec["note_id"]
                 ev.title = rec["title"]
                 ev.rel_path = rec["rel_path"]
+                ev.verified = bool(data.get("file_exists_on_disk", True) is not False)
+                ev.observed_result = f"note_{prov}"
+                ev.confidence = 1.0 if ev.verified else 0.5
+                ev.stage = ActionStage.VERIFIED if ev.verified else ActionStage.EXECUTED
+                self._register_artifact("note", rec["note_id"] or rec["rel_path"], rec["title"], rec["rel_path"], {"domain": rec["domain"]})
+            else:
+                ev.observed_result = err or "write_failed"
+                ev.stage = ActionStage.EXECUTED
+
+        # --- SCIENTIFIC / SIMULATION / 3D / CALCULUS TOOLS ---
+        elif tool_name.startswith(("simulation.", "sci3d.", "scene.", "math_studio.", "calculus.", "cad.")) or tool_name == "runtime.execute_scientific_model":
+            self._recent_domain = "lab"
+            ev.entity_kind = "simulation"
+            ev.entity_id = str(data.get("scene_id") or data.get("simulation_id") or data.get("id") or "")
+            ev.title = str(data.get("title") or data.get("name") or args.get("prompt") or "")
+            ev.revision = data.get("revision") or data.get("revision_id")
+            confs = result.get("frontend_confirmations") if isinstance(result.get("frontend_confirmations"), list) else []
+            frontend_confirmed = bool(confs) and all(bool(c.get("ok")) for c in confs)
+            rendered = bool(data.get("rendered") or data.get("confirmed") or data.get("visible") or frontend_confirmed)
+            pure_compute = tool_name in {
+                "calculus.analyze_function", "calculus.compute_derivative", "calculus.evaluate",
+                "calculus.integrate", "calculus.limits", "simulation.metrics",
+            }
+            if ok and rendered:
+                ev.verified = True
+                ev.visible = True
+                ev.stage = ActionStage.VISIBLE
+                ev.verification_method = "frontend_render_ack"
+                ev.observed_result = "simulation_rendered"
+                ev.confidence = 1.0
+                self.sync_simulation(
+                    ev.entity_id or tool_name,
+                    revision=ev.revision,
+                    title=ev.title,
+                    params=data.get("parameters") if isinstance(data.get("parameters"), dict) else None,
+                    rendered=True,
+                    visible=True,
+                    discipline=str(data.get("discipline") or ""),
+                    spec=data.get("spec") if isinstance(data.get("spec"), dict) else None,
+                    kind=str(data.get("kind") or data.get("scene_type") or ""),
+                )
+                self._register_artifact("simulation", ev.entity_id or tool_name, ev.title, "", {"revision": ev.revision, "visible": True})
+            elif ok and pure_compute:
+                ev.verified = True
+                ev.visible = False
+                ev.stage = ActionStage.VERIFIED
+                ev.verification_method = "symbolic_numeric_computation"
+                ev.observed_result = "computed_numeric"
+                ev.confidence = 0.95
+                self.last_scientific_data = {"tool": tool_name, "title": ev.title, "data": data, "verified_at": ev.timestamp}
+            elif ok:
+                # Calculado en backend SIN confirmación visual todavía: NO marcar visible ni verificado visualmente
+                ev.verified = False
+                ev.visible = False
+                ev.stage = ActionStage.EXECUTED
+                ev.verification_method = "computed_without_render_ack"
+                ev.observed_result = "computed_not_rendered"
+                ev.confidence = 0.55
+                self.sync_simulation(
+                    ev.entity_id or tool_name,
+                    revision=ev.revision,
+                    title=ev.title,
+                    params=data.get("parameters") if isinstance(data.get("parameters"), dict) else None,
+                    rendered=False,
+                    visible=False,
+                    discipline=str(data.get("discipline") or ""),
+                    spec=data.get("spec") if isinstance(data.get("spec"), dict) else None,
+                    kind=str(data.get("kind") or data.get("scene_type") or ""),
+                )
+            else:
+                ev.verified = False
+                ev.visible = False
+                ev.stage = ActionStage.EXECUTED
+                ev.verification_method = "simulation_failed"
+                ev.observed_result = err or "simulation_error"
+                ev.confidence = 0.0
+                self.last_failed_action = {"tool_name": tool_name, "args": dict(args), "error": err or summary, "data": data}
+
+        # --- ASTRONOMY TOOLS (Sección 11) ---
+        elif tool_name.startswith("astro."):
+            self._recent_domain = "astronomy"
+            ev.entity_kind = "astronomy"
+            target = str(data.get("target") or data.get("resolved_name") or args.get("target") or args.get("object_name") or "")
+            req_mission = str(args.get("mission") or args.get("collection") or data.get("requested_mission") or "").strip().lower()
+            actual_mission = str(data.get("mission") or data.get("collection") or "").strip().lower()
+            substituted = bool(data.get("substituted"))
+            products = data.get("observations") if isinstance(data.get("observations"), list) else (data.get("products") if isinstance(data.get("products"), list) else [])
+            mission_mismatch = bool(req_mission and actual_mission and req_mission not in actual_mission and actual_mission not in req_mission)
+            ev.entity_id = target or tool_name
+            ev.title = target
+            ev.verification_method = "astronomy_catalog_query"
+            if ok and not substituted and not mission_mismatch:
                 ev.verified = True
                 ev.stage = ActionStage.VERIFIED
+                ev.observed_result = f"mission={actual_mission or 'any'};products={len(products)}"
+                ev.confidence = 0.95
+                self.last_scientific_data = {
+                    "kind": "astronomy",
+                    "tool": tool_name,
+                    "target": target,
+                    "mission": actual_mission,
+                    "requested_mission": req_mission,
+                    "products_count": len(products),
+                    "substituted": False,
+                    "verified_at": ev.timestamp,
+                }
+            else:
+                ev.verified = False
+                ev.stage = ActionStage.EXECUTED
+                ev.observed_result = (
+                    f"mission_mismatch:{req_mission}->{actual_mission}"
+                    if (substituted or mission_mismatch)
+                    else (err or "astro_query_failed")
+                )
+                ev.confidence = 0.2 if (substituted or mission_mismatch) else 0.0
 
         # --- WINDOWS OS SYSTEM AGENT TOOLS ---
         elif tool_name == "os.launch_app":
@@ -499,6 +822,9 @@ class ExecutiveOperationalState:
             win_ver = bool(data.get("window_verified"))
             ev.verified = bool(ok and (win_ver or data.get("verified")))
             ev.visible = bool(data.get("visible", win_ver))
+            ev.verification_method = "win32_hwnd_verification"
+            ev.observed_result = f"hwnd={ev.hwnd};visible={ev.visible}" if ev.verified else (err or "launch_unverified")
+            ev.confidence = 1.0 if (ev.verified and ev.visible) else (0.85 if ev.verified else 0.0)
             ev.stage = ActionStage.VISIBLE if ev.visible else (ActionStage.VERIFIED if ev.verified else ActionStage.EXECUTED)
             if ok:
                 self.active_app = str(data.get("app") or ev.process)
@@ -512,6 +838,7 @@ class ExecutiveOperationalState:
                     "title": ev.title,
                     "bounds": data.get("bounds"),
                     "state": "normal",
+                    "provenance": EntityProvenance.VERIFIED.value if ev.verified else EntityProvenance.RETRIEVED.value,
                     "verified_at": ev.timestamp,
                 }
                 self.active_window = win_rec
@@ -529,6 +856,9 @@ class ExecutiveOperationalState:
             ev.window_state = str(data.get("window_state") or data.get("action") or "")
             ev.verified = bool(ok and data.get("verified", ok))
             ev.visible = bool(ev.verified and ev.window_state != "minimized")
+            ev.verification_method = "win32_hwnd_bounds"
+            ev.observed_result = f"state={ev.window_state or 'normal'};hwnd={ev.hwnd}" if ev.verified else (err or "window_unverified")
+            ev.confidence = 1.0 if ev.verified else 0.0
             ev.stage = ActionStage.VISIBLE if ev.visible else (ActionStage.VERIFIED if ev.verified else ActionStage.EXECUTED)
             if ok and (ev.hwnd or ev.title):
                 win_rec = {
@@ -540,6 +870,7 @@ class ExecutiveOperationalState:
                     "title": ev.title,
                     "bounds": data.get("actual_bounds") or data.get("bounds"),
                     "state": ev.window_state or "normal",
+                    "provenance": EntityProvenance.VERIFIED.value,
                     "verified_at": ev.timestamp,
                 }
                 self.active_window = win_rec
@@ -550,8 +881,15 @@ class ExecutiveOperationalState:
             self._recent_domain = "windows"
             ev.entity_kind = "file"
             raw_files = data.get("files") if isinstance(data.get("files"), list) else []
-            vfiles = [self.register_verified_file(f) for f in raw_files if isinstance(f, dict) and f.get("path")]
+            vfiles = [
+                self.register_verified_file(f, provenance=EntityProvenance.RETRIEVED.value)
+                for f in raw_files
+                if isinstance(f, dict) and f.get("path")
+            ]
             ev.verified = ok
+            ev.verification_method = "filesystem_search"
+            ev.observed_result = f"files={len(vfiles)}"
+            ev.confidence = 1.0 if ok else 0.0
             ev.stage = ActionStage.VERIFIED if ok else ActionStage.EXECUTED
             if vfiles:
                 self._set_last_entity(vfiles[0])
@@ -564,26 +902,92 @@ class ExecutiveOperationalState:
             ev.path = str(data.get("opened") or args.get("path") or "")
             ev.verified = bool(ok and data.get("verified", ok))
             ev.visible = bool(data.get("visible", ev.verified))
+            ev.verification_method = "win32_document_open"
+            ev.observed_result = ev.path or (err or "open_failed")
+            ev.confidence = 1.0 if ev.verified else 0.0
             ev.stage = ActionStage.VISIBLE if ev.visible else (ActionStage.VERIFIED if ev.verified else ActionStage.EXECUTED)
             if ok and ev.path:
-                self.register_verified_file({"path": ev.path, "name": ev.path.replace("\\", "/").rsplit("/", 1)[-1]})
+                self.register_verified_file(
+                    {"path": ev.path, "name": ev.path.replace("\\", "/").rsplit("/", 1)[-1]},
+                    provenance=EntityProvenance.VERIFIED.value,
+                )
 
         else:
-            ev.verified = ok
-            ev.stage = ActionStage.VERIFIED if ok else ActionStage.EXECUTED
+            # SIN promoción ciega de ok=True a verified=True (Sección 1.5 y 4)
+            explicit_ver = data.get("verified") if "verified" in data else result.get("verified")
+            if ok and explicit_ver is True:
+                ev.verified = True
+                ev.stage = ActionStage.VERIFIED
+                ev.verification_method = "tool_explicit_verified"
+                ev.observed_result = "verified"
+                ev.confidence = 0.9
+            else:
+                ev.verified = False
+                ev.stage = ActionStage.EXECUTED if ok else ActionStage.RECEIVED
+                ev.verification_method = "unverified_generic_ok" if ok else "tool_failed"
+                ev.observed_result = "executed_unverified" if ok else (err or "failed")
+                ev.confidence = 0.5 if ok else 0.0
 
         self.recent_evidences.append(ev)
         if len(self.recent_evidences) > 40:
             self.recent_evidences = self.recent_evidences[-40:]
         return ev
 
-    def sync_simulation(self, scene_id: str, revision: Any = None, title: str = "") -> None:
+    def set_pending_simulation(self, spec: dict[str, Any]) -> None:
+        """Guarda una especificación científica propuesta/pendiente para poder ejecutarla («córrelo, quiero verlo»)."""
         self._recent_domain = "lab"
-        self.active_simulation = {"scene_id": scene_id, "revision": revision, "title": title, "verified_at": _utc_now()}
+        self.pending_simulation_spec = {**dict(spec), "recorded_at": _utc_now()}
 
-    def mark_interrupted(self, reason: str = "voice_barge_in") -> None:
-        """Detener audio no destruye el objetivo ni las candidatas ya obtenidas (Sección 9)."""
-        if self.active_goal and self.active_goal.status in {ExecutiveGoalState.PLANNED, ExecutiveGoalState.EXECUTING, ExecutiveGoalState.QUEUED}:
+    def sync_simulation(
+        self,
+        scene_id: str,
+        revision: Any = None,
+        title: str = "",
+        *,
+        params: dict[str, Any] | None = None,
+        rendered: bool = False,
+        visible: bool | None = None,
+        discipline: str = "",
+        spec: dict[str, Any] | None = None,
+        kind: str = "",
+    ) -> None:
+        self._recent_domain = "lab"
+        vis = rendered if visible is None else bool(visible)
+        self.active_simulation = {
+            "scene_id": scene_id,
+            "revision": revision,
+            "title": title,
+            "parameters": dict(params or {}),
+            "rendered": bool(rendered),
+            "visible": vis,
+            "discipline": discipline,
+            "kind": kind,
+            "spec": dict(spec) if isinstance(spec, dict) else None,
+            "verified_at": _utc_now(),
+        }
+        if rendered and vis:
+            self.pending_simulation_spec = None
+        elif spec:
+            self.pending_simulation_spec = {**dict(spec), "scene_id": scene_id, "title": title}
+
+    def mark_interrupted(self, reason: str = "voice_barge_in", *, topic: str = "") -> None:
+        """Detener audio no destruye el objetivo ni el contexto científico/documental previo (Sección 9 y 13)."""
+        self.interrupted_context = {
+            "reason": reason,
+            "topic": topic or (self.active_goal.objective if self.active_goal else ""),
+            "active_project": dict(self.active_project) if self.active_project else None,
+            "last_entity": dict(self.last_entity) if self.last_entity else None,
+            "active_simulation": dict(self.active_simulation) if self.active_simulation else None,
+            "pending_simulation_spec": dict(self.pending_simulation_spec) if self.pending_simulation_spec else None,
+            "recent_domain": self._recent_domain,
+            "timestamp": _utc_now(),
+        }
+        if self.active_goal and self.active_goal.status in {
+            ExecutiveGoalState.PLANNED,
+            ExecutiveGoalState.EXECUTING,
+            ExecutiveGoalState.QUEUED,
+            ExecutiveGoalState.WAITING_FOR_EVIDENCE,
+        }:
             self.active_goal.status = ExecutiveGoalState.INTERRUPTED
             self.active_goal.interruption_reason = reason
             self.active_goal.updated_at = _utc_now()
@@ -632,10 +1036,32 @@ class ExecutiveOperationalState:
                 f"Ventana Windows activa controlada: «{self.active_window.get('title')}» "
                 f"(proceso={self.active_window.get('process')}, estado={self.active_window.get('state')}, hwnd={self.active_window.get('hwnd')})"
             )
-        if self.ophanim_state.get("selected_id"):
+        if self.active_project:
+            lines.append(
+                f"Investigación/proyecto activo ({self.active_project.get('provenance', 'verified')}): "
+                f"«{self.active_project.get('title')}» (id={self.active_project.get('note_id')}, "
+                f"dominio={self.active_project.get('domain')}, ruta={self.active_project.get('rel_path')})"
+            )
+        if self.active_simulation:
+            lines.append(
+                f"Simulación activa en Laboratorio: «{self.active_simulation.get('title') or self.active_simulation.get('scene_id')}» "
+                f"(scene_id={self.active_simulation.get('scene_id')}, rev={self.active_simulation.get('revision')}, "
+                f"renderizada={self.active_simulation.get('rendered')}, visible={self.active_simulation.get('visible')})"
+            )
+        elif self.pending_simulation_spec:
+            lines.append(
+                f"Modelo científico preparado pendiente de ejecución/renderizado: «{self.pending_simulation_spec.get('title') or self.pending_simulation_spec.get('prompt', '')}»"
+            )
+        if self.last_scientific_data:
+            lines.append(
+                f"Últimos datos científicos verificados: {self.last_scientific_data.get('tool')} "
+                f"(objetivo={self.last_scientific_data.get('target') or self.last_scientific_data.get('title')})"
+            )
+        if self.ophanim_state.get("selected_id") or self.ophanim_state.get("timeline_filter"):
             lines.append(
                 f"Ophanim 3D: modo={self.ophanim_state.get('mode')}, nodo={self.ophanim_state.get('selected_id')} "
-                f"(«{self.ophanim_state.get('selected_title')}»), conectado={self.ophanim_state.get('connected')}"
+                f"(«{self.ophanim_state.get('selected_title')}»), filtro_timeline={self.ophanim_state.get('timeline_filter')}, "
+                f"conectado={self.ophanim_state.get('connected')}"
             )
         if not lines:
             return ""
@@ -647,6 +1073,7 @@ class ExecutiveOperationalState:
     def snapshot(self) -> dict[str, Any]:
         return {
             "active_goal": self.active_goal.to_dict() if self.active_goal else None,
+            "active_project": dict(self.active_project) if self.active_project else None,
             "last_entity": dict(self.last_entity) if self.last_entity else None,
             "last_search_query": self.last_search_query,
             "last_search_results_count": len(self.last_search_results),
@@ -655,6 +1082,11 @@ class ExecutiveOperationalState:
             "active_app": self.active_app,
             "ophanim_state": dict(self.ophanim_state),
             "active_simulation": dict(self.active_simulation) if self.active_simulation else None,
+            "pending_simulation_spec": dict(self.pending_simulation_spec) if self.pending_simulation_spec else None,
+            "last_scientific_data": dict(self.last_scientific_data) if self.last_scientific_data else None,
+            "artifacts_count": len(self.artifacts),
+            "decision_log_count": len(self.decision_log),
+            "interrupted_context": dict(self.interrupted_context) if self.interrupted_context else None,
             "pending_choice": dict(self.pending_choice) if self.pending_choice else None,
             "recent_domain": self._recent_domain,
             "recent_evidences_count": len(self.recent_evidences),
@@ -1409,7 +1841,7 @@ class ExecutiveCycleRunner:
 
 
 # ---------------------------------------------------------------------------
-# 5. Verificación General de Integridad de Afirmaciones Ejecutivas (Sección 5)
+# 5. Verificación General de Integridad de Afirmaciones Ejecutivas (Secciones 1.2, 1.5, 5 y 12)
 # ---------------------------------------------------------------------------
 
 _CLAIM_CATEGORIES: tuple[tuple[str, re.Pattern[str], set[str]], ...] = (
@@ -1417,7 +1849,7 @@ _CLAIM_CATEGORIES: tuple[tuple[str, re.Pattern[str], set[str]], ...] = (
         "open_note",
         re.compile(
             r"\b(?:he\s+abierto|abr[ií]|ya\s+(?:est[aá]\s+abiert[oa]|abr[ií])|qued[oó]\s+abiert[oa]|te\s+abr[ií])\s+"
-            r"(?:la\s+nota|el\s+archivo|el\s+documento|los\s+archivos|las\s+notas|«[^»]+»|[A-Za-z0-9_\-]+\.md)\b",
+            r"(?:la\s+nota|el\s+archivo|el\s+documento|los\s+archivos|las\s+notas|«[^»]+»|[A-Za-z0-9ÁÉÍÓÚáéíóúÑñ_\-]+\.md)\b",
             re.I,
         ),
         {"archive.open_note", "os.open_document"},
@@ -1435,15 +1867,15 @@ _CLAIM_CATEGORIES: tuple[tuple[str, re.Pattern[str], set[str]], ...] = (
     (
         "create_or_modify_file",
         re.compile(
-            r"\b(?:he\s+(?:creado|guardado|modificado|actualizado|eliminado|borrado|archivado|restaurado)|"
-            r"(?:cre[eé]|guard[eé]|modifiqu[eé]|elimin[eé]|borr[eé]))\s+"
-            r"(?:la\s+nota|el\s+archivo|el\s+documento|la\s+rama|el\s+espacio\s+de\s+trabajo)\b",
+            r"\b(?:he\s+(?:creado|guardado|modificado|actualizado|eliminado|borrado|archivado|restaurado|vinculado)|"
+            r"(?:cre[eé]|guard[eé]|modifiqu[eé]|elimin[eé]|borr[eé]|vincul[eé]))\s+"
+            r"(?:la\s+nota|el\s+archivo|el\s+documento|la\s+rama|la\s+investigaci[oó]n|la\s+l[ií]nea\s+de\s+investigaci[oó]n|el\s+proyecto|el\s+espacio\s+de\s+trabajo)\b",
             re.I,
         ),
         {
-            "archive.create_note", "archive.update_note", "archive.delete_note",
+            "archive.create_note", "archive.create_research_line", "archive.update_note", "archive.delete_note",
             "archive.create_domain", "archive.expand_branch", "archive.archive_branch",
-            "archive.restore_branch", "archive.delete_branch",
+            "archive.restore_branch", "archive.delete_branch", "archive.add_relation",
             "os.create_file", "os.save_workspace", "os.organize_folder",
         },
     ),
@@ -1454,7 +1886,7 @@ _CLAIM_CATEGORIES: tuple[tuple[str, re.Pattern[str], set[str]], ...] = (
             r"(?:en\s+(?:tu\s+|la\s+)?(?:b[oó]veda|obsidian|neural\s+archive)|(?:las?\s+)?(?:notas?|archivos?|documentos?)\s+(?:sobre|de|en))\b",
             re.I,
         ),
-        {"archive.search", "archive.list_notes", "archive.read_note", "os.search_files", "os.read_file"},
+        {"archive.search", "archive.list_notes", "archive.read_note", "archive.get_timeline", "os.search_files", "os.read_file"},
     ),
     (
         "focus_ophanim",
@@ -1464,20 +1896,184 @@ _CLAIM_CATEGORIES: tuple[tuple[str, re.Pattern[str], set[str]], ...] = (
         ),
         {"archive.focus_node", "archive.open_view"},
     ),
+    (
+        "filter_timeline",
+        re.compile(
+            r"\b(?:he\s+filtrado|filtr[eé]|ya\s+(?:est[aá]\s+)?filtrad[oa]|he\s+acotado|mostrando\s+(?:[uú]nicamente|exclusivamente|solo)\s+(?:la\s+evoluci[oó]n|la\s+l[ií]nea\s+de\s+tiempo))\s*"
+            r"(?:la\s+l[ií]nea\s+de\s+tiempo|la\s+cronolog[ií]a|el\s+timeline|del\s+proyecto|sobre\s+el\s+proyecto)?\b",
+            re.I,
+        ),
+        {"archive.get_timeline", "archive.open_view"},
+    ),
+    (
+        "configure_or_render_simulation",
+        re.compile(
+            r"\b(?:he\s+(?:configurado|generado|renderizado|graficado|cargado|construido|trazado|lanzado|abierto)|"
+            r"(?:configur[eé]|gener[eé]|renderic[eé]|grafiqu[eé]|cargu[eé]|constru[ií]|trac[eé])|"
+            r"ya\s+(?:tienes|est[aá]\s+(?:cargad[oa]|renderizad[oa]|visible|abiert[oa])))\s+"
+            r"(?:la\s+simulaci[oó]n|la\s+superficie(?:\s+param[eé]trica)?|el\s+modelo(?:\s+3d)?|la\s+curva|el\s+nudo|la\s+gr[aá]fica|la\s+visualizaci[oó]n|el\s+espectro|la\s+se[nñ]al|en\s+el\s+laboratorio)\b",
+            re.I,
+        ),
+        {
+            "simulation.create", "simulation.update", "simulation.configure",
+            "sci3d.build", "scene.build", "scene.update", "scene.add_particle",
+            "runtime.execute_scientific_model", "math_studio.open", "math_studio.create",
+            "calculus.create_function", "calculus.plot", "cad.create", "lesson.motion",
+        },
+    ),
+    (
+        "astronomy_query",
+        re.compile(
+            r"\b(?:he\s+(?:localizado|ubicado|consultado|recuperado|verificado|descargado|obtenido)|"
+            r"(?:localic[eé]|consult[eé]|recuper[eé]|verifiqu[eé]|obtuve))\s+"
+            r"(?:(?:a\s+|el\s+objeto\s+|la\s+galaxia\s+)?(?:M\d{1,3}|NGC\s*\d+|IC\s*\d+|Messier\s*\d+)|"
+            r"(?:las?\s+)?(?:observaciones?|datos?|espectros?|im[aá]genes?|cat[aá]logos?)\s+(?:de|en|procedentes\s+de)\s+(?:spitzer|irsa|simbad|gaia|mast|vizier|jwst|hubble|spherex|2mass|allwise|aladin))\b",
+            re.I,
+        ),
+        {
+            "astro.resolve_target", "astro.query_irsa", "astro.query_simbad",
+            "astro.query_gaia", "astro.query_vizier", "astro.query_mast",
+            "astro.identify_at_position", "astro.extract_region_spectrum",
+            "astro.goto_target", "astro.get_viewport_state",
+        },
+    ),
+    (
+        "execute_code_or_export",
+        re.compile(
+            r"\b(?:he\s+(?:ejecutado|corrido|exportado)|(?:ejecut[eé]|corr[ií]|export[eé]))\s+"
+            r"(?:el\s+script|el\s+c[oó]digo|la\s+simulaci[oó]n\s+num[eé]rica|el\s+reporte|el\s+informe|el\s+csv|el\s+pdf)\b",
+            re.I,
+        ),
+        {"runtime.execute_scientific_model", "simulation.create", "scene.build", "os.create_file", "archive.export_report"},
+    ),
 )
 
 _EXECUTIVE_PROMISE_RE = re.compile(
     r"\b(?:"
-    r"voy\s+a\s+(?:abrir|buscar|consultar|revisar|crear|guardar|modificar|eliminar|minimizar|maximizar|restaurar|enfocar|mostrar|ejecutar|lanzar|iniciar)\b|"
-    r"proceder[eé]\s+a\s+(?:abrir|buscar|consultar|crear|guardar|minimizar|enfocar|ejecutar|lanzar)\b|"
-    r"te\s+(?:abro|abrir[eé]|busco|buscar[eé]|muestro|mostrar[eé])\s+(?:la\s+nota|el\s+archivo|el\s+documento|obsidian|el\s+bloc)\b|"
-    r"en\s+un\s+momento\s+(?:te\s+)?(?:abro|abrimos|busco)\b|"
-    r"perm[ií]t[ae]me\s+(?:abrir|buscar|consultar|verificar|revisar|ejecutar)\b"
+    r"voy\s+a\s+(?:abrir|buscar|consultar|revisar|crear|guardar|modificar|eliminar|minimizar|maximizar|restaurar|enfocar|mostrar|ejecutar|lanzar|iniciar|generar|configurar|filtrar|localizar|renderizar|graficar|simular|trazar|construir|cargar|preparar|exportar|actualizar|conectar|vincular|organizar)\b|"
+    r"proceder[eé]\s+a\s+(?:abrir|buscar|consultar|crear|guardar|minimizar|enfocar|ejecutar|lanzar|generar|configurar|filtrar|localizar|renderizar|simular)\b|"
+    r"te\s+(?:abro|abrir[eé]|busco|buscar[eé]|muestro|mostrar[eé]|genero|generar[eé]|configuro|configurar[eé]|filtro|filtrar[eé]|cargo|cargar[eé]|preparo|preparar[eé])\s+"
+    r"(?:la\s+nota|el\s+archivo|el\s+documento|obsidian|el\s+bloc|la\s+simulaci[oó]n|la\s+superficie|la\s+l[ií]nea\s+de\s+tiempo|el\s+laboratorio|el\s+modelo)\b|"
+    r"en\s+un\s+momento\s+(?:te\s+)?(?:abro|abrimos|busco|genero|cargo|muestro|filtro)\b|"
+    r"perm[ií]t[ae]me\s+(?:abrir|buscar|consultar|verificar|revisar|ejecutar|generar|filtrar|configurar)\b"
     r")",
     re.I,
 )
 
-_MENTIONED_MD_FILE_RE = re.compile(r"\b([A-Za-z0-9ÁÉÍÓÚáéíóúÑñ_\-]{3,80}\.md)\b")
+# Extracción robusta de archivos .md con espacios, tildes, Unicode y rutas (Sección 1.2)
+_MD_QUOTED_RE = re.compile(r"""(?:«([^»\n]{1,220}\.md)»|`([^`\n]{1,220}\.md)`|"([^"\n]{1,220}\.md)"|'([^'\n]{1,220}\.md)')""", re.I)
+_MD_PATH_RE = re.compile(
+    r"(?:^|[\s(\[:=])((?:[A-Za-z0-9ÁÉÍÓÚáéíóúÜüÑñ_\-]+[/\\])+[^<>:\"|?*\n.,;!?()\[\]]{1,180}\.md)(?=$|[\s)\],.;:!?])",
+    re.I,
+)
+_MD_SIMPLE_RE = re.compile(r"(?<![A-Za-z0-9ÁÉÍÓÚáéíóúÜüÑñ_\-/\\])([A-Za-z0-9ÁÉÍÓÚáéíóúÜüÑñ_\-]{2,80}\.md)\b", re.I)
+# Mantenido por compatibilidad con imports externos; usar _extract_mentioned_md_files en código nuevo.
+_MENTIONED_MD_FILE_RE = _MD_SIMPLE_RE
+
+_ASTRO_MISSION_CLAIM_RE = re.compile(
+    r"\b(?:observaciones?|datos?|im[aá]genes?|espectros?|cat[aá]logos?)\s+(?:de|del|procedentes\s+de|tomad[oa]s\s+por)\s+"
+    r"(spitzer|jwst|james\s+webb|hubble|spherex|2mass|allwise|chandra|herschel|gaia)\b",
+    re.I,
+)
+
+
+def _norm_md_ref(raw: str) -> str:
+    s = unicodedata.normalize("NFC", str(raw or "").strip().strip("«»`\"'"))
+    s = s.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lower()
+
+
+def _extract_mentioned_md_files(text: str) -> list[str]:
+    """Extrae menciones de archivos `.md` respetando espacios, acentos, Unicode y rutas relativas."""
+    src = str(text or "")
+    if ".md" not in src.lower():
+        return []
+    found: list[str] = []
+    covered_spans: list[tuple[int, int]] = []
+
+    def _overlaps(start: int, end: int) -> bool:
+        return any(s <= start and end <= e for s, e in covered_spans)
+
+    for m in _MD_QUOTED_RE.finditer(src):
+        val = next((g for g in m.groups() if g), "").strip()
+        if val:
+            found.append(val)
+            covered_spans.append(m.span())
+
+    for m in _MD_PATH_RE.finditer(src):
+        if _overlaps(*m.span(1)):
+            continue
+        val = m.group(1).strip()
+        if val:
+            found.append(val)
+            covered_spans.append(m.span(1))
+
+    for m in _MD_SIMPLE_RE.finditer(src):
+        if _overlaps(*m.span(1)):
+            continue
+        val = m.group(1).strip()
+        if val:
+            found.append(val)
+            covered_spans.append(m.span(1))
+
+    # Deduplicar preservando orden
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for item in found:
+        k = _norm_md_ref(item)
+        if k not in seen:
+            seen.add(k)
+            uniq.append(item)
+    return uniq
+
+
+def _is_md_in_verified_set(candidate: str, verified_set: set[str]) -> bool:
+    norm = _norm_md_ref(candidate)
+    if not norm:
+        return True
+    base = norm.rsplit("/", 1)[-1]
+    if norm in verified_set or base in verified_set:
+        return True
+    # Coincidencia de sufijo limpio sobre nombres con espacios o rutas (p. ej. "uavs.md" dentro de "... de uavs.md")
+    for v in verified_set:
+        if not v.endswith(".md"):
+            continue
+        if v == norm or v == base:
+            return True
+        if v.endswith("/" + norm) or v.endswith(" " + norm) or v.endswith("_" + norm) or v.endswith("-" + norm):
+            return True
+        if base != norm and (v.endswith("/" + base) or v == base):
+            return True
+    return False
+
+
+def _exists_in_archive_index(candidate: str, archive_engine: Any) -> bool:
+    if archive_engine is None:
+        return False
+    try:
+        idx = getattr(archive_engine, "indexer", None)
+        if idx is None:
+            return False
+        norm = _norm_md_ref(candidate)
+        base = norm.rsplit("/", 1)[-1]
+        notes_map = getattr(idx, "notes", None) or getattr(idx, "_notes", None)
+        if isinstance(notes_map, dict):
+            for n in notes_map.values():
+                rel = _norm_md_ref(getattr(n, "rel_path", "") if not isinstance(n, dict) else n.get("rel_path", ""))
+                if not rel:
+                    continue
+                if rel == norm or rel.endswith("/" + base) or rel.endswith(" " + base):
+                    return True
+        if hasattr(idx, "list_notes"):
+            for n in idx.list_notes(limit=500):
+                rel = _norm_md_ref(n.get("rel_path", "") if isinstance(n, dict) else getattr(n, "rel_path", ""))
+                if rel and (rel == norm or rel.endswith("/" + base) or rel.endswith(" " + base)):
+                    return True
+    except Exception:
+        return False
+    return False
 
 
 def verify_executive_claims(
@@ -1486,24 +2082,42 @@ def verify_executive_claims(
     state: ExecutiveOperationalState | None = None,
     *,
     user_text: str = "",
+    archive_engine: Any = None,
 ) -> dict[str, Any]:
-    """Verifica estructuralmente que la respuesta no afirme acciones ni documentos sin evidencia real (Sección 5).
+    """Verifica estructuralmente que la respuesta no afirme acciones ni documentos sin evidencia real (Secciones 1.2, 1.5, 5 y 12).
 
     Reglas:
     - El éxito de una herramienta diferente NO valida otra acción solicitada/afirmada.
+    - Un simple `ok=True` sin verificación específica NO valida visibilidad, filtrado ni correspondencia científica.
     - Una acción `queued` o `sent` NO puede afirmarse como `abierta` / `visible` / `completada`.
-    - Un archivo `.md` mencionado como existente/abierto que NO figura en entidades verificadas
-      de la sesión ni en resultados del turno es marcado como posible alucinación documental.
+    - Una cronología global sin filtro NO valida haber filtrado la línea de tiempo por proyecto.
+    - Una consulta astronómica sustituida (p. ej. SPHEREx en lugar de Spitzer) NO valida observaciones de Spitzer.
+    - Una simulación calculada sin confirmación visual NO valida que ya esté visible en pantalla.
+    - Archivos `.md` con espacios/Unicode se resuelven contra rutas canónicas, sufijos verificados y el índice de bóveda.
     """
     txt = str(response_text or "").strip()
     violations: list[dict[str, Any]] = []
     records = list(executed_tool_records or [])
 
-    # Construir mapa de herramientas realmente verificadas en este turno
     verified_tools: set[str] = set()
     queued_tools: set[str] = set()
     executed_any: set[str] = set()
     turn_verified_files: set[str] = set()
+    verified_filtered_timeline = False
+    unfiltered_timeline_opened = False
+    verified_sim_rendered = False
+    computed_sim_only = False
+    verified_astro_missions: set[str] = set()
+    substituted_astro_missions: list[str] = []
+
+    def _add_verified_path(raw_val: Any) -> None:
+        v = str(raw_val or "").strip()
+        if not v:
+            return
+        nv = _norm_md_ref(v)
+        turn_verified_files.add(nv)
+        if "/" in nv:
+            turn_verified_files.add(nv.rsplit("/", 1)[-1])
 
     for rec in records:
         tname = str(rec.get("tool") or rec.get("tool_name") or "")
@@ -1513,97 +2127,227 @@ def verify_executive_claims(
         data = rec.get("data") if isinstance(rec.get("data"), dict) else {}
         is_ok = bool(rec.get("ok"))
         is_queued = bool(data.get("queued_for_reconnect") or data.get("queued"))
-        # Para acciones con confirmación visual/documental, exigir `confirmed` / `window_verified`
+        confs = rec.get("frontend_confirmations") if isinstance(rec.get("frontend_confirmations"), list) else []
+        fe_ok = bool(confs) and all(bool(c.get("ok")) for c in confs)
+
         if tname in {"archive.open_note", "archive.focus_node", "archive.open_view"}:
             is_ver = is_ok and bool(data.get("confirmed", False))
+            if tname == "archive.open_view" and str(data.get("view_id") or "") == "timeline":
+                flt = data.get("filter") or (data.get("scene") or {}).get("timeline_filter") if isinstance(data.get("scene"), dict) else data.get("filter")
+                if is_ver and (data.get("filter_applied") or (isinstance(flt, dict) and any(flt.get(k) for k in ("project_id", "note_id", "domain", "entity_type")))):
+                    verified_filtered_timeline = True
+                elif is_ver:
+                    unfiltered_timeline_opened = True
+        elif tname == "archive.get_timeline":
+            flt = data.get("filter") if isinstance(data.get("filter"), dict) else {}
+            is_ver = is_ok
+            if is_ok and any(flt.get(k) for k in ("project_id", "note_id", "domain", "entity_type")):
+                verified_filtered_timeline = True
+            elif is_ok:
+                unfiltered_timeline_opened = True
+        elif tname in {"archive.create_note", "archive.create_research_line", "archive.update_note"}:
+            is_ver = is_ok and bool(data.get("note_id") or data.get("project_id") or data.get("rel_path") or data.get("overview_path"))
         elif tname in {"os.launch_app", "os.control_window", "os.arrange_side_by_side"}:
             is_ver = is_ok and bool(data.get("window_verified", data.get("verified", True)))
+        elif tname.startswith(("simulation.", "sci3d.", "scene.", "math_studio.", "calculus.", "cad.")) or tname == "runtime.execute_scientific_model":
+            rendered = bool(data.get("rendered") or data.get("confirmed") or data.get("visible") or fe_ok)
+            is_ver = is_ok and rendered
+            if is_ver:
+                verified_sim_rendered = True
+            elif is_ok:
+                computed_sim_only = True
+        elif tname.startswith("astro."):
+            substituted = bool(data.get("substituted"))
+            mission = str(data.get("mission") or data.get("collection") or "").strip().lower()
+            is_ver = is_ok and not substituted
+            if is_ver and mission:
+                verified_astro_missions.add(mission)
+            if substituted:
+                substituted_astro_missions.append(mission or "unknown")
         else:
-            is_ver = is_ok
+            is_ver = is_ok and bool(data.get("verified", tname in {"archive.search", "archive.list_notes", "archive.read_note", "archive.get_active_note", "os.search_files", "os.open_document", "os.read_file", "os.create_file"}))
+
         if is_ver:
             verified_tools.add(tname)
         elif is_queued:
             queued_tools.add(tname)
 
-        for key in ("rel_path", "active_file", "path", "name"):
-            v = str(data.get(key) or "").strip()
-            if v:
-                turn_verified_files.add(v.lower())
-                turn_verified_files.add(v.replace("\\", "/").rsplit("/", 1)[-1].lower())
-        for lst_key in ("results", "notes", "files", "related", "options"):
+        for key in ("rel_path", "overview_path", "active_file", "path", "file_path", "note_path", "target_path", "name", "title"):
+            _add_verified_path(data.get(key))
+        for lst_key in ("results", "notes", "files", "related", "options", "created_files", "files_created", "artifacts"):
             lst = data.get(lst_key)
             if isinstance(lst, list):
                 for item in lst:
-                    if isinstance(item, dict):
+                    if isinstance(item, str):
+                        _add_verified_path(item)
+                    elif isinstance(item, dict):
                         for k in ("rel_path", "path", "name", "title"):
-                            vv = str(item.get(k) or "").strip()
-                            if vv:
-                                turn_verified_files.add(vv.lower())
-                                turn_verified_files.add(vv.replace("\\", "/").rsplit("/", 1)[-1].lower())
+                            _add_verified_path(item.get(k))
 
     # 1. Comprobar afirmaciones ejecutivas por categoría vs herramientas verificadas EXACTAS
     for cat, pat, allowed_tools in _CLAIM_CATEGORIES:
-        if pat.search(txt):
-            if not (verified_tools & allowed_tools):
-                if queued_tools & allowed_tools:
+        if not pat.search(txt):
+            continue
+        if cat == "filter_timeline":
+            if not verified_filtered_timeline:
+                if unfiltered_timeline_opened:
                     violations.append({
-                        "kind": "queued_claimed_as_completed",
+                        "kind": "unfiltered_claimed_as_filtered",
                         "category": cat,
-                        "detail": "La acción quedó en cola sin confirmación visible todavía.",
+                        "detail": "La línea de tiempo abierta es global y no está filtrada sobre el proyecto solicitado.",
                     })
                 else:
                     violations.append({
                         "kind": "unverified_executive_claim",
                         "category": cat,
-                        "detail": f"Afirmación de '{cat}' sin evidencia verificada de herramientas compatibles ({sorted(allowed_tools)}).",
+                        "detail": "Se afirmó haber filtrado la línea de tiempo sin evidencia verificada de filtro aplicado.",
                     })
+            continue
+
+        if cat == "configure_or_render_simulation":
+            if not (verified_tools & allowed_tools) and not verified_sim_rendered:
+                if computed_sim_only:
+                    violations.append({
+                        "kind": "computed_claimed_as_visible",
+                        "category": cat,
+                        "detail": "El cálculo existe pero no hubo confirmación visual/renderizado en el laboratorio.",
+                    })
+                else:
+                    violations.append({
+                        "kind": "unverified_executive_claim",
+                        "category": cat,
+                        "detail": f"Afirmación de '{cat}' sin ejecución ni confirmación real de simulación.",
+                    })
+            continue
+
+        if cat == "astronomy_query":
+            if not (verified_tools & allowed_tools):
+                violations.append({
+                    "kind": "unverified_executive_claim",
+                    "category": cat,
+                    "detail": "Afirmación de localización o consulta de observaciones astronómicas sin evidencia astro.* verificada.",
+                })
+                continue
+            # Verificar correspondencia de misión/instrumento (p. ej. Spitzer vs SPHEREx)
+            for mm in _ASTRO_MISSION_CLAIM_RE.finditer(txt):
+                claimed_m = mm.group(1).strip().lower()
+                if verified_astro_missions and not any(claimed_m in vm or vm in claimed_m for vm in verified_astro_missions):
+                    violations.append({
+                        "kind": "mission_substitution_violation",
+                        "category": cat,
+                        "detail": f"Se afirmaron datos de '{claimed_m}' pero las evidencias verificadas corresponden a {sorted(verified_astro_missions)}.",
+                    })
+            if substituted_astro_missions:
+                violations.append({
+                    "kind": "mission_substitution_violation",
+                    "category": cat,
+                    "detail": f"La consulta astronómica usó una sustitución no autorizada ({substituted_astro_missions}).",
+                })
+            continue
+
+        if not (verified_tools & allowed_tools):
+            if queued_tools & allowed_tools:
+                violations.append({
+                    "kind": "queued_claimed_as_completed",
+                    "category": cat,
+                    "detail": "La acción quedó en cola sin confirmación visible todavía.",
+                })
+            else:
+                violations.append({
+                    "kind": "unverified_executive_claim",
+                    "category": cat,
+                    "detail": f"Afirmación de '{cat}' sin evidencia verificada de herramientas compatibles ({sorted(allowed_tools)}).",
+                })
 
     # 2. Comprobar promesas vacías cuando no se ejecutó ninguna herramienta en el turno
-    if not executed_any and len(txt) < 650 and _EXECUTIVE_PROMISE_RE.search(txt):
-        violations.append({
-            "kind": "empty_executive_promise",
-            "category": "promise_only",
-            "detail": "Respuesta limitada a prometer una acción sin ejecutar herramientas.",
-        })
+    if not executed_any and len(txt) < 700 and _EXECUTIVE_PROMISE_RE.search(txt):
+        # No bloquear explicaciones largas con desarrollo matemático real si no hay promesa ejecutiva pura
+        has_real_math_dev = bool(re.search(r"(?:\\frac|\\int|\\sum|=\s*[^=\n]{4,}\n)", txt))
+        if not has_real_math_dev:
+            violations.append({
+                "kind": "empty_executive_promise",
+                "category": "promise_only",
+                "detail": "Respuesta limitada a prometer una acción sin ejecutar herramientas.",
+            })
 
-    # 3. Comprobar archivos .md mencionados como existentes/abiertos sin respaldo en índice/evidencias
+    # 3. Comprobar archivos .md mencionados (con soporte completo para espacios, acentos, Unicode y rutas — Sección 1.2)
     state_known_files: set[str] = set()
     if state is not None:
         for k, v in state.verified_entities.items():
-            state_known_files.add(k.lower())
+            state_known_files.add(_norm_md_ref(k))
             if isinstance(v, dict):
                 for fk in ("rel_path", "path", "title"):
                     fv = str(v.get(fk) or "").strip()
                     if fv:
-                        state_known_files.add(fv.lower())
-                        state_known_files.add(fv.replace("\\", "/").rsplit("/", 1)[-1].lower())
-    user_mentioned_md = {m.group(1).lower() for m in _MENTIONED_MD_FILE_RE.finditer(user_text or "")}
-    for m in _MENTIONED_MD_FILE_RE.finditer(txt):
-        fname = m.group(1)
-        fl = fname.lower()
-        # Si el usuario no mencionó ese archivo y tampoco existe en evidencias ni estado verificado -> posible invención
-        if fl not in turn_verified_files and fl not in state_known_files and fl not in user_mentioned_md:
-            violations.append({
-                "kind": "unverified_document_invention",
-                "category": "document_integrity",
-                "filename": fname,
-                "detail": f"Se mencionó el archivo '{fname}' sin evidencia en la bóveda ni en herramientas ejecutadas.",
-            })
+                        nfv = _norm_md_ref(fv)
+                        state_known_files.add(nfv)
+                        if "/" in nfv:
+                            state_known_files.add(nfv.rsplit("/", 1)[-1])
+        for art in state.artifacts:
+            ap = str(art.get("path") or "").strip()
+            if ap:
+                nap = _norm_md_ref(ap)
+                state_known_files.add(nap)
+                if "/" in nap:
+                    state_known_files.add(nap.rsplit("/", 1)[-1])
+
+    user_mentioned_md = {_norm_md_ref(x) for x in _extract_mentioned_md_files(user_text or "")}
+    all_verified_md = turn_verified_files | state_known_files | user_mentioned_md
+
+    for fname in _extract_mentioned_md_files(txt):
+        if _is_md_in_verified_set(fname, all_verified_md):
+            continue
+        if _exists_in_archive_index(fname, archive_engine):
+            continue
+        violations.append({
+            "kind": "unverified_document_invention",
+            "category": "document_integrity",
+            "filename": fname,
+            "detail": f"Se mencionó el archivo '{fname}' sin evidencia en la bóveda ni en herramientas ejecutadas.",
+        })
 
     if not violations:
-        return {"ok": True, "violations": [], "corrected_text": txt, "needs_recovery": False}
+        return {"ok": True, "violations": [], "corrected_text": txt, "needs_recovery": False, "recovery_hint": ""}
+
+    # Determinar sugerencia de recuperación operativa antes de disculpa genérica
+    v_kinds = {v["kind"] for v in violations}
+    v_cats = {v["category"] for v in violations}
+    recovery_hint = ""
+    if "filter_timeline" in v_cats:
+        recovery_hint = "execute_filtered_timeline"
+    elif "configure_or_render_simulation" in v_cats:
+        recovery_hint = "execute_and_render_simulation"
+    elif "astronomy_query" in v_cats:
+        recovery_hint = "execute_astronomy_query"
+    elif "empty_executive_promise" in v_kinds:
+        recovery_hint = "execute_promised_action"
 
     # Construir texto honesto basado exclusivamente en las evidencias reales del turno
     real_summaries = [str(r.get("summary") or "").strip() for r in records if str(r.get("summary") or "").strip()]
-    if real_summaries:
+    if "unfiltered_claimed_as_filtered" in v_kinds:
+        corrected = (
+            "La línea de tiempo abierta en Ophanim corresponde actualmente a toda la bóveda y todavía no tiene "
+            "aplicado el filtro exclusivo sobre ese proyecto."
+        )
+    elif "computed_claimed_as_visible" in v_kinds:
+        corrected = (
+            "Calculé el modelo numérico, pero todavía no se confirmó su renderizado visible en el laboratorio. "
+            "Puedo volver a cargarlo en pantalla o revisar el estado del visor."
+        )
+    elif "mission_substitution_violation" in v_kinds:
+        corrected = (
+            "No puedo confirmar observaciones directas de esa misión porque la consulta no devolvió productos "
+            "verificados de ese instrumento; no sustituiré los resultados por otro catálogo sin tu autorización."
+        )
+    elif real_summaries:
         corrected = " ".join(dict.fromkeys(real_summaries))
-    elif any(v["kind"] == "unverified_document_invention" for v in violations):
+    elif "unverified_document_invention" in v_kinds:
         corrected = (
             "No puedo confirmar la existencia ni la apertura de ese documento porque no aparece verificado "
             "en Neural Archive ni se ejecutó una apertura confirmada en este turno. "
             "Si quieres, busco las notas reales disponibles en tu bóveda."
         )
-    elif any(v["kind"] == "queued_claimed_as_completed" for v in violations):
+    elif "queued_claimed_as_completed" in v_kinds:
         corrected = (
             "La solicitud fue enviada y quedó en cola, pero todavía no se recibió confirmación visible de ejecución."
         )
@@ -1617,5 +2361,6 @@ def verify_executive_claims(
         "ok": False,
         "violations": violations,
         "corrected_text": corrected,
-        "needs_recovery": not bool(executed_any),
+        "needs_recovery": not bool(executed_any) or bool(recovery_hint),
+        "recovery_hint": recovery_hint,
     }
