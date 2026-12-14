@@ -49,7 +49,11 @@ class SeraphDesktopAndRuntimeTests(unittest.TestCase):
             self.assertAlmostEqual(sw / area[2], 0.35, delta=0.02)
 
         mgr = WorkspaceLayoutManager(state_dir=self.state_dir, seraph_ratio=0.35)
-        with mock.patch("app.desktop.workspace._find_obsidian_executable", return_value=None), mock.patch("os.startfile", side_effect=OSError("no obsidian"), create=True):
+        with (
+            mock.patch("app.desktop.workspace._find_obsidian_executable", return_value=None),
+            mock.patch.object(mgr, "find_target_windows", return_value={"seraph": [], "obsidian": []}),
+            mock.patch("os.startfile", side_effect=OSError("no obsidian"), create=True),
+        ):
             res_obs = mgr.ensure_obsidian_open(vault_name="Inexistente", wait_window_s=0.5)
             self.assertFalse(res_obs["ok"])
             self.assertTrue(bool(res_obs.get("error")))

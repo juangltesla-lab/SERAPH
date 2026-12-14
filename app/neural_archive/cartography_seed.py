@@ -656,7 +656,7 @@ CARTOGRAPHY_NOTES: list[dict[str, Any]] = [
         "id": "project-astral-sentinels-spherex",
         "rel_path": "06_Projects/NASA Space Apps 2026 - Astral Sentinels/Overview.md",
         "title": "NASA Space Apps 2026 — Astral Sentinels (Planet & SPHEREx)",
-        "type": "research-project",
+        "type": "project",
         "domain": "astronomy",
         "secondary_domains": ["ai", "computing", "physics", "research", "projects"],
         "subregion": "Astronomía computacional y SPHEREx",

@@ -1090,8 +1090,25 @@ class NeuralArchiveEngine:
     def get_dashboard_summary(self) -> dict[str, Any]:
         """Devuelve indicadores 100 % vinculados a documentos reales de la bóveda (cero cifras inventadas)."""
         projects = self.list_projects()
-        research_active = [p for p in projects if p["entity_type"] == "research-project"]
-        tech_projects = [p for p in projects if p["entity_type"] == "project"]
+        inactive_states = {"completed", "suspended", "discarded", "closed"}
+        research_active = [
+            p for p in projects
+            if p["entity_type"] == "research-project"
+            and str(p.get("project_state") or p.get("status") or "").lower() not in inactive_states
+        ]
+        tech_projects = [
+            p for p in projects
+            if p["entity_type"] == "project"
+            and str(p.get("project_state") or p.get("status") or "").lower() not in inactive_states
+        ]
+        historical_completed = [
+            p for p in projects
+            if str(p.get("project_state") or p.get("status") or "").lower() == "completed"
+        ]
+        suspended_projects = [
+            p for p in projects
+            if str(p.get("project_state") or p.get("status") or "").lower() == "suspended"
+        ]
         pending_milestones = [
             {
                 "note_id": m["note_id"],
@@ -1158,6 +1175,8 @@ class NeuralArchiveEngine:
             "workspace_context": self.events.get_workspace_context(),
             "active_research": research_active,
             "active_projects": tech_projects,
+            "historical_completed": historical_completed,
+            "suspended_projects": suspended_projects,
             "priority_tasks": tasks,
             "pending_milestones": pending_milestones[:15],
             "contradictions": contradictions,
