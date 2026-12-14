@@ -88,8 +88,8 @@ def _infer_family(name: str) -> str:
         "astro": "astronomy",
         "web": "web",
         "interface": "interface",
-        "animation": "interface",
-        "appearance": "interface",
+        "animation": "appearance",
+        "appearance": "appearance",
         "audio": "interface",
         "conversation": "workspace",
         "card": "workspace",
@@ -315,11 +315,16 @@ class ToolRegistry:
                     q,
                 ):
                     fams.add("sci3d")
+        # P0: separar personalización estética (`appearance`) de navegación (`interface`);
+        # una mención incidental como «captura de pantalla» JAMÁS debe exponer herramientas de personalización visual.
+        from .cognitive.tool_pertinence import is_explicit_appearance_request
+        if is_explicit_appearance_request(text):
+            fams.add("appearance")
         if re.search(
-            r"\b(ojo|fondo|apariencia|estetica|color|perfil|voz|volumen|silencia|"
-            r"fish|piper|google|modo\s+(?:entidad|pedagogico|laboratorio|memoria)|"
-            r"interfaz|pantalla|inicio|ajustes|camara|ecuacion|expresiv|parpadea|dinamismo|"
-            r"(?:tus|los)\s+anillos|anillos\s+(?:orbitales|de\s+seraph|a\s+|de\s+color)|\d+\s+anillos)\b",
+            r"\b(voz|volumen|silencia|fish|piper|google|"
+            r"modo\s+(?:entidad|pedagogico|laboratorio|memoria)|"
+            r"pantalla\s+completa|(?:abre|ve\s+a|cambia\s+a|muestrame)\s+(?:la\s+|el\s+|los\s+)?(?:interfaz|inicio|ajustes|tarjetas|memoria|laboratorio)|"
+            r"amplia\w*\s+(?:esa|la)\s+ecuacion)\b",
             q,
         ):
             fams.add("interface")
@@ -462,6 +467,41 @@ class ToolRegistry:
                 "summary": f"La acción '{resolved}' elimina datos permanentemente. Confirmá explícitamente para proceder.",
                 "ui_events": [],
             }
+
+        # Guardián de Pertinencia de Herramientas (P0 · Sección 4):
+        # Valida TODA invocación (fast, LLM, rondas posteriores, recuperaciones y reintentos) contra intención y objetivo activo.
+        user_txt_ctx = str((ctx or {}).get("user_text") or "")
+        if user_txt_ctx and not (ctx or {}).get("skip_pertinence_guard", False):
+            from .cognitive.tool_pertinence import tool_pertinence_guard
+            verdict = tool_pertinence_guard.evaluate(
+                resolved,
+                args or {},
+                user_text=user_txt_ctx,
+                active_goal=(ctx or {}).get("active_goal"),
+                executive_state=(ctx or {}).get("executive_state"),
+                source=str((ctx or {}).get("call_source") or "tool_registry"),
+            )
+            if not verdict.allowed:
+                record(
+                    str((ctx or {}).get("turn") or "tool"),
+                    "tool_pertinence_rejected",
+                    0.0,
+                    "blocked",
+                    f"{resolved}:{verdict.reason}",
+                )
+                return {
+                    "ok": False,
+                    "state": "rejected_impertinent",
+                    "rejected_by_pertinence_guard": True,
+                    "tool": resolved,
+                    "family": spec.family,
+                    "permission": spec.permission,
+                    "execution_id": exec_id,
+                    "error": f"Acción '{resolved}' rechazada por el guardián de pertinencia ({verdict.reason}).",
+                    "summary": f"Omití '{resolved}' porque no fue solicitada ni corresponde al objetivo activo.",
+                    "pertinence": verdict.to_dict(),
+                    "ui_events": [],
+                }
 
         set_runtime_state(active_tool=resolved)
         t0 = time.perf_counter()
