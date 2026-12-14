@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .cartography_seed import CARTOGRAPHY_NOTES, EXTENDED_COMPETENCY_SPECS
 from .engine import NeuralArchiveEngine
 from .schema import dump_markdown_note, parse_markdown_note, today_iso
 
@@ -228,18 +229,30 @@ COMPETENCY_SPECS: list[dict[str, Any]] = [
 ]
 
 
-def normalize_and_seed_vault(engine: NeuralArchiveEngine) -> dict[str, Any]:
-    """Normaliza esquemas e hidrata el árbol completo de 10 etapas de Φ y competencias de forma idempotente."""
+def normalize_and_seed_vault(engine: NeuralArchiveEngine, *, include_cartography: bool = True) -> dict[str, Any]:
+    """Normaliza esquemas e hidrata el árbol completo de 10 etapas de Φ, competencias y cartografía interdisciplinaria."""
     created_files: list[str] = []
     updated_files: list[str] = []
 
-    # 1. Asegurar metadata `domain: research` en Overview de Campo Φ sin tocar el cuerpo
+    # 1. Asegurar metadata interdisciplinaria en Overview de Campo Φ sin tocar el cuerpo
     overview = engine.indexer.get_note("project-phi")
     if overview is not None:
         _, raw, rev = engine.vault_io.read_text(overview["rel_path"])
         meta, body = parse_markdown_note(raw)
+        ov_changed = False
         if not meta.get("domain"):
             meta["domain"] = "research"
+            ov_changed = True
+        if not meta.get("secondary_domains"):
+            meta["secondary_domains"] = ["physics", "mathematics"]
+            ov_changed = True
+        if not meta.get("project_state"):
+            meta["project_state"] = "active-research"
+            ov_changed = True
+        if not meta.get("hypothesis_state"):
+            meta["hypothesis_state"] = "needs-reformulation"
+            ov_changed = True
+        if ov_changed:
             meta["updated"] = today_iso()
             engine.vault_io.write_text_atomic(
                 overview["rel_path"],
@@ -415,7 +428,8 @@ def normalize_and_seed_vault(engine: NeuralArchiveEngine) -> dict[str, Any]:
             created_files.append(ctr_rel)
 
     # 4. Sembrar árboles reales de competencias con dependencias verificables (sin marcar dominio falso)
-    for cspec in COMPETENCY_SPECS:
+    all_comp_specs = list(COMPETENCY_SPECS) + (list(EXTENDED_COMPETENCY_SPECS) if include_cartography else [])
+    for cspec in all_comp_specs:
         cid = cspec["id"]
         rel_c = f"07_Academic/Competency Trees/{cspec['title']}.md"
         if engine.indexer.get_note(cid) is not None:
@@ -423,13 +437,28 @@ def normalize_and_seed_vault(engine: NeuralArchiveEngine) -> dict[str, Any]:
         _, full_c = engine.vault_io.resolve_safe_path(rel_c)
         if full_c.exists():
             continue
-        c_meta = {
+        l_state = str(cspec.get("learning_state") or "pending-study")
+        extra_rels = [
+            {
+                "target": r["target"],
+                "relation": r.get("relation", "related_to"),
+                "justification": r.get("justification", ""),
+                "provenance": "cartography-seed",
+                "ai_proposed": False,
+                "verified": True,
+                "created": today_iso(),
+            }
+            for r in (cspec.get("relations") or [])
+        ]
+        c_meta: dict[str, Any] = {
             "title": cspec["title"],
             "id": cid,
             "type": "competency",
             "domain": cspec["domain"],
+            "secondary_domains": list(cspec.get("secondary_domains") or []),
             "track": cspec["track"],
-            "status": "pending",
+            "status": l_state,
+            "learning_state": l_state,
             "epistemic_status": "established",
             "ai_generated": False,
             "validated": False,
@@ -453,7 +482,8 @@ def normalize_and_seed_vault(engine: NeuralArchiveEngine) -> dict[str, Any]:
                     "created": today_iso(),
                 }
                 for p in cspec["prerequisites"]
-            ],
+            ]
+            + extra_rels,
             "created": today_iso(),
             "updated": today_iso(),
         }
@@ -481,7 +511,8 @@ def normalize_and_seed_vault(engine: NeuralArchiveEngine) -> dict[str, Any]:
 
     # 5. Ficha canónica del proyecto SERAPH Neural Archive (solo si no existe aún)
     seraph_prj_rel = "06_Projects/SERAPH/Neural Archive/Overview.md"
-    if engine.indexer.get_note("project-seraph-neural-archive") is None:
+    existing_na = engine.indexer.get_note("project-seraph-neural-archive")
+    if existing_na is None:
         _, full_sp = engine.vault_io.resolve_safe_path(seraph_prj_rel)
         if not full_sp.exists():
             sp_meta = {
@@ -489,7 +520,9 @@ def normalize_and_seed_vault(engine: NeuralArchiveEngine) -> dict[str, Any]:
                 "id": "project-seraph-neural-archive",
                 "type": "project",
                 "domain": "projects",
+                "secondary_domains": ["ai", "computing"],
                 "status": "in-progress",
+                "project_state": "in-progress",
                 "epistemic_status": "established",
                 "ai_generated": False,
                 "validated": False,
@@ -518,6 +551,83 @@ def normalize_and_seed_vault(engine: NeuralArchiveEngine) -> dict[str, Any]:
                 operation="seed_project",
             )
             created_files.append(seraph_prj_rel)
+    else:
+        _, raw_na, rev_na = engine.vault_io.read_text(existing_na["rel_path"])
+        meta_na, body_na = parse_markdown_note(raw_na)
+        na_changed = False
+        if not meta_na.get("secondary_domains"):
+            meta_na["secondary_domains"] = ["ai", "computing"]
+            na_changed = True
+        if not meta_na.get("project_state"):
+            meta_na["project_state"] = "in-progress"
+            na_changed = True
+        if na_changed:
+            meta_na["updated"] = today_iso()
+            engine.vault_io.write_text_atomic(
+                existing_na["rel_path"],
+                dump_markdown_note(meta_na, body_na),
+                expected_revision=rev_na,
+                actor="seraph-bootstrap",
+                provenance="schema-normalization",
+                note_id="project-seraph-neural-archive",
+                operation="normalize_schema",
+            )
+            updated_files.append(existing_na["rel_path"])
+
+    # 6. Cartografía interdisciplinaria completa del usuario (Sección 23 — idempotente, cero invención)
+    if include_cartography:
+        for spec in CARTOGRAPHY_NOTES:
+            nid = spec["id"]
+            rel_p = spec["rel_path"]
+            if engine.indexer.get_note(nid) is not None:
+                continue
+            _, full_p = engine.vault_io.resolve_safe_path(rel_p)
+            if full_p.exists():
+                continue
+            rels_norm = [
+                {
+                    "target": r["target"],
+                    "relation": r.get("relation", "related_to"),
+                    "justification": r.get("justification", ""),
+                    "provenance": "cartography-seed",
+                    "ai_proposed": False,
+                    "verified": True,
+                    "created": today_iso(),
+                }
+                for r in (spec.get("relations") or [])
+            ]
+            c_meta = {
+                "title": spec["title"],
+                "id": nid,
+                "type": spec["type"],
+                "domain": spec["domain"],
+                "secondary_domains": list(spec.get("secondary_domains") or []),
+                "subregion": spec.get("subregion") or "",
+                "project": spec.get("project"),
+                "status": spec.get("status") or "pending-study",
+                "learning_state": spec.get("learning_state") or "",
+                "project_state": spec.get("project_state") or "",
+                "hypothesis_state": spec.get("hypothesis_state") or "",
+                "epistemic_status": spec.get("epistemic_status") or "unclassified",
+                "ai_generated": False,
+                "validated": False,
+                "evidence": [],
+                "provenance": "Cartografía científica y tecnológica autorizada por el usuario (Sección 23)",
+                "references": [],
+                "relations": rels_norm,
+                "created": today_iso(),
+                "updated": today_iso(),
+            }
+            engine.vault_io.write_text_atomic(
+                rel_p,
+                dump_markdown_note(c_meta, spec["body"]),
+                must_not_exist=True,
+                actor="seraph-bootstrap",
+                provenance="interdisciplinary-cartography",
+                note_id=nid,
+                operation="seed_cartography",
+            )
+            created_files.append(rel_p)
 
     sync_res = engine.sync_incremental(force_full=True)
     engine.research._sync_project_canvas("project-phi")
@@ -528,4 +638,5 @@ def normalize_and_seed_vault(engine: NeuralArchiveEngine) -> dict[str, Any]:
         "sync": sync_res,
         "phi_progress": engine.get_progress("project-phi"),
         "competencies": engine.get_competency_tree()["total_competencies"],
+        "broken_links": len(engine.indexer.find_broken_links()),
     }
