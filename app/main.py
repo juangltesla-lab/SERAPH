@@ -109,6 +109,8 @@ from .cognitive.cad_studio import (
     parse_cad_prompt,
     run_cad_worker,
 )
+from .neural_archive.api import router as archive_router
+from .neural_archive.engine import get_neural_archive_engine
 
 
 @asynccontextmanager
@@ -120,6 +122,10 @@ async def lifespan(app: FastAPI):
     app.state.gestures = GestureEngine(app.state.profile)
     app.state.sci3d_store = ScientificSceneSessionStore()
     app.state.cad_store = CadSessionStore()
+    try:
+        app.state.neural_archive = get_neural_archive_engine(start_watcher=True)
+    except Exception:
+        app.state.neural_archive = None
     app.state.events.start()
     async with httpx.AsyncClient(timeout=config.TIMEOUT, trust_env=False) as http:
         app.state.providers = Providers(http)
@@ -147,6 +153,11 @@ async def lifespan(app: FastAPI):
         finally:
             await app.state.events.stop()
             try:
+                if getattr(app.state, "neural_archive", None) is not None:
+                    app.state.neural_archive.stop_watcher()
+            except Exception:
+                pass
+            try:
                 from .cognitive.cad_studio import _cad_worker_pool
                 _cad_worker_pool.stop()
             except Exception:
@@ -161,6 +172,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="SERAPH", docs_url=None, redoc_url=None, lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
+app.include_router(archive_router)
 static = config.ROOT / "app/static"
 app.mount("/static", StaticFiles(directory=static), name="static")
 
@@ -175,12 +187,30 @@ def same_origin(headers):
 
 @app.middleware("http")
 async def local_browser(request: Request, call_next):
-    if request.method not in {"GET", "HEAD"} and not same_origin(request.headers):
+    origin = request.headers.get("origin")
+    is_archive_obsidian = (
+        request.url.path.startswith("/api/archive/")
+        and origin in {"app://obsidian.md", "capacitor://localhost"}
+    )
+    if is_archive_obsidian and request.method == "OPTIONS":
+        return Response(
+            status_code=204,
+            headers={
+                "Access-Control-Allow-Origin": origin,
+                "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Seraph-Archive-Token",
+                "Access-Control-Max-Age": "600",
+            },
+        )
+    if request.method not in {"GET", "HEAD"} and not same_origin(request.headers) and not is_archive_obsidian:
         return JSONResponse({"detail": "Origen no permitido."}, status_code=403)
     size = request.headers.get("content-length", "0")
     if not size.isdigit() or int(size) > 16_000_000:
         return JSONResponse({"detail": "Solicitud demasiado grande (límite 16 MB)."}, status_code=413)
     response = await call_next(request)
+    if is_archive_obsidian:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Vary"] = "Origin"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Cache-Control"] = "no-store"
@@ -3202,6 +3232,12 @@ async def hil_socket(socket: WebSocket):
         return
     from .hil.api import serve
     await serve(socket)
+
+
+@app.websocket("/ws/archive")
+async def archive_socket(socket: WebSocket):
+    from .neural_archive.api import serve_archive_ws
+    await serve_archive_ws(socket)
 
 
 @app.websocket("/ws")

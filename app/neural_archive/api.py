@@ -1,0 +1,412 @@
+"""API HTTP local y WebSocket bidireccional de SERAPH Neural Archive.
+
+Seguridad (Sección 12 y 15):
+- Accesible únicamente en loopback local (`127.0.0.1` / `::1`) y autenticada mediante
+  token local (`X-Seraph-Archive-Token` o `Authorization: Bearer ...` o `?token=...` en WS).
+- No expone secretos ni claves externas.
+- Devuelve códigos HTTP claros: 401/403 (seguridad/ruta), 404 (no encontrado),
+  409 (revisión obsoleta), 422 (esquema inválido), 428 (confirmación destructiva requerida).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+
+from .engine import NeuralArchiveEngine, get_neural_archive_engine
+from .vault_io import DestructiveConfirmationRequired, PathSecurityError, StaleNoteRevisionError
+
+router = APIRouter(tags=["neural-archive"])
+
+_CUSTOM_ENGINE: NeuralArchiveEngine | None = None
+
+
+def set_archive_router_engine(engine: NeuralArchiveEngine | None) -> None:
+    """Permite inyectar un motor aislado en pruebas unitarias/integración."""
+    global _CUSTOM_ENGINE
+    _CUSTOM_ENGINE = engine
+
+
+def _get_engine() -> NeuralArchiveEngine:
+    if _CUSTOM_ENGINE is not None:
+        return _CUSTOM_ENGINE
+    return get_neural_archive_engine(start_watcher=True)
+
+
+def _require_local_auth(request: Request, engine: NeuralArchiveEngine = Depends(_get_engine)) -> NeuralArchiveEngine:
+    host = (request.client.host if request.client else "") or ""
+    if host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        raise HTTPException(status_code=403, detail="Neural Archive API solo acepta conexiones locales (loopback).")
+    tok = request.headers.get("x-seraph-archive-token") or request.headers.get("authorization") or request.query_params.get("token")
+    if not engine.auth.verify(tok):
+        raise HTTPException(status_code=401, detail="Token local de Neural Archive ausente o inválido.")
+    return engine
+
+
+def _handle_archive_exc(exc: Exception) -> JSONResponse:
+    if isinstance(exc, StaleNoteRevisionError):
+        return JSONResponse(status_code=409, content=exc.to_dict())
+    if isinstance(exc, PathSecurityError):
+        return JSONResponse(status_code=403, content={"ok": False, "error": str(exc)})
+    if isinstance(exc, DestructiveConfirmationRequired):
+        return JSONResponse(status_code=428, content={"ok": False, "status": "confirmation_required", "error": str(exc)})
+    if isinstance(exc, FileNotFoundError):
+        return JSONResponse(status_code=404, content={"ok": False, "error": str(exc)})
+    if isinstance(exc, FileExistsError):
+        return JSONResponse(status_code=409, content={"ok": False, "error": str(exc)})
+    if isinstance(exc, ValueError):
+        return JSONResponse(status_code=422, content={"ok": False, "error": str(exc)})
+    return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)})
+
+
+@router.get("/api/archive/health")
+async def archive_health(engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "vault_name": engine.vault_root.name,
+        "vault_exists": engine.vault_root.is_dir(),
+        "obsidian_connected": engine.events.obsidian_connected,
+        "embeddings": engine.embeddings.status(),
+    }
+
+
+@router.get("/api/archive/dashboard")
+async def archive_dashboard(engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> dict[str, Any]:
+    return engine.get_dashboard_summary()
+
+
+@router.get("/api/archive/startup-brief")
+async def archive_startup_brief(engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> dict[str, Any]:
+    return engine.get_startup_brief()
+
+
+@router.get("/api/archive/graph")
+async def archive_graph(
+    domain: str | None = Query(default=None),
+    include_index_boiler: bool = Query(default=False),
+    max_nodes: int = Query(default=400, ge=10, le=1500),
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    return engine.indexer.get_graph_snapshot(
+        domain=domain,
+        include_templates=False,
+        include_index_boiler=include_index_boiler,
+        max_nodes=max_nodes,
+    )
+
+
+@router.get("/api/archive/timeline")
+async def archive_timeline(
+    limit: int = Query(default=80, ge=1, le=300),
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    return engine.get_timeline(limit=limit)
+
+
+@router.post("/api/archive/sync")
+async def archive_sync(
+    body: dict[str, Any] | None = None,
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    force = bool((body or {}).get("force_full", False))
+    res = engine.sync_incremental(force_full=force)
+    if res.get("added") or res.get("updated") or res.get("deleted") or force:
+        engine.events.publish("vault_changed", res)
+    return res
+
+
+@router.post("/api/archive/search")
+async def archive_search(
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    try:
+        return engine.search(
+            str(body.get("query") or ""),
+            filters=body.get("filters") if isinstance(body.get("filters"), dict) else None,
+            limit=int(body.get("limit") or 12),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.get("/api/archive/notes/{note_id:path}")
+async def archive_read_note(
+    note_id: str,
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    try:
+        return engine.read_note(note_id)
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/notes")
+async def archive_create_note(
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    try:
+        return engine.create_note(
+            body,
+            actor=str(body.get("actor") or "obsidian-user"),
+            idempotency_key=body.get("idempotency_key"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.patch("/api/archive/notes/{note_id:path}")
+async def archive_update_note(
+    note_id: str,
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    try:
+        changes = body.get("changes") if isinstance(body.get("changes"), dict) else body
+        return engine.update_note(
+            note_id,
+            changes,
+            expected_revision=body.get("expected_revision"),
+            actor=str(body.get("actor") or "obsidian-user"),
+            idempotency_key=body.get("idempotency_key"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/relations")
+async def archive_link_entities(
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    try:
+        return engine.link_entities(
+            str(body.get("source_id") or ""),
+            str(body.get("target_id") or ""),
+            str(body.get("relation") or "related_to"),
+            justification=str(body.get("justification") or ""),
+            ai_proposed=bool(body.get("ai_proposed", False)),
+            verified=body.get("verified"),
+            actor=str(body.get("actor") or "obsidian-user"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.get("/api/archive/projects")
+async def archive_list_projects(engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> dict[str, Any]:
+    return {"ok": True, "projects": engine.list_projects()}
+
+
+@router.get("/api/archive/projects/{project_id}")
+async def archive_get_project(project_id: str, engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    try:
+        return engine.get_project(project_id)
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.get("/api/archive/projects/{project_id}/tree")
+async def archive_get_project_tree(project_id: str, engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    try:
+        return engine.get_project_tree(project_id)
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/projects/{project_id}/milestones")
+async def archive_create_milestone(
+    project_id: str,
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    try:
+        return engine.create_milestone(
+            project_id,
+            body,
+            actor=str(body.get("actor") or "obsidian-user"),
+            idempotency_key=body.get("idempotency_key"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.patch("/api/archive/milestones/{milestone_id}")
+async def archive_update_milestone(
+    milestone_id: str,
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    try:
+        return engine.update_milestone(
+            milestone_id,
+            status=body.get("status"),
+            evidence=body.get("evidence"),
+            validated=body.get("validated"),
+            human_reviewed=bool(body.get("human_reviewed", True)),
+            weight=body.get("weight"),
+            note_append=str(body.get("note_append") or ""),
+            expected_revision=body.get("expected_revision"),
+            actor=str(body.get("actor") or "obsidian-user"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/projects/{project_id}/contradictions")
+async def archive_register_contradiction(
+    project_id: str,
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    try:
+        return engine.register_contradiction(project_id, body, actor=str(body.get("actor") or "obsidian-user"))
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.get("/api/archive/competencies")
+async def archive_competency_tree(
+    domain: str | None = Query(default=None),
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    return engine.get_competency_tree(domain=domain)
+
+
+@router.get("/api/archive/competencies/{concept_id}/dependencies")
+async def archive_learning_deps(
+    concept_id: str,
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    return engine.get_learning_dependencies(concept_id)
+
+
+@router.post("/api/archive/competencies/{competency_id}/evidence")
+async def archive_competency_evidence(
+    competency_id: str,
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    try:
+        return engine.competencies.record_competency_evidence(
+            competency_id,
+            evidence=str(body.get("evidence") or ""),
+            evaluation=str(body.get("evaluation") or ""),
+            validate_if_reviewed=bool(body.get("validate_if_reviewed", False)),
+            actor=str(body.get("actor") or "obsidian-user"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/sessions")
+async def archive_record_session(
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    try:
+        return engine.record_session(
+            body,
+            actor=str(body.get("actor") or "obsidian-user"),
+            confirmed=bool(body.get("confirmed", True)),
+            idempotency_key=body.get("idempotency_key"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.get("/api/archive/tasks")
+async def archive_pending_tasks(
+    project: str | None = Query(default=None),
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    return engine.get_pending_tasks(project=project)
+
+
+@router.post("/api/archive/open-view")
+async def archive_open_view(
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    return engine.open_view(
+        str(body.get("view_id") or "ophanim"),
+        body.get("context") if isinstance(body.get("context"), dict) else {},
+    )
+
+
+@router.post("/api/archive/obsidian-event")
+async def archive_obsidian_event(
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    """Recibe notificaciones reactivas del plugin Obsidian (create/modify/delete/rename) y reindexa al instante."""
+    ev_name = str(body.get("event") or "modify")
+    rel_path = str(body.get("rel_path") or "")
+    sync_res = engine.sync_incremental()
+    engine.events.publish("obsidian_vault_event", {"event": ev_name, "rel_path": rel_path, "sync": sync_res})
+    return {"ok": True, "event": ev_name, "rel_path": rel_path, "sync": sync_res}
+
+
+async def serve_archive_ws(websocket: WebSocket) -> None:
+    engine = _get_engine()
+    host = (websocket.client.host if websocket.client else "") or ""
+    tok = websocket.query_params.get("token") or websocket.headers.get("x-seraph-archive-token")
+    client_kind = (websocket.query_params.get("client") or "obsidian").lower()
+    if host not in {"127.0.0.1", "::1", "localhost", "testclient"} or not engine.auth.verify(tok):
+        await websocket.close(code=4401)
+        return
+
+    await websocket.accept()
+    loop = asyncio.get_running_loop()
+    is_obs = client_kind == "obsidian"
+    q = engine.events.subscribe(loop, is_obsidian=is_obs)
+    try:
+        await websocket.send_json(
+            {
+                "type": "hello",
+                "vault_name": engine.vault_root.name,
+                "obsidian_connected": engine.events.obsidian_connected,
+                "embeddings": engine.embeddings.status(),
+            }
+        )
+        if is_obs:
+            for pending in engine.events.drain_pending_commands():
+                await websocket.send_json(pending)
+
+        async def _sender() -> None:
+            while True:
+                msg = await q.get()
+                await websocket.send_json(msg)
+
+        async def _receiver() -> None:
+            while True:
+                raw = await websocket.receive_text()
+                try:
+                    data = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                mtype = str(data.get("type") or "")
+                if mtype == "ping":
+                    await websocket.send_json({"type": "pong"})
+                elif mtype == "vault_event":
+                    sync_res = engine.sync_incremental()
+                    engine.events.publish("obsidian_vault_event", {"event": data.get("event"), "rel_path": data.get("rel_path"), "sync": sync_res})
+
+        send_task = asyncio.create_task(_sender())
+        recv_task = asyncio.create_task(_receiver())
+        done, pending_tasks = await asyncio.wait({send_task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
+        for t in pending_tasks:
+            t.cancel()
+        for t in done:
+            try:
+                t.result()
+            except WebSocketDisconnect:
+                pass
+    except WebSocketDisconnect:
+        pass
+    finally:
+        engine.events.unsubscribe(loop, q, is_obsidian=is_obs)

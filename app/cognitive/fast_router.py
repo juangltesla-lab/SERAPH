@@ -20,6 +20,7 @@ from .. import config
 from .chronos import parse_chronos_command
 from .conference_mode import parse_conference_command
 from .settings_controller import parse_settings_fast_command
+from ..neural_archive.tools import parse_archive_fast_command
 from .math_scene_dsl import (
     compose_dsl_from_prompt,
     is_silent_only_request,
@@ -511,6 +512,11 @@ class FastCommandRouter:
             direction = (m_rot.group(1) or "derecha").lower()
             yaw, pitch = {"derecha": (0.45, 0.0), "izquierda": (-0.45, 0.0), "arriba": (0.0, -0.35), "abajo": (0.0, 0.35)}[direction]
             return {"action": "rotate_3d", "dYaw": yaw, "dPitch": pitch, "intent_class": "ACTION", "requires_ack": True, "reply": "Listo."}
+
+        # D1.5. Órdenes directas de SERAPH Neural Archive — Ophanim
+        archive_cmd = parse_archive_fast_command(text)
+        if archive_cmd is not None:
+            return archive_cmd
 
         # D2. Control de escena científica 3D dinámica, CAD generativo y salida holográfica (Secciones 3, 6, 10 y 11)
         if re.search(

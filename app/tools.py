@@ -99,6 +99,7 @@ def _infer_family(name: str) -> str:
         "settings": "settings",
         "camera": "perception",
         "gesture": "perception",
+        "archive": "archive",
     }
     return mapping.get(prefix, "general")
 
@@ -133,6 +134,7 @@ class ToolRegistry:
         from .cognitive.observatory_tools import register_observatory_tools
         from .cognitive.sci3d_tools import register_sci3d_tools
         from .cognitive.settings_controller import register_settings_tools
+        from .neural_archive.tools import register_neural_archive_tools
         register_calculus_tools(self, ToolSpec)
         register_chronos_tools(self, ToolSpec)
         register_math_studio_tools(self, ToolSpec)
@@ -140,6 +142,7 @@ class ToolRegistry:
         register_observatory_tools(self, ToolSpec)
         register_sci3d_tools(self, ToolSpec)
         register_settings_tools(self, ToolSpec)
+        register_neural_archive_tools(self, ToolSpec)
 
     def register(self, spec: ToolSpec):
         if spec.name.startswith("astro.kronox_"):
@@ -172,6 +175,18 @@ class ToolRegistry:
             q,
         ):
             fams.add("temporal")
+        if re.search(
+            r"\b(neural\s+archive|ophanim|obsidian|boveda|archivo\s+neural|"
+            r"campo\s+(?:phi|fi)|proyecto\s+(?:phi|fi)|"
+            r"arbol\s+(?:de\s+)?(?:investigacion|competencias|trabajo|phi|fi)|"
+            r"prerrequisitos?|competencias?|hitos?|contradiccion(?:es)?|"
+            r"registra(?:r)?\s+(?:esta\s+|la\s+)?(?:deduccion|sesion|contradiccion|nota|evidencia)|"
+            r"busca(?:r)?\s+(?:todas?\s+las?\s+)?notas?|notas?\s+relacionadas?|"
+            r"donde\s+nos\s+quedamos|sesion\s+de\s+estudio|tareas?\s+pendientes?|"
+            r"knowledge\s+graph|grafo\s+(?:de\s+conocimiento|cognitivo))\b",
+            q,
+        ):
+            fams.add("archive")
         if re.search(
             r"\b(simul\w*|abrir?\s+(?:el\s+)?laboratorio|en\s+el\s+laboratorio|orbita\w*|tres\s+cuerpos|3\s+cuerpos|n\s+cuerpos|"
             r"runge|kutta|rk4|three[\s-]*body|oscilador|pendulo|rlc|bode|lorenz|fourier|perturbacion(?:es)?\s+del\s+campo|"

@@ -1933,6 +1933,17 @@ class Session:
                 "muted": bool(cmd.get("muted", False)),
             }
 
+        elif action == "archive_tool":
+            from .neural_archive.tools import execute_archive_fast_command
+            arch_out = await asyncio.to_thread(execute_archive_fast_command, cmd)
+            reply = str(arch_out.get("reply") or "Operación completada en Neural Archive.")
+            ui_payload = {
+                "action": "archive_tool_result",
+                "tool_name": cmd.get("tool_name"),
+                "ok": bool(arch_out.get("ok")),
+                "result": arch_out.get("result") or {},
+            }
+
         elif action == "open_lab_module":
             ui_payload = {
                 "action": "open_lab_module",
