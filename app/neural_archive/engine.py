@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from .cognitive_authority import CognitiveAuthorityManager
 from .competencies import CompetencyTreeManager
 from .embeddings import EmbeddingManager
 from .indexer import ArchiveIndexer
@@ -129,6 +130,7 @@ class NeuralArchiveEngine:
         self.research = ResearchTreeManager(self.vault_io, self.indexer)
         self.competencies = CompetencyTreeManager(self.vault_io, self.indexer)
         self.sessions = SessionMemoryManager(self.vault_io, self.indexer)
+        self.authority = CognitiveAuthorityManager(self)
         self._watcher = VaultPollingWatcher(
             self.sync_incremental,
             self._on_external_vault_change,
@@ -166,6 +168,8 @@ class NeuralArchiveEngine:
             "project_state": n.get("project_state") or "",
             "hypothesis_state": n.get("hypothesis_state") or "",
             "epistemic_status": n["epistemic_status"],
+            "epistemic_outcome": n.get("epistemic_outcome") or "",
+            "archived": bool(n.get("archived", False)),
             "project": n["project"],
             "weight": n["weight"],
             "validated": n["validated"],
@@ -350,7 +354,7 @@ class NeuralArchiveEngine:
         for extra_k in (
             "weight", "dependencies", "prerequisites", "tags", "track", "learning_objectives",
             "stage", "stage_order", "secondary_domains", "subregion", "learning_state",
-            "project_state", "hypothesis_state",
+            "project_state", "hypothesis_state", "epistemic_outcome", "archived",
         ):
             if data.get(extra_k) is not None:
                 if extra_k == "secondary_domains":
@@ -405,7 +409,8 @@ class NeuralArchiveEngine:
         # Aplicar cambios estructurados de metadatos sin borrar propiedades previas
         meta_patch = changes.get("metadata") if isinstance(changes.get("metadata"), dict) else {}
         for k in (
-            "title", "status", "epistemic_status", "domain", "secondary_domains", "subregion",
+            "title", "status", "epistemic_status", "epistemic_outcome", "archived",
+            "domain", "secondary_domains", "subregion",
             "learning_state", "project_state", "hypothesis_state", "project", "provenance",
             "weight", "validated", "evidence", "references", "dependencies", "prerequisites",
             "tags", "relations", "ai_generated", "stage", "stage_order",

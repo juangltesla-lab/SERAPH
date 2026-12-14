@@ -128,6 +128,8 @@ class ArchiveIndexer:
                     project_state TEXT NOT NULL DEFAULT '',
                     hypothesis_state TEXT NOT NULL DEFAULT '',
                     epistemic_status TEXT NOT NULL DEFAULT 'unclassified',
+                    epistemic_outcome TEXT NOT NULL DEFAULT '',
+                    archived INTEGER NOT NULL DEFAULT 0,
                     project TEXT NOT NULL DEFAULT '',
                     weight REAL,
                     validated INTEGER NOT NULL DEFAULT 0,
@@ -224,6 +226,8 @@ class ArchiveIndexer:
                 ("learning_state", "TEXT NOT NULL DEFAULT ''"),
                 ("project_state", "TEXT NOT NULL DEFAULT ''"),
                 ("hypothesis_state", "TEXT NOT NULL DEFAULT ''"),
+                ("epistemic_outcome", "TEXT NOT NULL DEFAULT ''"),
+                ("archived", "INTEGER NOT NULL DEFAULT 0"),
             )
             migrated = False
             for col_name, col_def in migrations:
@@ -272,6 +276,13 @@ class ArchiveIndexer:
         project_state = str(meta.get("project_state") or "").strip().lower()
         hypothesis_state = str(meta.get("hypothesis_state") or "").strip().lower()
         epistemic = str(meta.get("epistemic_status") or "unclassified").strip().lower()
+        epistemic_outcome = str(meta.get("epistemic_outcome") or "").strip().lower()
+        archived = 1 if (
+            bool(meta.get("archived", False))
+            or status == "archived"
+            or project_state == "archived"
+            or rel_path.startswith("13_System/Archived Branches/")
+        ) else 0
         project = str(meta.get("project") or "").strip()
         weight_raw = meta.get("weight")
         weight: float | None = None
@@ -304,9 +315,10 @@ class ArchiveIndexer:
             INSERT INTO notes (
                 note_id, rel_path, title, entity_type, domain, macro_domain, secondary_domains_json,
                 subregion, status, learning_state, project_state, hypothesis_state, epistemic_status,
+                epistemic_outcome, archived,
                 project, weight, validated, ai_generated, provenance, created_date, updated_date,
                 revision, mtime_ns, size_bytes, is_template, is_index_boiler, body_text, meta_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 note_id,
@@ -322,6 +334,8 @@ class ArchiveIndexer:
                 project_state,
                 hypothesis_state,
                 epistemic,
+                epistemic_outcome,
+                archived,
                 project,
                 weight,
                 validated,
@@ -619,6 +633,8 @@ class ArchiveIndexer:
             "project_state": row["project_state"] if "project_state" in row.keys() else "",
             "hypothesis_state": row["hypothesis_state"] if "hypothesis_state" in row.keys() else "",
             "epistemic_status": row["epistemic_status"],
+            "epistemic_outcome": row["epistemic_outcome"] if "epistemic_outcome" in row.keys() else "",
+            "archived": bool(row["archived"]) if "archived" in row.keys() else False,
             "project": row["project"],
             "weight": row["weight"],
             "validated": bool(row["validated"]),
@@ -643,6 +659,7 @@ class ArchiveIndexer:
         project: str | None = None,
         status: str | None = None,
         include_secondary_domains: bool = True,
+        include_archived: bool = False,
         include_templates: bool = False,
         include_index_boiler: bool = True,
         limit: int = 500,
@@ -653,6 +670,8 @@ class ArchiveIndexer:
             clauses.append("is_template = 0")
         if not include_index_boiler:
             clauses.append("is_index_boiler = 0")
+        if not include_archived and str(status or "").strip().lower() != "archived":
+            clauses.append("archived = 0")
         if domain:
             d_clean = domain.strip().lower()
             if include_secondary_domains:
@@ -762,6 +781,7 @@ class ArchiveIndexer:
         *,
         include_templates: bool = False,
         include_index_boiler: bool = False,
+        include_archived: bool = False,
         domain: str | None = None,
         max_nodes: int = 400,
     ) -> dict[str, Any]:
@@ -770,6 +790,7 @@ class ArchiveIndexer:
             domain=domain,
             include_templates=include_templates,
             include_index_boiler=include_index_boiler,
+            include_archived=include_archived,
             limit=max_nodes,
         )
         node_ids = {n["note_id"] for n in notes}
@@ -790,6 +811,8 @@ class ArchiveIndexer:
                 "project_state": n["project_state"],
                 "hypothesis_state": n["hypothesis_state"],
                 "epistemic_status": n["epistemic_status"],
+                "epistemic_outcome": n["epistemic_outcome"],
+                "archived": n["archived"],
                 "project": n["project"],
                 "weight": n["weight"],
                 "validated": n["validated"],

@@ -221,6 +221,150 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
         res = _eng(ctx).prioritize_focus()
         return _wrap(res, res["recommendation"])
 
+    # --- 18 herramientas de Autoridad Cognitiva Integral (Sección 27.6) ---
+    async def h_create_domain(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.create_domain(
+            str(args.get("name") or args.get("title") or ""),
+            domain=str(args.get("domain") or "research"),
+            parent_domain=args.get("parent_domain"),
+            secondary_domains=args.get("secondary_domains"),
+            description=str(args.get("description") or ""),
+            status=str(args.get("status") or "pending-study"),
+            entity_type=str(args.get("entity_type") or "discipline"),
+            actor="seraph",
+        )
+        return _wrap(res, f"Rama/dominio «{res['title']}» disponible en {res['rel_path']}.")
+
+    async def h_expand_branch(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.expand_branch(
+            str(args.get("branch_id") or ""),
+            items=list(args.get("items") or []),
+            actor="seraph",
+        )
+        return _wrap(res, f"Rama {res['branch_id']} expandida con {len(res['created_ids'])} entidades (tx={res['tx_id']}).")
+
+    async def h_move_branch(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.move_branch(
+            str(args.get("branch_id") or ""),
+            str(args.get("target_folder") or ""),
+            target_domain=args.get("target_domain"),
+            actor="seraph",
+        )
+        return _wrap(res, f"Rama {res['branch_id']} trasladada a {res['target_folder']} ({len(res['moved'])} archivos).")
+
+    async def h_merge_branches(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.merge_branches(
+            str(args.get("source_branch_id") or ""),
+            str(args.get("target_branch_id") or ""),
+            archive_source=bool(args.get("archive_source", True)),
+            actor="seraph",
+        )
+        return _wrap(res, f"Rama {res['source_branch']} fusionada en {res['target_branch']} (tx={res['tx_id']}).")
+
+    async def h_split_branch(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.split_branch(
+            str(args.get("branch_id") or ""),
+            list(args.get("formulations") or []),
+            actor="seraph",
+        )
+        return _wrap(res, f"Investigación {res['parent_branch']} dividida en {len(res['created_branches'])} formulaciones independientes.")
+
+    async def h_analyze_dependencies(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.analyze_dependencies(str(args.get("entity_id") or args.get("branch_id") or ""))
+        return _wrap(res, f"Dependencias epistemológicas de «{res['title']}»: {len(res['upstream_foundations'])} fundamentos, {len(res['downstream_dependents'])} dependientes.")
+
+    async def h_find_consistent_frontier(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.find_consistent_frontier(str(args.get("branch_id") or args.get("project_id") or "project-phi"))
+        return _wrap(res, f"Frontera consistente de «{res['title']}»: {len(res['frontier'])} nodos consistentes, {res['inconsistent_count']} inconsistentes.")
+
+    async def h_propose_pruning(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.propose_pruning(
+            str(args.get("branch_id") or ""),
+            reason=str(args.get("reason") or ""),
+            keep_established_foundations=bool(args.get("keep_established_foundations", True)),
+        )
+        return _wrap(
+            res,
+            f"Propuesta de poda sobre «{res['title']}»: {len(res['prune_candidates'])} entidades a archivar, {len(res['preserved_foundations'])} fundamentos conservados (tx={res['tx_id']}).",
+        )
+
+    async def h_preview_transaction(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        plan = args.get("plan") if isinstance(args.get("plan"), dict) else args
+        res = _eng(ctx).authority.preview_transaction(plan)
+        return _wrap(res, f"Transacción {res['tx_id']} simulada ({res['affected_entities_count']} entidades afectadas).")
+
+    async def h_apply_transaction(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        tx_or_plan = args.get("tx_id") or args.get("plan") or args
+        res = _eng(ctx).authority.apply_transaction(
+            tx_or_plan,
+            confirm_destructive=bool(args.get("confirm_destructive", False)),
+            actor="seraph",
+        )
+        return _wrap(res, f"Transacción {res['tx_id']} aplicada con verificación y respaldo ({res['affected_entities_count']} entidades).")
+
+    async def h_invalidate_claim(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.invalidate_claim(
+            str(args.get("claim_id") or ""),
+            reason=str(args.get("reason") or ""),
+            contradicted_by=args.get("contradicted_by"),
+            actor="seraph",
+        )
+        dep_n = res["dependents_review"]["dependents_count"]
+        return _wrap(res, f"Afirmación {res['claim_id']} invalidada; {dep_n} dependientes evaluados diferenciadamente.")
+
+    async def h_review_dependents(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.review_dependents(
+            str(args.get("claim_id") or ""),
+            apply_updates=bool(args.get("apply_updates", False)),
+            actor="seraph",
+        )
+        return _wrap(res, f"Revisión epistemológica de {res['dependents_count']} dependientes de {res['claim_id']}.")
+
+    async def h_reformulate_research(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.reformulate_research(
+            str(args.get("project_id") or args.get("branch_id") or "project-phi"),
+            new_title=str(args.get("new_title") or ""),
+            rationale=str(args.get("rationale") or ""),
+            from_frontier_ids=args.get("from_frontier_ids"),
+            actor="seraph",
+        )
+        return _wrap(res, f"Investigación reformulada en «{res['new_project_id']}» conservando {len(res['frontier_preserved'])} nodos consistentes.")
+
+    async def h_archive_branch(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.archive_branch(
+            str(args.get("branch_id") or ""),
+            reason=str(args.get("reason") or ""),
+            keep_established_foundations=bool(args.get("keep_established_foundations", True)),
+            actor="seraph",
+        )
+        return _wrap(
+            res,
+            f"Rama {res['branch_id']} archivada de forma reversible ({len(res['archived_entities'])} archivadas, {len(res['preserved_foundations'])} fundamentos conservados, tx={res['tx_id']}).",
+        )
+
+    async def h_restore_branch(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.restore_branch(str(args.get("branch_id") or args.get("tx_id") or ""), actor="seraph")
+        return _wrap(res, f"Rama restaurada ({len(res.get('restored_files') or [])} archivos recuperados).")
+
+    async def h_delete_branch(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.delete_branch(
+            str(args.get("branch_id") or ""),
+            reason=str(args.get("reason") or ""),
+            keep_established_foundations=bool(args.get("keep_established_foundations", True)),
+            confirm_destructive=bool(args.get("confirm_destructive", False)),
+            actor="seraph",
+        )
+        msg = res.get("message") or f"Rama {res['branch_id']} eliminada con respaldo restaurable (tx={res['tx_id']})."
+        return _wrap(res, msg)
+
+    async def h_rollback_transaction(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.rollback_transaction(str(args.get("tx_id") or ""), actor="seraph")
+        return _wrap(res, f"Rollback completado para transacción {res['tx_id']}.")
+
+    async def h_get_epistemic_history(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).authority.get_epistemic_history(entity_id=args.get("entity_id"), limit=int(args.get("limit") or 50))
+        return _wrap(res, f"Historial epistemológico consultado ({res['count']} registros).")
+
     tools = [
         ToolSpec(
             name="archive.search",
@@ -572,6 +716,253 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
             parameters={"type": "object", "properties": {}},
             handler=h_prioritize_focus,
         ),
+        # 18 herramientas de Autoridad Cognitiva Integral (Sección 27.6)
+        ToolSpec(
+            name="archive.create_domain",
+            family="archive",
+            permission="reversible",
+            description="Crea una nueva rama estructural (dominio, disciplina o subdisciplina) vinculada al grafo cognitivo.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "domain": {"type": "string"},
+                    "parent_domain": {"type": "string"},
+                    "secondary_domains": {"type": "array", "items": {"type": "string"}},
+                    "description": {"type": "string"},
+                    "status": {"type": "string"},
+                },
+                "required": ["name"],
+            },
+            handler=h_create_domain,
+        ),
+        ToolSpec(
+            name="archive.expand_branch",
+            family="archive",
+            permission="reversible",
+            description="Expande una rama existente incorporando múltiples conceptos, hipótesis o competencias en una transacción reversible.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "branch_id": {"type": "string"},
+                    "items": {"type": "array", "items": {"type": "object"}},
+                },
+                "required": ["branch_id", "items"],
+            },
+            handler=h_expand_branch,
+        ),
+        ToolSpec(
+            name="archive.move_branch",
+            family="archive",
+            permission="reversible",
+            description="Mueve una rama completa (raíz y entidades hijas) a una nueva ubicación y dominio con pre-snapshots para rollback.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "branch_id": {"type": "string"},
+                    "target_folder": {"type": "string"},
+                    "target_domain": {"type": "string"},
+                },
+                "required": ["branch_id", "target_folder"],
+            },
+            handler=h_move_branch,
+        ),
+        ToolSpec(
+            name="archive.merge_branches",
+            family="archive",
+            permission="reversible",
+            description="Fusiona dos ramas relacionadas preservando trazabilidad mediante relación `supersedes` y archivado seguro.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "source_branch_id": {"type": "string"},
+                    "target_branch_id": {"type": "string"},
+                    "archive_source": {"type": "boolean"},
+                },
+                "required": ["source_branch_id", "target_branch_id"],
+            },
+            handler=h_merge_branches,
+        ),
+        ToolSpec(
+            name="archive.split_branch",
+            family="archive",
+            permission="reversible",
+            description="Divide una investigación en dos o más formulaciones independientes vinculadas mediante `derives_from`.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "branch_id": {"type": "string"},
+                    "formulations": {"type": "array", "items": {"type": "object"}},
+                },
+                "required": ["branch_id", "formulations"],
+            },
+            handler=h_split_branch,
+        ),
+        ToolSpec(
+            name="archive.analyze_dependencies",
+            family="archive",
+            permission="reversible",
+            description="Analiza dependencias epistemológicas aguas arriba y aguas abajo (`depends_on`, `assumes`, `derives_from`, `independently_supported_by`).",
+            parameters={"type": "object", "properties": {"entity_id": {"type": "string"}}, "required": ["entity_id"]},
+            handler=h_analyze_dependencies,
+        ),
+        ToolSpec(
+            name="archive.find_consistent_frontier",
+            family="archive",
+            permission="reversible",
+            description="Localiza la última frontera de resultados consistentes de una investigación antes de nodos invalidados o contradichos.",
+            parameters={"type": "object", "properties": {"branch_id": {"type": "string"}}, "required": ["branch_id"]},
+            handler=h_find_consistent_frontier,
+        ),
+        ToolSpec(
+            name="archive.propose_pruning",
+            family="archive",
+            permission="reversible",
+            description="Simula una poda cognitiva diferenciando fundamentos científicos establecidos a conservar de hipótesis específicas a retirar.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "branch_id": {"type": "string"},
+                    "reason": {"type": "string"},
+                    "keep_established_foundations": {"type": "boolean"},
+                },
+                "required": ["branch_id"],
+            },
+            handler=h_propose_pruning,
+        ),
+        ToolSpec(
+            name="archive.preview_transaction",
+            family="archive",
+            permission="reversible",
+            description="Previsualiza una transacción cognitiva multi-archivo, sus revisiones, impacto y reversibilidad.",
+            parameters={"type": "object", "properties": {"plan": {"type": "object"}}, "required": ["plan"]},
+            handler=h_preview_transaction,
+        ),
+        ToolSpec(
+            name="archive.apply_transaction",
+            family="archive",
+            permission="reversible",
+            description="Aplica una transacción cognitiva previsualizada con pre-snapshots y compensación automática ante fallo.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "tx_id": {"type": "string"},
+                    "confirm_destructive": {"type": "boolean"},
+                },
+                "required": ["tx_id"],
+            },
+            handler=h_apply_transaction,
+        ),
+        ToolSpec(
+            name="archive.invalidate_claim",
+            family="archive",
+            permission="reversible",
+            description="Invalida una hipótesis o deducción y ejecuta revisión epistemológica diferenciada sobre sus dependientes.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "claim_id": {"type": "string"},
+                    "reason": {"type": "string"},
+                    "contradicted_by": {"type": "string"},
+                },
+                "required": ["claim_id", "reason"],
+            },
+            handler=h_invalidate_claim,
+        ),
+        ToolSpec(
+            name="archive.review_dependents",
+            family="archive",
+            permission="reversible",
+            description="Evalúa dependientes de una premisa distinguiendo resultados conservados por base independiente de pendientes de revisión.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "claim_id": {"type": "string"},
+                    "apply_updates": {"type": "boolean"},
+                },
+                "required": ["claim_id"],
+            },
+            handler=h_review_dependents,
+        ),
+        ToolSpec(
+            name="archive.reformulate_research",
+            family="archive",
+            permission="reversible",
+            description="Reformula parcialmente una investigación desde su última frontera consistente preservando fundamentos válidos.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "new_title": {"type": "string"},
+                    "rationale": {"type": "string"},
+                    "from_frontier_ids": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["project_id"],
+            },
+            handler=h_reformulate_research,
+        ),
+        ToolSpec(
+            name="archive.archive_branch",
+            family="archive",
+            permission="trashable",
+            description="Retira una rama al archivo histórico restaurable preservando fundamentos científicos generales establecidos.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "branch_id": {"type": "string"},
+                    "reason": {"type": "string"},
+                    "keep_established_foundations": {"type": "boolean"},
+                },
+                "required": ["branch_id"],
+            },
+            handler=h_archive_branch,
+        ),
+        ToolSpec(
+            name="archive.restore_branch",
+            family="archive",
+            permission="reversible",
+            description="Restaura una rama previamente archivada a su ubicación original y al grafo activo.",
+            parameters={"type": "object", "properties": {"branch_id": {"type": "string"}}, "required": ["branch_id"]},
+            handler=h_restore_branch,
+        ),
+        ToolSpec(
+            name="archive.delete_branch",
+            family="archive",
+            permission="destructive",
+            description="Elimina una rama de la bóveda SOLO con autorización explícita (`confirm_destructive=true`), preservando fundamentos y respaldo.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "branch_id": {"type": "string"},
+                    "reason": {"type": "string"},
+                    "confirm_destructive": {"type": "boolean"},
+                },
+                "required": ["branch_id"],
+            },
+            handler=h_delete_branch,
+        ),
+        ToolSpec(
+            name="archive.rollback_transaction",
+            family="archive",
+            permission="reversible",
+            description="Revierte completamente una transacción cognitiva aplicada restaurando todos los pre-snapshots exactos.",
+            parameters={"type": "object", "properties": {"tx_id": {"type": "string"}}, "required": ["tx_id"]},
+            handler=h_rollback_transaction,
+        ),
+        ToolSpec(
+            name="archive.get_epistemic_history",
+            family="archive",
+            permission="reversible",
+            description="Consulta el historial auditable de decisiones cognitivas, podas, invalidaciones, reformulaciones y rollbacks.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "entity_id": {"type": "string"},
+                    "limit": {"type": "integer"},
+                },
+            },
+            handler=h_get_epistemic_history,
+        ),
     ]
     for spec in tools:
         registry.register(spec)
@@ -616,9 +1007,9 @@ def parse_archive_fast_command(text: str) -> dict[str, Any] | None:
             "requires_ack": False,
         }
 
-    # 1b. Abrir nueva línea de investigación (Sección 26)
+    # 1b. Abrir nueva línea o rama de investigación (Secciones 26 y 27.4)
     m_new_res = re.search(
-        r"\b(?:abre|abreme|crea|inicia|abrir)\s+(?:una\s+)?nueva\s+linea\s+de\s+investigacion\s+(?:sobre|de|en)\s+(.+)$",
+        r"\b(?:abre|abreme|crea|inicia|abrir)\s+(?:una\s+)?(?:nueva\s+)?(?:linea|rama)\s+de\s+investigacion\s+(?:sobre|de|en)\s+(.+)$",
         q,
     )
     if m_new_res:
@@ -627,6 +1018,62 @@ def parse_archive_fast_command(text: str) -> dict[str, Any] | None:
             "action": "archive_tool",
             "tool_name": "archive.create_research_line",
             "tool_args": {"topic": topic, "status": "exploratory-interest"},
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+
+    # 1b2. Poda cognitiva: "Retira la formulación original de Phi, pero conserva gravitación" (Sección 27.4)
+    m_prune = re.search(
+        r"\b(?:retira|archiva|poda|descarta)\s+(?:la\s+formulacion\s+original\s+de\s+|la\s+rama\s+de\s+|el\s+proyecto\s+)?([a-z0-9\s\-]+?)(?:,\s*pero\s+conserva.+|\s+pero\s+conserva.+|$)",
+        q,
+    )
+    if m_prune and re.search(r"\b(phi|fi|formulacion|rama|investigacion|poda)\b", q):
+        target_b = m_prune.group(1).strip()
+        branch_key = "project-phi" if re.search(r"\b(phi|fi)\b", target_b) else target_b
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.propose_pruning",
+            "tool_args": {"branch_id": branch_key, "reason": text.strip(), "keep_established_foundations": True},
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+
+    # 1b3. Reformular investigación desde frontera consistente (Sección 27.4)
+    if re.search(r"\breformula\s+(?:el\s+proyecto|la\s+investigacion|el\s+campo\s+(?:phi|fi))\b", q):
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.reformulate_research",
+            "tool_args": {"project_id": "project-phi", "rationale": text.strip()},
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+
+    # 1b4. Dividir investigación en dos formulaciones (Sección 27.4)
+    if re.search(r"\bdivide\s+(?:esta\s+investigacion|el\s+proyecto(?:\s+phi)?)\s+en\s+dos\s+formulaciones\b", q):
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.split_branch",
+            "tool_args": {
+                "branch_id": "project-phi",
+                "formulations": [
+                    {"title": "Formulación A (Variacional)"},
+                    {"title": "Formulación B (Covariante)"},
+                ],
+            },
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+
+    # 1b5. Ruta de formación para comprender un formalismo (Sección 27.4)
+    m_route = re.search(
+        r"\b(?:construye|muestra|muestrame)\s+una\s+ruta\s+de\s+formacion\s+para\s+(?:comprender|entender|estudiar)\s+(?:el\s+|la\s+)?(.+)$",
+        q,
+    )
+    if m_route:
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.get_learning_dependencies",
+            "tool_args": {"concept_id": m_route.group(1).strip()},
             "intent_class": "ACTION",
             "requires_ack": False,
         }
@@ -945,6 +1392,39 @@ def execute_archive_fast_command(cmd: dict[str, Any], engine: NeuralArchiveEngin
             top_b = ", ".join(b["title"] for b in (res.get("high_leverage_prerequisites") or [])[:3])
             extra = f" Prerrequisitos de mayor impacto: {top_b}." if top_b else ""
             return {"ok": True, "result": res, "reply": f"{res['recommendation']}{extra}"}
+        if tname == "archive.propose_pruning":
+            res = eng.authority.propose_pruning(
+                str(args.get("branch_id") or "project-phi"),
+                reason=str(args.get("reason") or ""),
+                keep_established_foundations=bool(args.get("keep_established_foundations", True)),
+            )
+            return {
+                "ok": True,
+                "result": res,
+                "reply": (
+                    f"Plan de poda cognitiva listo ({res['tx_id']}) sobre «{res['title']}»: "
+                    f"{len(res['prune_candidates'])} entidades a archivar y {len(res['preserved_foundations'])} fundamentos generales conservados."
+                ),
+            }
+        if tname == "archive.reformulate_research":
+            res = eng.authority.reformulate_research(
+                str(args.get("project_id") or "project-phi"),
+                rationale=str(args.get("rationale") or ""),
+                actor="seraph",
+            )
+            return {
+                "ok": True,
+                "result": res,
+                "reply": f"Investigación reformulada en «{res['new_project_id']}» desde {len(res['frontier_preserved'])} nodos consistentes (tx={res['tx_id']}).",
+            }
+        if tname == "archive.split_branch":
+            res = eng.authority.split_branch(
+                str(args.get("branch_id") or "project-phi"),
+                list(args.get("formulations") or []),
+                actor="seraph",
+            )
+            names = ", ".join(b["title"] for b in res["created_branches"])
+            return {"ok": True, "result": res, "reply": f"Investigación dividida en formulaciones independientes: {names} (tx={res['tx_id']})."}
         if tname == "archive.link_entities":
             src = _resolve_entity_flexible(eng, str(args.get("source_id") or args.get("source_query") or ""))
             dst = _resolve_entity_flexible(eng, str(args.get("target_id") or args.get("target_query") or ""))

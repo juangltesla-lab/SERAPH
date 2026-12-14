@@ -62,13 +62,16 @@ ENTITY_TYPE_ALIASES: dict[str, str] = {
     "documento": "document",
 }
 
-# 11 relaciones semánticas explícitas
+# 14 relaciones semánticas y epistemológicas explícitas (Secciones 6 y 27.3)
 RELATION_TYPES: tuple[str, ...] = (
     "requires",
     "depends_on",
+    "assumes",
     "derives_from",
     "supports",
+    "independently_supported_by",
     "contradicts",
+    "invalidated_by",
     "applies_to",
     "belongs_to",
     "references",
@@ -76,6 +79,25 @@ RELATION_TYPES: tuple[str, ...] = (
     "supersedes",
     "related_to",
 )
+
+# 6 resultados de evaluación epistemológica diferenciada (Sección 27.3)
+EPISTEMIC_OUTCOMES: tuple[str, ...] = (
+    "valid",
+    "invalidated",
+    "pending-review",
+    "insufficient-justification",
+    "preserved-independent-basis",
+    "reformulated",
+)
+
+EPISTEMIC_OUTCOME_META: dict[str, dict[str, str]] = {
+    "valid": {"label": "Resultado válido", "color": "#22C55E", "symbol": "●"},
+    "invalidated": {"label": "Resultado invalidado", "color": "#EF4444", "symbol": "✕"},
+    "pending-review": {"label": "Pendiente de revisión", "color": "#F59E0B", "symbol": "◔"},
+    "insufficient-justification": {"label": "Justificación insuficiente", "color": "#FB923C", "symbol": "△"},
+    "preserved-independent-basis": {"label": "Conservado por base independiente", "color": "#10B981", "symbol": "◆"},
+    "reformulated": {"label": "Resultado reformulado", "color": "#38BDF8", "symbol": "↻"},
+}
 
 MILESTONE_STATUSES: tuple[str, ...] = (
     "pending",
@@ -132,6 +154,7 @@ PROJECT_STATES: tuple[str, ...] = (
     "active-research",
     "blocked",
     "suspended",
+    "archived",
     "completed",
     "discarded",
 )
@@ -145,6 +168,7 @@ HYPOTHESIS_STATES: tuple[str, ...] = (
     "corroborated",
     "refuted",
     "suspended",
+    "archived",
     "discarded",
 )
 
@@ -152,7 +176,7 @@ ALL_STATUSES: tuple[str, ...] = tuple(
     dict.fromkeys(
         MILESTONE_STATUSES
         + LIFECYCLE_STATES
-        + ("exploratory", "active", "closed", "draft", "proposal")
+        + ("exploratory", "active", "closed", "draft", "proposal", "archived")
     )
 )
 
@@ -475,6 +499,10 @@ def validate_note_metadata(meta: dict[str, Any], *, rel_path: str = "", strict_v
     h_st = str(meta.get("hypothesis_state") or "").strip().lower()
     if h_st and h_st not in HYPOTHESIS_STATES:
         errors.append(f"hypothesis_state no válido: '{h_st}'. Permitidos: {', '.join(HYPOTHESIS_STATES)}.")
+
+    ep_out = str(meta.get("epistemic_outcome") or "").strip().lower()
+    if ep_out and ep_out not in EPISTEMIC_OUTCOMES:
+        errors.append(f"epistemic_outcome no válido: '{ep_out}'. Permitidos: {', '.join(EPISTEMIC_OUTCOMES)}.")
 
     weight = meta.get("weight")
     if weight is not None:

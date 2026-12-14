@@ -87,6 +87,7 @@ async def archive_startup_brief(engine: NeuralArchiveEngine = Depends(_require_l
 async def archive_graph(
     domain: str | None = Query(default=None),
     include_index_boiler: bool = Query(default=False),
+    include_archived: bool = Query(default=False),
     max_nodes: int = Query(default=400, ge=10, le=1500),
     engine: NeuralArchiveEngine = Depends(_require_local_auth),
 ) -> dict[str, Any]:
@@ -94,6 +95,7 @@ async def archive_graph(
         domain=domain,
         include_templates=False,
         include_index_boiler=include_index_boiler,
+        include_archived=include_archived,
         max_nodes=max_nodes,
     )
 
@@ -326,6 +328,206 @@ async def archive_create_research_line(
         )
     except Exception as exc:
         return _handle_archive_exc(exc)
+
+
+# --- Endpoints de Autoridad Cognitiva Integral y Poda (Sección 27) ---
+@router.post("/api/archive/branches")
+async def archive_create_domain_branch(body: dict[str, Any], engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    try:
+        return engine.authority.create_domain(
+            str(body.get("name") or body.get("title") or ""),
+            domain=str(body.get("domain") or "research"),
+            parent_domain=body.get("parent_domain"),
+            secondary_domains=body.get("secondary_domains"),
+            description=str(body.get("description") or ""),
+            status=str(body.get("status") or "pending-study"),
+            entity_type=str(body.get("entity_type") or "discipline"),
+            actor=str(body.get("actor") or "obsidian-user"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/branches/{branch_id}/expand")
+async def archive_expand_branch(branch_id: str, body: dict[str, Any], engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    try:
+        return engine.authority.expand_branch(branch_id, items=list(body.get("items") or []), actor=str(body.get("actor") or "obsidian-user"))
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/branches/{branch_id}/move")
+async def archive_move_branch(branch_id: str, body: dict[str, Any], engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    try:
+        return engine.authority.move_branch(
+            branch_id,
+            str(body.get("target_folder") or ""),
+            target_domain=body.get("target_domain"),
+            actor=str(body.get("actor") or "obsidian-user"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/branches/merge")
+async def archive_merge_branches(body: dict[str, Any], engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    try:
+        return engine.authority.merge_branches(
+            str(body.get("source_branch_id") or ""),
+            str(body.get("target_branch_id") or ""),
+            archive_source=bool(body.get("archive_source", True)),
+            actor=str(body.get("actor") or "obsidian-user"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/branches/{branch_id}/split")
+async def archive_split_branch(branch_id: str, body: dict[str, Any], engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    try:
+        return engine.authority.split_branch(branch_id, list(body.get("formulations") or []), actor=str(body.get("actor") or "obsidian-user"))
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.get("/api/archive/epistemic/{entity_id}/dependencies")
+async def archive_epistemic_dependencies(entity_id: str, engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    try:
+        return engine.authority.analyze_dependencies(entity_id)
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.get("/api/archive/epistemic/{branch_id}/frontier")
+async def archive_consistent_frontier(branch_id: str, engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    try:
+        return engine.authority.find_consistent_frontier(branch_id)
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/epistemic/{claim_id}/invalidate")
+async def archive_invalidate_claim(claim_id: str, body: dict[str, Any], engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    try:
+        return engine.authority.invalidate_claim(
+            claim_id,
+            reason=str(body.get("reason") or ""),
+            contradicted_by=body.get("contradicted_by"),
+            actor=str(body.get("actor") or "obsidian-user"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.get("/api/archive/epistemic/{claim_id}/dependents")
+async def archive_review_dependents(claim_id: str, apply_updates: bool = Query(default=False), engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    try:
+        return engine.authority.review_dependents(claim_id, apply_updates=apply_updates)
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/branches/{project_id}/reformulate")
+async def archive_reformulate_research(project_id: str, body: dict[str, Any], engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    try:
+        return engine.authority.reformulate_research(
+            project_id,
+            new_title=str(body.get("new_title") or ""),
+            rationale=str(body.get("rationale") or ""),
+            from_frontier_ids=body.get("from_frontier_ids"),
+            actor=str(body.get("actor") or "obsidian-user"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/pruning/propose")
+async def archive_propose_pruning(body: dict[str, Any], engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    try:
+        return engine.authority.propose_pruning(
+            str(body.get("branch_id") or ""),
+            reason=str(body.get("reason") or ""),
+            keep_established_foundations=bool(body.get("keep_established_foundations", True)),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/branches/{branch_id}/archive")
+async def archive_branch_endpoint(branch_id: str, body: dict[str, Any] | None = None, engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    p = body or {}
+    try:
+        return engine.authority.archive_branch(
+            branch_id,
+            reason=str(p.get("reason") or ""),
+            keep_established_foundations=bool(p.get("keep_established_foundations", True)),
+            actor=str(p.get("actor") or "obsidian-user"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/branches/{branch_id}/restore")
+async def archive_restore_branch(branch_id: str, body: dict[str, Any] | None = None, engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    p = body or {}
+    try:
+        return engine.authority.restore_branch(branch_id, actor=str(p.get("actor") or "obsidian-user"))
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/branches/{branch_id}/delete")
+async def archive_delete_branch(branch_id: str, body: dict[str, Any] | None = None, engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    p = body or {}
+    try:
+        return engine.authority.delete_branch(
+            branch_id,
+            reason=str(p.get("reason") or ""),
+            keep_established_foundations=bool(p.get("keep_established_foundations", True)),
+            confirm_destructive=bool(p.get("confirm_destructive", False)),
+            actor=str(p.get("actor") or "obsidian-user"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/transactions/preview")
+async def archive_preview_tx(body: dict[str, Any], engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    try:
+        return engine.authority.preview_transaction(body)
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/transactions/{tx_id}/apply")
+async def archive_apply_tx(tx_id: str, body: dict[str, Any] | None = None, engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    p = body or {}
+    try:
+        return engine.authority.apply_transaction(
+            tx_id,
+            confirm_destructive=bool(p.get("confirm_destructive", False)),
+            actor=str(p.get("actor") or "obsidian-user"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/transactions/{tx_id}/rollback")
+async def archive_rollback_tx(tx_id: str, body: dict[str, Any] | None = None, engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+    p = body or {}
+    try:
+        return engine.authority.rollback_transaction(tx_id, actor=str(p.get("actor") or "obsidian-user"))
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.get("/api/archive/epistemic-history")
+async def archive_epistemic_history(
+    entity_id: str | None = Query(default=None),
+    limit: int = Query(default=60, ge=1, le=300),
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    return engine.authority.get_epistemic_history(entity_id=entity_id, limit=limit)
 
 
 @router.post("/api/archive/competencies/{competency_id}/evidence")
