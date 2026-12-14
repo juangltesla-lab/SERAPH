@@ -738,21 +738,54 @@ class ToolRegistry:
 
         # ---------- SIMULACIONES / LABORATORIO ----------
         async def sim_create(args, ctx):
+            from .cognitive.scientific_spec import (
+                build_fourier_specification,
+                check_template_compatibility,
+                is_aperiodic_fourier_request,
+            )
             session = ctx.get("session")
-            raw_topic = str(args.get("topic") or args.get("kind") or "").strip()
+            raw_topic = str(args.get("prompt") or args.get("topic") or args.get("kind") or "").strip()
             # Limpiar prefijos accidentales ("simul", "simulacion de ...")
             cleaned = re.sub(r"^(?:una?\s+)?simulaci[oó]n(?:\s+(?:de|del|sobre))?\s*", "", raw_topic, flags=re.I).strip()
-            if not cleaned or len(cleaned) <= 5 and cleaned.lower().startswith("simul") or is_conversational_modifier(cleaned):
-                cleaned = (getattr(session, "active_scientific_topic", "") if session else "") or "hawking_black_hole"
+            if not cleaned or (len(cleaned) <= 5 and cleaned.lower().startswith("simul")) or is_conversational_modifier(cleaned):
+                cleaned = (getattr(session, "active_scientific_topic", "") if session else "") or ""
+            if not cleaned:
+                return {
+                    "ok": False,
+                    "summary": "Necesito saber qué fenómeno, señal o ecuaciones deseas simular antes de abrir una visualización.",
+                }
             params = args.get("parameters") if isinstance(args.get("parameters"), dict) else {}
-            spec = infer_dynamic_viz_from_question(cleaned, params)
-            if spec is None:
-                try:
-                    spec = create_simulation(cleaned, params)
-                except ValueError:
-                    spec = None
-            if spec is None and ctx.get("providers") is not None:
-                spec = await compose_simulation_with_llm(cleaned, ctx["providers"], params)
+
+            # 1. Validación científica generativa ANTES de cualquier plantilla por palabra clave (Secciones 1.4, 8 y 9)
+            req_sci_spec = build_fourier_specification(cleaned, params) if is_aperiodic_fourier_request(cleaned) else None
+            spec = None
+            if req_sci_spec is not None or str(args.get("kind") or "") == "fourier_generative":
+                spec = compile_visualization_spec(
+                    {"engine": "fourier_generative", "prompt": cleaned},
+                    param_overrides=params,
+                )
+            else:
+                spec = infer_dynamic_viz_from_question(cleaned, params)
+                if spec is None:
+                    try:
+                        spec = create_simulation(cleaned, params)
+                    except ValueError:
+                        spec = None
+                if spec is None and ctx.get("providers") is not None:
+                    spec = await compose_simulation_with_llm(cleaned, ctx["providers"], params)
+
+            if spec is not None and req_sci_spec is not None:
+                compat_ok, compat_reason = check_template_compatibility(
+                    req_sci_spec,
+                    str(spec.get("kind") or spec.get("engine") or ""),
+                    " ".join(str(x) for x in (spec.get("governing_equations") or [])),
+                )
+                if not compat_ok:
+                    return {
+                        "ok": False,
+                        "summary": f"Rechacé una sustitución incompatible: {compat_reason}",
+                        "data": {"rejected_substitution": True, "reason": compat_reason},
+                    }
             if spec is None:
                 return {
                     "ok": False,
@@ -764,7 +797,7 @@ class ToolRegistry:
             return {
                 "summary": f"Visualización construida: {spec['title']} ({spec['discipline']}). {spec['summary']}",
                 "data": spec,
-                "ui_events": [{"action": "simulation_loaded", "simulation": spec, "open_lab": True}, {"action": "mode", "mode": "lab"}],
+                "ui_events": [{"action": "simulation_loaded", "simulation": spec, "open_lab": True, "require_ack": True}, {"action": "mode", "mode": "lab"}],
             }
 
         async def sim_open(args, ctx):

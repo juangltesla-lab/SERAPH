@@ -1220,7 +1220,8 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
     }
     if obj.get("nu") or obj.get("nv"):
         nu = max(12, min(96, int(obj.get("nu") or default_n)))
-        nv = max(12, min(96, int(obj.get("nv") or default_n)))
+        # Cinco filas bastan para una cinta lineal transversal, incluidas derivadas interiores.
+        nv = max(5 if obj.get("linear_ribbon") else 12, min(96, int(obj.get("nv") or default_n)))
         adaptive_info["grid"] = [nv, nu]
     elif resolution == "preview":
         nu = nv = default_n
@@ -1350,7 +1351,8 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
         masked_triangles = 0
     mag = np.sqrt(X * X + Y * Y + Z * Z)
     Z_valid = Z[valid_mask]
-    colors = _colormap_scientific(
+    uniform_color = bool(obj.get("uniform_color") and obj.get("color"))
+    colors = [] if uniform_color else _colormap_scientific(
         Z if float(np.ptp(Z_valid)) > 1e-5 else mag,
         obj.get("palette", "seraph_cyan_gold"),
         valid_mask=valid_mask,
@@ -1371,7 +1373,7 @@ def _build_parametric_surface_geom(obj: dict[str, Any], params: dict[str, float]
             frames.append({
                 "t": round(tf, 4),
                 "positions": np.round(pts_f, 4).tolist(),
-                "colors": _colormap_scientific(Zf if float(np.ptp(Zf)) > 1e-5 else np.sqrt(Xf * Xf + Yf * Yf + Zf * Zf), obj.get("palette", "seraph_cyan_gold"), valid_mask=valid_mask),
+                "colors": [] if uniform_color else _colormap_scientific(Zf if float(np.ptp(Zf)) > 1e-5 else np.sqrt(Xf * Xf + Yf * Yf + Zf * Zf), obj.get("palette", "seraph_cyan_gold"), valid_mask=valid_mask),
             })
 
     param_mat = _merge_material_spec(
@@ -2999,6 +3001,85 @@ _ANALOGY_AUTH_RE = re.compile(
 )
 
 
+def classroom_model(prompt: str) -> str:
+    """Solo modelos cubiertos por completo por las superficies paramétricas locales."""
+    q = _fold(prompt)
+    if re.search(r"\b(?:no\s+(?:quiero|muestres|dibujes)|cad|dos\s+ondas|interfer\w*|difrac\w*|refrac\w*|"
+                 r"circular\w*|eliptic\w*|esferic\w*|estacionaria|dielec\w*|dispers\w*|pulso|gaussian\w*|"
+                 r"frente\s+de\s+choque|superpos\w*|deforma\w*|transforma\w*|textura\w*|temperatura|"
+                 r"roja|blanca|azul|verde|sin\s+asa)\b|\d\s*(?:[kmgpt]?hz|w/|cm|mm|metros)", q):
+        return ""
+    if re.search(r"\b(?:onda\s+electromagnetica|vector\s+de\s+poynting)\b", q) and not re.search(r"\b(?:2d|bidimensional)\b", q):
+        return "plane_em_wave"
+    if re.search(r"\btaza\s+topologica\b", q):
+        return "topological_cup"
+    return ""
+
+
+def _classroom_spec(model: str) -> dict[str, Any]:
+    if model == "plane_em_wave":
+        # Amplitudes normalizadas, x en longitudes de referencia y tiempo en periodos de referencia.
+        phase = "amp*cos(2*pi*freq*(u-t))"
+        fields = []
+        for name, y, z, color in (
+            ("E", phase, "v", "#ffad3e"),
+            ("cB", "v", phase, "#27ecff"),
+        ):
+            fields.append({
+                "type": "parametric_surface", "id": name, "name": name, "uniform_color": True, "color": color,
+                "x_expr": "u", "y_expr": y, "z_expr": z,
+                "u_range": [-1.5, 1.5], "v_range": [-0.034, 0.034], "t_range": [0, 1],
+                "nu": 96, "nv": 5, "linear_ribbon": True, "material": {"wireframe_overlay": False, "metalness": 0.04},
+            })
+        # Flujo instantáneo en x=0. En unidades relativas S_x es proporcional a E_y².
+        length = "(0.75*(amp*cos(2*pi*freq*t))**2)"
+        for name, limits, radius in (
+            ("S", [0, 0.73], "0.041"),
+            ("punta_S", [0.73, 1], "0.36*(1-u)"),
+        ):
+            fields.append({
+                "type": "parametric_surface", "id": name, "name": name, "uniform_color": True, "color": "#88ff72",
+                "x_expr": f"u*{length}", "y_expr": f"{radius}*{length}*cos(v)",
+                "z_expr": f"{radius}*{length}*sin(v)", "u_range": limits, "v_range": [0, 2 * math.pi],
+                "t_range": [0, 1], "nu": 12, "nv": 16, "material": {"wireframe_overlay": False},
+            })
+        return {
+            "title": "Onda electromagnética 3D · E, cB y vector de Poynting",
+            "description": "Onda plana en el vacío. E naranja en y, cB celeste en z y flujo de Poynting verde en el origen hacia +x. Escalas relativas.",
+            "camera_state": {"position": [1.25, 2.15, 2.65], "target": [0, 0, 0]},
+            "classification": "physical_simulation", "epistemic_status": "established_physics",
+            "equations": {"latex": r"E_y=cB_z=A\cos(2\pi f(x-t)),\quad \mathbf S=\mathbf E\times\mathbf B/\mu_0"},
+            "parameters": {
+                "amp": {"value": 0.65, "min": 0.1, "max": 1.5, "step": 0.05, "label": "Amplitud relativa"},
+                "freq": {"value": 1, "min": 1, "max": 3, "step": 1, "label": "Frecuencia relativa"},
+            },
+            "objects": fields,
+        }
+
+    # Superficies contiguas en coordenadas comunes, con fondo, cavidad, borde y asa.
+    parts = []
+    for name, radius, z, limits in (
+        ("exterior", "1", "v", [-1, 1]),
+        ("interior", "0.89", "v", [-0.86, 1]),
+        ("borde", "v", "1", [0.89, 1]),
+        ("base", "v", "-1", [0, 1]),
+        ("fondo", "v", "-0.86", [0, 0.89]),
+    ):
+        parts.append({
+            "id": name, "type": "parametric_surface", "name": name,
+            "x_expr": f"{radius}*cos(u)", "y_expr": f"{radius}*sin(u)", "z_expr": z,
+            "nu": 64, "nv": 12, "v_range": limits, "material": {"wireframe_overlay": False},
+        })
+    parts.append({
+        "type": "parametric_surface", "id": "asa", "name": "Asa",
+        "x_expr": "0.95+(0.61+0.105*cos(v))*cos(u)", "y_expr": "0.105*sin(v)",
+        "z_expr": "(0.61+0.105*cos(v))*sin(u)", "u_range": [-math.pi/2, math.pi/2],
+        "material": {"wireframe_overlay": False},
+    })
+    return {"title": "Taza topológica con asa", "objects": parts, "epistemic_status": "pure_math",
+            "description": "Representación paramétrica de una taza hueca con un asa."}
+
+
 def classify_scientific_request(prompt: str, *, allow_analogy: bool = False) -> dict[str, Any]:
     """Analiza una solicitud científica ANTES de elegir plantilla, especificación o Python generado.
 
@@ -3014,6 +3095,17 @@ def classify_scientific_request(prompt: str, *, allow_analogy: bool = False) -> 
     raw = str(prompt or "").strip()
     low = _fold(raw)
     analogy_authorized = bool(allow_analogy or _ANALOGY_AUTH_RE.search(low))
+
+    from .lesson_motion import spatial_model
+    model = spatial_model(low) or classroom_model(raw)
+    if model:
+        is_wave = model in {"plane_em_wave", "vortex", "helicoid_motion", "arm3"}
+        return {
+            "physical_system": model, "dimensions": "3D", "evolution_requested": is_wave,
+            "observable": "field_evolution" if is_wave else "static_geometry",
+            "selected_route": "declarative_spec", "template_covers_full_request": True,
+            "analogy_authorized": False, "uncovered_requirements": [], "missing_requirements": [],
+        }
 
     # Detección de dimensiones declaradas
     if re.search(r"\b3\s*\+\s*1\s*d\b", low):
@@ -3220,17 +3312,19 @@ def classify_scientific_request(prompt: str, *, allow_analogy: bool = False) -> 
     # Ecuaciones matemáticas explícitas (z=f(x,y), r(t)=(x,y,z), F=(fx,fy,fz), F(x,y,z)=c) -> especificación declarativa
     has_explicit_z = bool(re.search(r"(?:z\s*(?:\(\s*x\s*,\s*y(?:\s*,\s*t)?\s*\))?|f\s*\(\s*x\s*,\s*y(?:\s*,\s*t)?\s*\))\s*=", raw, re.I))
     has_explicit_curve = _extract_parametric_curve_tuple(raw) is not None
+    from .scientific_spec import detect_torus_knot_request
+    has_torus_knot = detect_torus_knot_request(raw) is not None
     has_explicit_vf = bool(re.search(r"(?:campo\s+vectorial(?:\s+3d)?|F\s*(?:\(\s*x\s*,\s*y(?:\s*,\s*z)?\s*\))?\s*=)\s*\(", raw, re.I))
     has_explicit_imp = bool(
         re.search(r"([xyz0-9\s\+\-\*\/\^\(\)\._]+)\s*=\s*([+-]?\d+(?:\.\d+)?)\b", raw, re.I)
         and all(v in raw.lower() for v in ("x", "y", "z"))
     )
 
-    if has_explicit_curve:
+    if has_explicit_curve or has_torus_knot:
         return {
-            "physical_system": "parametric_curve_3d",
-            "observable": "particle_trajectory",
-            "dimensions": dims,
+            "physical_system": "torus_knot_3d" if has_torus_knot else "parametric_curve_3d",
+            "observable": "topological_knot_geometry" if has_torus_knot else "particle_trajectory",
+            "dimensions": "3D" if has_torus_knot else dims,
             "evolution_requested": evolution_requested,
             "uncovered_requirements": [],
             "template_covers_full_request": True,
@@ -3397,6 +3491,11 @@ def build_scene_from_prompt(prompt: str, *, allow_analogy: bool = False) -> dict
     low = _fold(raw)
     analysis = classify_scientific_request(raw, allow_analogy=allow_analogy)
 
+    if analysis["physical_system"] in {"helicoid_motion", "vortex", "arm3"}:
+        from .lesson_motion import spatial_spec
+        return compile_scientific_scene(spatial_spec(analysis["physical_system"]))
+    if analysis["physical_system"] in {"plane_em_wave", "topological_cup"}:
+        return compile_scientific_scene(_classroom_spec(analysis["physical_system"]))
     if analysis["selected_route"] == "authorize_analogy":
         raise UnresolvedScientificSceneError(
             analysis["clarification_question"],
@@ -3422,7 +3521,8 @@ def build_scene_from_prompt(prompt: str, *, allow_analogy: bool = False) -> dict
     if not analysis["template_covers_full_request"]:
         raise UnresolvedScientificSceneError(
             f"La solicitud «{raw}» requiere generación científica programable (no está cubierta por una plantilla fija: {', '.join(analysis.get('uncovered_requirements') or [])}).",
-            reason="requires_python_runtime",
+            reason=("unrecognized_geometry" if analysis["uncovered_requirements"] == ["custom_geometry"]
+                    else "requires_python_runtime"),
             missing_info=", ".join(analysis.get("uncovered_requirements") or []),
             analysis=analysis,
         )
@@ -3754,6 +3854,77 @@ def build_scene_from_prompt(prompt: str, *, allow_analogy: bool = False) -> dict
             }],
         }
         return compile_scientific_scene(spec)
+
+    # 3.9 Nudo toroidal paramétrico T(p,q) — ej. «topología 2,3», «nudo toroidal (2,3)», «trébol» (Sección 10)
+    from .scientific_spec import build_torus_knot_specification, detect_torus_knot_request
+    knot_pq = detect_torus_knot_request(raw)
+    if knot_pq is not None:
+        p_val, q_val = knot_pq
+        m_R = re.search(r"(?:radio\s+mayor(?:\s+de)?|R\s*=)\s*(\d+(?:[.,]\d+)?)", raw, re.I)
+        m_r = re.search(r"(?:radio\s+menor(?:\s+de)?|r\s*=)\s*(\d+(?:[.,]\d+)?)", raw)
+        R_val = float(m_R.group(1).replace(",", ".")) if m_R else 2.0
+        r_val = float(m_r.group(1).replace(",", ".")) if m_r else 0.72
+        knot_sci_spec = build_torus_knot_specification(p_val, q_val, radius_R=R_val, radius_r=r_val)
+        spec = {
+            "title": f"Nudo toroidal T({p_val},{q_val}) en R³",
+            "description": (
+                f"Curva topológica paramétrica cerrada T({p_val},{q_val}) en R³ (dimensión intrínseca 1D) "
+                f"acompañada de un toro de referencia translúcido para visualizar los {p_val} giros longitudinales "
+                f"y {q_val} giros meridionales sin confundir la curva con la superficie del toro."
+            ),
+            "representation_type": "parametric_curve",
+            "epistemic_status": "pure_math",
+            "symbol_registry": {
+                "p": "número de vueltas longitudinales p",
+                "q": "número de vueltas meridionales q",
+                "R": "radio mayor del toro R",
+                "r": "radio menor del toro r",
+            },
+            "assumptions": [
+                f"Interpretación declarada: T({p_val},{q_val}) se modela como curva cerrada paramétrica 1D γ(t) en R³ sobre un toro guía translúcido.",
+                "Coordenadas físicas 1:1:1 sin exageración de ejes; continuidad cerrada verificada en t = 0 y t = 2π.",
+            ],
+            "equations": {
+                "latex": rf"\gamma(t)=\left((R+r\cos({q_val}t))\cos({p_val}t),\;(R+r\cos({q_val}t))\sin({p_val}t),\;r\sin({q_val}t)\right),\quad t\in[0,2\pi]"
+            },
+            "parameters": {
+                "p": {"value": float(p_val), "min": 1.0, "max": 9.0, "step": 1.0, "label": "Vueltas longitudinales p"},
+                "q": {"value": float(q_val), "min": 1.0, "max": 12.0, "step": 1.0, "label": "Vueltas meridionales q"},
+                "R": {"value": R_val, "min": 1.0, "max": 4.2, "step": 0.1, "label": "Radio mayor R"},
+                "r": {"value": r_val, "min": 0.2, "max": 1.6, "step": 0.05, "label": "Radio menor r"},
+            },
+            "scientific_specification": knot_sci_spec.to_dict(),
+            "objects": [
+                {
+                    "id": f"torus_knot_{p_val}_{q_val}",
+                    "type": "parametric_curve",
+                    "name": f"Curva cerrada T({p_val},{q_val})",
+                    "x_expr": "(R + r*cos(q*t))*cos(p*t)",
+                    "y_expr": "(R + r*cos(q*t))*sin(p*t)",
+                    "z_expr": "r*sin(q*t)",
+                    "t_range": [0.0, 2.0 * math.pi],
+                    "samples": 540,
+                    "color": "#38bdf8",
+                    "emit_particle": True,
+                },
+                {
+                    "id": f"torus_guide_{p_val}_{q_val}",
+                    "type": "parametric_surface",
+                    "name": "Toro guía translúcido (superficie de referencia)",
+                    "x_expr": "(R + r*cos(v))*cos(u)",
+                    "y_expr": "(R + r*cos(v))*sin(u)",
+                    "z_expr": "r*sin(v)",
+                    "u_range": [0.0, 2.0 * math.pi],
+                    "v_range": [0.0, 2.0 * math.pi],
+                    "opacity": 0.14,
+                    "color": "#fbbf24",
+                },
+            ],
+        }
+        out = compile_scientific_scene(spec)
+        out["scientific_specification"] = knot_sci_spec.to_dict()
+        out["request_analysis"] = analysis
+        return out
 
     if re.search(r"\b(enneper|klein|toro|torus|toroide|anillo)\b", low):
         if "enneper" in low:

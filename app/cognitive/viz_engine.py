@@ -2082,6 +2082,13 @@ def compile_visualization_spec(
         result = _compile_vector_field_2d(spec, sid, param_overrides)
     elif engine in {"ode_system", "phase_portrait"}:
         result = _compile_ode_system(spec, sid, param_overrides)
+    elif engine in {"fourier_generative", "fourier_aperiodic"}:
+        from .scientific_spec import compile_fourier_generative_simulation
+        result = compile_fourier_generative_simulation(
+            str(spec.get("prompt") or spec.get("title") or "dos pulsos gaussianos desplazados"),
+            sim_id=sid,
+            param_overrides=param_overrides,
+        )
     elif engine in {"frequency_analysis", "fft", "spectrum"}:
         result = _compile_frequency_analysis(spec, sid, param_overrides)
     elif engine in {"probability_distribution", "probability", "distribution"}:
@@ -2332,19 +2339,36 @@ def infer_dynamic_viz_from_question(
         }
         return compile_visualization_spec(spec, sim_id=sim_id, param_overrides=parameters)
 
-    # 5. Análisis frecuencial / FFT / Fourier
-    if any(k in q for k in ("fft", "fourier", "espectro", "frecuencial", "armónicos", "armonicos")):
-        spec = {
-            "engine": "frequency_analysis",
-            "title": "Análisis espectral de señal compuesta (FFT)",
-            "signal_expr": "sin(2*pi*f1*t) + a2*sin(2*pi*f2*t)",
-            "parameters": [
-                {"key": "f1", "label": "Frecuencia f₁", "value": 6.0, "min": 1.0, "max": 35.0, "step": 0.5, "unit": "Hz"},
-                {"key": "f2", "label": "Frecuencia f₂", "value": 18.0, "min": 2.0, "max": 45.0, "step": 0.5, "unit": "Hz"},
-                {"key": "a2", "label": "Amplitud relativa a₂", "value": 0.6, "min": 0.0, "max": 2.0, "step": 0.05, "unit": ""},
-            ],
+    # 5. Análisis frecuencial / FFT / Fourier (Secciones 1.4 y 9: SIN sustitución ciega por dos sinusoides)
+    if any(k in q for k in ("fft", "fourier", "espectro", "frecuencial", "armónicos", "armonicos", "transformada")):
+        from .scientific_spec import compile_fourier_generative_simulation, is_aperiodic_fourier_request
+        if is_aperiodic_fourier_request(question):
+            spec_gen = {
+                "engine": "fourier_generative",
+                "prompt": question,
+                "title": "Transformada de Fourier generativa",
+            }
+            return compile_visualization_spec(spec_gen, sim_id=sim_id, param_overrides=parameters)
+        # Solo usar ejemplo de dos sinusoides si el usuario pidió explícitamente tonos/sinusoides periódicas
+        if any(k in q for k in ("sinusoid", "seno", "coseno", "dos frecuencias", "dos tonos", "armonicos", "armónicos")):
+            spec = {
+                "engine": "frequency_analysis",
+                "title": "Análisis espectral de dos sinusoides (FFT)",
+                "signal_expr": "sin(2*pi*f1*t) + a2*sin(2*pi*f2*t)",
+                "parameters": [
+                    {"key": "f1", "label": "Frecuencia f₁", "value": 6.0, "min": 1.0, "max": 35.0, "step": 0.5, "unit": "Hz"},
+                    {"key": "f2", "label": "Frecuencia f₂", "value": 18.0, "min": 2.0, "max": 45.0, "step": 0.5, "unit": "Hz"},
+                    {"key": "a2", "label": "Amplitud relativa a₂", "value": 0.6, "min": 0.0, "max": 2.0, "step": 0.05, "unit": ""},
+                ],
+            }
+            return compile_visualization_spec(spec, sim_id=sim_id, param_overrides=parameters)
+        # Para cualquier otra solicitud general de Fourier sin sinusoides fijas, usar el motor generativo
+        spec_gen = {
+            "engine": "fourier_generative",
+            "prompt": question,
+            "title": "Análisis generativo de Transformada de Fourier",
         }
-        return compile_visualization_spec(spec, sim_id=sim_id, param_overrides=parameters)
+        return compile_visualization_spec(spec_gen, sim_id=sim_id, param_overrides=parameters)
 
     # 6. Distribuciones de probabilidad (Gaussiana, Maxwell-Boltzmann)
     if any(k in q for k in ("maxwell-boltzmann", "maxwell boltzmann")):
