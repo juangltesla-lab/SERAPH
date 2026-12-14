@@ -1,0 +1,9 @@
+{
+  "id": "seraph-ophanim",
+  "name": "SERAPH Neural Archive — Ophanim",
+  "version": "1.0.0",
+  "minAppVersion": "1.6.0",
+  "description": "Segundo cerebro científico OPHANIM integrado con SERAPH: visualización radial, grafos semánticos, árboles de investigación, competencias y sincronización bidireccional.",
+  "author": "Juan Andrés & SERAPH",
+  "isDesktopOnly": true
+}
