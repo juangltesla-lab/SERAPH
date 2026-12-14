@@ -135,6 +135,16 @@ def archive_search(
         return _handle_archive_exc(exc)
 
 
+@router.get("/api/archive/notes/active")
+async def archive_get_active_note_endpoint(
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    try:
+        return await asyncio.to_thread(engine.get_active_note)
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
 @router.get("/api/archive/notes/{note_id:path}")
 async def archive_read_note(
     note_id: str,
@@ -704,16 +714,6 @@ async def archive_open_note_endpoint(
             wait_ack_s=float(body.get("wait_ack_s") or 2.5),
             actor=str(body.get("actor") or "seraph"),
         )
-    except Exception as exc:
-        return _handle_archive_exc(exc)
-
-
-@router.get("/api/archive/notes/active")
-async def archive_get_active_note_endpoint(
-    engine: NeuralArchiveEngine = Depends(_require_local_auth),
-) -> Any:
-    try:
-        return await asyncio.to_thread(engine.get_active_note)
     except Exception as exc:
         return _handle_archive_exc(exc)
 

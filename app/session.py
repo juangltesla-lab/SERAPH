@@ -3232,11 +3232,13 @@ class Session:
                     record(self.turn, "executive_cycle", turn_marks["tool_execution_ms"], "ok" if exec_out["ok"] else "warn", exec_out["status"])
                     await self.send("executive_goal", goal=exec_out["goal"], evidences=exec_out["evidences"], status=exec_out["status"])
                     reply_txt = str(exec_out.get("reply") or "").strip()
-                    clean_reply, _ = validate_speech_text(reply_txt)
-                    await self.send("subtitle", text=clean_reply)
-                    if speak and clean_reply and not self._audio_output_muted:
+                    await self.send("subtitle", text=reply_txt)
+                    if speak and reply_txt and not self._audio_output_muted:
+                        # Evitar que los guiones bajos de nombres de archivo/rutas se lean como «sub»
+                        spoken_exec = re.sub(r"([A-Za-z0-9])_([A-Za-z0-9])", r"\1 \2", reply_txt)
+                        clean_reply, _ = validate_speech_text(spoken_exec)
                         t_tts0 = time.perf_counter()
-                        await self._speak_serialized(clean_reply, lang=self.active_language)
+                        await self._speak_serialized(clean_reply or spoken_exec, lang=self.active_language)
                         turn_marks["first_audio_ms"] = (time.perf_counter() - t_tts0) * 1000.0
                     turn_marks["total_visible_ms"] = (time.perf_counter() - self.started) * 1000.0
                     record_turn_pipeline(
