@@ -74,17 +74,17 @@ async def archive_health(engine: NeuralArchiveEngine = Depends(_require_local_au
 
 
 @router.get("/api/archive/dashboard")
-async def archive_dashboard(engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> dict[str, Any]:
+def archive_dashboard(engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> dict[str, Any]:
     return engine.get_dashboard_summary()
 
 
 @router.get("/api/archive/startup-brief")
-async def archive_startup_brief(engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> dict[str, Any]:
+def archive_startup_brief(engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> dict[str, Any]:
     return engine.get_startup_brief()
 
 
 @router.get("/api/archive/graph")
-async def archive_graph(
+def archive_graph(
     domain: str | None = Query(default=None),
     include_index_boiler: bool = Query(default=False),
     include_archived: bool = Query(default=False),
@@ -101,7 +101,7 @@ async def archive_graph(
 
 
 @router.get("/api/archive/timeline")
-async def archive_timeline(
+def archive_timeline(
     limit: int = Query(default=80, ge=1, le=300),
     engine: NeuralArchiveEngine = Depends(_require_local_auth),
 ) -> dict[str, Any]:
@@ -109,7 +109,7 @@ async def archive_timeline(
 
 
 @router.post("/api/archive/sync")
-async def archive_sync(
+def archive_sync(
     body: dict[str, Any] | None = None,
     engine: NeuralArchiveEngine = Depends(_require_local_auth),
 ) -> dict[str, Any]:
@@ -121,7 +121,7 @@ async def archive_sync(
 
 
 @router.post("/api/archive/search")
-async def archive_search(
+def archive_search(
     body: dict[str, Any],
     engine: NeuralArchiveEngine = Depends(_require_local_auth),
 ) -> Any:
@@ -215,7 +215,7 @@ async def archive_get_project(project_id: str, engine: NeuralArchiveEngine = Dep
 
 
 @router.get("/api/archive/projects/{project_id}/tree")
-async def archive_get_project_tree(project_id: str, engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
+def archive_get_project_tree(project_id: str, engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> Any:
     try:
         return engine.get_project_tree(project_id)
     except Exception as exc:
@@ -274,7 +274,7 @@ async def archive_register_contradiction(
 
 
 @router.get("/api/archive/competencies")
-async def archive_competency_tree(
+def archive_competency_tree(
     domain: str | None = Query(default=None),
     engine: NeuralArchiveEngine = Depends(_require_local_auth),
 ) -> dict[str, Any]:
@@ -674,7 +674,7 @@ async def archive_reopen_milestone(
 
 
 @router.post("/api/archive/obsidian-event")
-async def archive_obsidian_event(
+def archive_obsidian_event(
     body: dict[str, Any],
     engine: NeuralArchiveEngine = Depends(_require_local_auth),
 ) -> dict[str, Any]:
@@ -685,6 +685,53 @@ async def archive_obsidian_event(
         old_path=str(body.get("old_path") or ""),
         correlation_id=str(body.get("correlation_id") or ""),
     )
+
+
+@router.post("/api/archive/notes/open")
+async def archive_open_note_endpoint(
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    try:
+        return await asyncio.to_thread(
+            engine.open_note,
+            str(body.get("target") or ""),
+            note_id=str(body.get("note_id") or ""),
+            rel_path=str(body.get("rel_path") or ""),
+            request_id=str(body.get("request_id") or ""),
+            action_id=str(body.get("action_id") or ""),
+            preserve_ophanim=bool(body.get("preserve_ophanim", True)),
+            wait_ack_s=float(body.get("wait_ack_s") or 2.5),
+            actor=str(body.get("actor") or "seraph"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.get("/api/archive/notes/active")
+async def archive_get_active_note_endpoint(
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    try:
+        return await asyncio.to_thread(engine.get_active_note)
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/notes/open-ack")
+def archive_note_open_ack_endpoint(
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    return engine.events.record_note_open_ack(body, source="obsidian")
+
+
+@router.post("/api/archive/notes/active-report")
+def archive_active_note_report_endpoint(
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    return engine.events.record_active_note_report(body, source="obsidian")
 
 
 async def serve_archive_ws(websocket: WebSocket) -> None:
@@ -741,7 +788,8 @@ async def serve_archive_ws(websocket: WebSocket) -> None:
                 if mtype == "ping":
                     await websocket.send_json({"type": "pong", "seq": engine.events.current_seq})
                 elif mtype == "vault_event":
-                    engine.notify_obsidian_vault_event(
+                    await asyncio.to_thread(
+                        engine.notify_obsidian_vault_event,
                         str(data.get("event") or "modify"),
                         str(data.get("rel_path") or ""),
                         old_path=str(data.get("old_path") or ""),
@@ -750,6 +798,12 @@ async def serve_archive_ws(websocket: WebSocket) -> None:
                 elif mtype == "workspace_context":
                     patch = data.get("context") if isinstance(data.get("context"), dict) else data
                     engine.update_workspace_context(patch, source=client_kind)
+                elif mtype == "note_open_ack":
+                    ack = data.get("ack") if isinstance(data.get("ack"), dict) else data
+                    engine.events.record_note_open_ack(ack, source=client_kind)
+                elif mtype == "active_note_report":
+                    rep = data.get("report") if isinstance(data.get("report"), dict) else data
+                    engine.events.record_active_note_report(rep, source=client_kind)
 
         send_task = asyncio.create_task(_sender())
         recv_task = asyncio.create_task(_receiver())

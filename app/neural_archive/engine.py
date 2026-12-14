@@ -979,6 +979,378 @@ class NeuralArchiveEngine:
             "event_seq": ev["seq"],
         }
 
+    def resolve_note_for_open(
+        self,
+        *,
+        target: str = "",
+        note_id: str = "",
+        rel_path: str = "",
+    ) -> dict[str, Any]:
+        """Resuelve una nota real en el índice y disco sin crear ni inventar archivos (Sección 6)."""
+        import unicodedata
+
+        def _nf(s: str) -> str:
+            t = "".join(c for c in unicodedata.normalize("NFD", str(s or "").strip()) if not unicodedata.combining(c))
+            return re.sub(r"\s+", " ", t).strip().lower()
+
+        def _verify_on_disk(note: dict[str, Any]) -> dict[str, Any] | None:
+            rp = str(note.get("rel_path") or "").replace("\\", "/")
+            if not rp:
+                return None
+            try:
+                norm_rel, full = self.vault_io.resolve_safe_path(rp)
+            except Exception:
+                return None
+            if not full.is_file():
+                return None
+            return {
+                "note_id": str(note.get("note_id") or ""),
+                "rel_path": norm_rel,
+                "title": str(note.get("title") or full.stem),
+                "domain": str(note.get("domain") or ""),
+                "status": str(note.get("status") or ""),
+            }
+
+        # 1. Resolución directa por note_id
+        if note_id:
+            found = self.indexer.get_note(str(note_id).strip())
+            if found:
+                ver = _verify_on_disk(found)
+                if ver:
+                    return {"ok": True, "status": "resolved", "note": ver}
+                return {"ok": False, "status": "not_found", "exists": False, "error": f"El archivo '{found.get('rel_path')}' ya no existe en disco.", "related": []}
+
+        # 2. Resolución directa por rel_path exacto (verificando pertenencia a la bóveda autorizada)
+        cand_rel = str(rel_path or (target if target.lower().endswith(".md") else "")).replace("\\", "/").strip()
+        if cand_rel:
+            try:
+                norm_rel, full = self.vault_io.resolve_safe_path(cand_rel)
+                if full.is_file():
+                    by_path = self.indexer.get_note_by_path(norm_rel)
+                    if by_path:
+                        return {"ok": True, "status": "resolved", "note": _verify_on_disk(by_path)}
+                    return {
+                        "ok": True,
+                        "status": "resolved",
+                        "note": {"note_id": "", "rel_path": norm_rel, "title": full.stem, "domain": "", "status": ""},
+                    }
+            except PathSecurityError as exc:
+                return {"ok": False, "status": "path_not_authorized", "exists": False, "error": str(exc), "related": []}
+            except Exception:
+                pass
+
+        # 3. Buscar en el índice por nombre de archivo, título o FTS
+        q = str(target or rel_path or note_id).strip()
+        q_clean = q[:-3] if q.lower().endswith(".md") else q
+        qf = _nf(q_clean)
+        all_notes = self.indexer.list_notes(include_archived=False, include_templates=False, include_index_boiler=False, limit=1500)
+
+        # Coincidencias exactas por nombre de archivo o título
+        exact_matches: list[dict[str, Any]] = []
+        for n in all_notes:
+            rp = str(n.get("rel_path") or "")
+            fname = rp.rsplit("/", 1)[-1]
+            stem = fname[:-3] if fname.lower().endswith(".md") else fname
+            if q and (
+                rp.lower() == q.lower()
+                or fname.lower() == q.lower()
+                or _nf(stem) == qf
+                or _nf(n.get("title") or "") == qf
+            ):
+                ver = _verify_on_disk(n)
+                if ver:
+                    exact_matches.append(ver)
+
+        if len(exact_matches) == 1:
+            return {"ok": True, "status": "resolved", "note": exact_matches[0]}
+        if len(exact_matches) > 1:
+            return {
+                "ok": False,
+                "status": "ambiguous",
+                "exists": True,
+                "error": f"Existen {len(exact_matches)} notas con coincidencia exacta para «{q}».",
+                "options": exact_matches[:8],
+                "related": exact_matches[:8],
+            }
+
+        # Si el usuario pidió explícitamente un archivo .md concreto y no existe -> NO sustituir silenciosamente por otro archivo!
+        if q.lower().endswith(".md"):
+            tokens = [t for t in re.split(r"[\s_\-./]+", q_clean) if len(t) >= 3]
+            related: list[dict[str, Any]] = []
+            seen_rel: set[str] = set()
+            for tok in tokens[:4]:
+                for hit in self.indexer.search_fts(tok, limit=6):
+                    ver = _verify_on_disk(hit)
+                    if ver and ver["rel_path"] not in seen_rel:
+                        seen_rel.add(ver["rel_path"])
+                        related.append(ver)
+            return {
+                "ok": False,
+                "status": "not_found",
+                "exists": False,
+                "error": f"El documento «{q}» no existe en Neural Archive ni en el índice de la bóveda.",
+                "related": related[:5],
+            }
+
+        # Coincidencias por título parcial o FTS para consultas por nombre natural
+        fts_hits = self.indexer.search_fts(q_clean, limit=12) if q_clean else []
+        verified_hits: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for h in fts_hits:
+            ver = _verify_on_disk(h)
+            if ver and ver["rel_path"] not in seen_ids:
+                seen_ids.add(ver["rel_path"])
+                verified_hits.append(ver)
+
+        # Priorizar coincidencia única donde el título contiene la frase exacta
+        title_contains = [v for v in verified_hits if qf and qf in _nf(v["title"])]
+        if len(title_contains) == 1:
+            return {"ok": True, "status": "resolved", "note": title_contains[0]}
+        if len(verified_hits) == 1:
+            return {"ok": True, "status": "resolved", "note": verified_hits[0]}
+        if len(title_contains) > 1:
+            return {
+                "ok": False,
+                "status": "ambiguous",
+                "exists": True,
+                "error": f"Hay {len(title_contains)} notas coincidentes con «{q}».",
+                "options": title_contains[:8],
+                "related": title_contains[:8],
+            }
+        if verified_hits:
+            return {
+                "ok": False,
+                "status": "ambiguous",
+                "exists": True,
+                "error": f"No hubo coincidencia exacta para «{q}», pero encontré {len(verified_hits)} notas relacionadas.",
+                "options": verified_hits[:8],
+                "related": verified_hits[:8],
+            }
+        return {
+            "ok": False,
+            "status": "not_found",
+            "exists": False,
+            "error": f"No encontré ninguna nota real coincidente con «{q}» en Neural Archive.",
+            "related": [],
+        }
+
+    def open_note(
+        self,
+        target: str = "",
+        *,
+        note_id: str = "",
+        rel_path: str = "",
+        request_id: str = "",
+        action_id: str = "",
+        preserve_ophanim: bool = True,
+        wait_ack_s: float = 2.5,
+        actor: str = "seraph",
+    ) -> dict[str, Any]:
+        """Abre un documento Markdown real en Obsidian con verificación correlacionada por request_id/action_id (Sección 6)."""
+        import time as _time
+        import uuid as _uuid
+
+        req_id = str(request_id or f"req-{_uuid.uuid4().hex[:10]}")
+        act_id = str(action_id or f"act-{_uuid.uuid4().hex[:8]}")
+        vault_id = self.vault_root.name
+        now_utc = datetime.now(timezone.utc).isoformat()
+
+        # Pasos 1–3: Resolver existencia real en índice y bóveda autorizada
+        resolved = self.resolve_note_for_open(target=target, note_id=note_id, rel_path=rel_path)
+        if not resolved.get("ok"):
+            return {
+                "ok": False,
+                "confirmed": False,
+                "visible": False,
+                "status": resolved.get("status") or "not_found",
+                "exists": bool(resolved.get("exists", False)),
+                "request_id": req_id,
+                "action_id": act_id,
+                "vault_id": vault_id,
+                "note_id": str(note_id or ""),
+                "rel_path": str(rel_path or ""),
+                "active_file": "",
+                "active_leaf": "",
+                "timestamp": now_utc,
+                "error": str(resolved.get("error") or "Nota no encontrada."),
+                "options": resolved.get("options") or [],
+                "related": resolved.get("related") or [],
+                "obsidian_connected": self.events.obsidian_connected,
+                "queued_for_reconnect": False,
+            }
+
+        note = resolved["note"]
+        canon_id = note["note_id"]
+        canon_rel = note["rel_path"]
+        canon_title = note["title"]
+        obsidian_uri = f"obsidian://open?vault={quote(vault_id)}&file={quote(canon_rel)}"
+
+        payload = {
+            "request_id": req_id,
+            "action_id": act_id,
+            "vault_id": vault_id,
+            "note_id": canon_id,
+            "rel_path": canon_rel,
+            "title": canon_title,
+            "preserve_ophanim": bool(preserve_ophanim),
+        }
+        ev = self.events.publish(
+            "note.open_requested",
+            payload,
+            entity_id=canon_id or canon_rel,
+            source=actor,
+            correlation_id=req_id,
+            queue_if_offline=True,
+        )
+
+        # Si el plugin no está conectado -> queda en cola (JAMÁS marcar como abierto/confirmado)
+        if not self.events.obsidian_connected:
+            return {
+                "ok": False,
+                "confirmed": False,
+                "visible": False,
+                "status": "QUEUED",
+                "exists": True,
+                "request_id": req_id,
+                "action_id": act_id,
+                "vault_id": vault_id,
+                "note_id": canon_id,
+                "rel_path": canon_rel,
+                "title": canon_title,
+                "active_file": "",
+                "active_leaf": "",
+                "timestamp": now_utc,
+                "error": "El plugin de Obsidian no está conectado; la apertura quedó en cola sin confirmación visible.",
+                "obsidian_connected": False,
+                "queued_for_reconnect": True,
+                "obsidian_uri": obsidian_uri,
+                "event_seq": ev["seq"],
+            }
+
+        # Paso 7–8: Esperar confirmación correlacionada ESTRICTAMENTE por request_id + action_id + rel_path
+        deadline = _time.monotonic() + max(0.05, float(wait_ack_s))
+        while True:
+            for item in self.events.replay_since(ev["seq"]):
+                itype = item.get("type")
+                if itype not in {"note.open_confirmed", "note.open_failed"}:
+                    continue
+                if item.get("source") != "obsidian":
+                    continue
+                pl = item.get("payload") or {}
+                if pl.get("request_id") != req_id or pl.get("action_id") != act_id:
+                    continue
+                ack_rel = str(pl.get("rel_path") or "").replace("\\", "/")
+                ack_active = str(pl.get("active_file") or "").replace("\\", "/")
+                if itype == "note.open_failed" or pl.get("error"):
+                    return {
+                        "ok": False,
+                        "confirmed": False,
+                        "visible": False,
+                        "status": "FAILED",
+                        "exists": True,
+                        "request_id": req_id,
+                        "action_id": act_id,
+                        "vault_id": str(pl.get("vault_id") or vault_id),
+                        "note_id": canon_id,
+                        "rel_path": canon_rel,
+                        "title": canon_title,
+                        "active_file": ack_active,
+                        "active_leaf": str(pl.get("active_leaf") or ""),
+                        "timestamp": str(pl.get("timestamp") or datetime.now(timezone.utc).isoformat()),
+                        "error": str(pl.get("error") or "Obsidian reportó un error al abrir el documento."),
+                        "obsidian_connected": self.events.obsidian_connected,
+                        "queued_for_reconnect": False,
+                        "obsidian_uri": obsidian_uri,
+                        "event_seq": ev["seq"],
+                    }
+                # Verificar que el archivo activo reportado coincide realmente con la nota solicitada
+                matches_requested = (ack_active.lower() == canon_rel.lower()) and (not ack_rel or ack_rel.lower() == canon_rel.lower())
+                if matches_requested:
+                    vis = bool(pl.get("visible", False))
+                    return {
+                        "ok": True,
+                        "confirmed": True,
+                        "visible": vis,
+                        "status": "VERIFIED",
+                        "exists": True,
+                        "request_id": req_id,
+                        "action_id": act_id,
+                        "vault_id": str(pl.get("vault_id") or vault_id),
+                        "note_id": canon_id,
+                        "rel_path": canon_rel,
+                        "title": canon_title,
+                        "active_file": ack_active,
+                        "active_leaf": str(pl.get("active_leaf") or ""),
+                        "timestamp": str(pl.get("timestamp") or datetime.now(timezone.utc).isoformat()),
+                        "error": "",
+                        "obsidian_connected": self.events.obsidian_connected,
+                        "queued_for_reconnect": False,
+                        "obsidian_uri": obsidian_uri,
+                        "event_seq": ev["seq"],
+                    }
+            if _time.monotonic() >= deadline:
+                break
+            _time.sleep(0.03)
+
+        return {
+            "ok": False,
+            "confirmed": False,
+            "visible": False,
+            "status": "TIMEOUT",
+            "exists": True,
+            "request_id": req_id,
+            "action_id": act_id,
+            "vault_id": vault_id,
+            "note_id": canon_id,
+            "rel_path": canon_rel,
+            "title": canon_title,
+            "active_file": "",
+            "active_leaf": "",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "error": "Tiempo de espera agotado sin confirmación correlacionada de Obsidian.",
+            "obsidian_connected": self.events.obsidian_connected,
+            "queued_for_reconnect": False,
+            "obsidian_uri": obsidian_uri,
+            "event_seq": ev["seq"],
+        }
+
+    def get_active_note(self, *, refresh_timeout_s: float = 0.8) -> dict[str, Any]:
+        """Consulta el documento Markdown activo real en Obsidian (Sección 6)."""
+        import time as _time
+        import uuid as _uuid
+
+        req_id = f"actnote-{_uuid.uuid4().hex[:8]}"
+        live_confirmed = False
+        if self.events.obsidian_connected and refresh_timeout_s > 0:
+            ev = self.events.publish("active_note.requested", {"request_id": req_id}, source="seraph", correlation_id=req_id)
+            deadline = _time.monotonic() + float(refresh_timeout_s)
+            while _time.monotonic() < deadline:
+                for item in self.events.replay_since(ev["seq"]):
+                    if item.get("type") == "active_note.reported" and item.get("source") == "obsidian":
+                        pl = item.get("payload") or {}
+                        if pl.get("request_id") == req_id:
+                            live_confirmed = True
+                            break
+                if live_confirmed:
+                    break
+                _time.sleep(0.03)
+
+        ctx = self.events.get_workspace_context()
+        active_file = str(ctx.get("active_file") or "")
+        note_meta = self.indexer.get_note_by_path(active_file) if active_file else None
+        return {
+            "ok": bool(active_file) or self.events.obsidian_connected,
+            "obsidian_connected": self.events.obsidian_connected,
+            "live_confirmed": live_confirmed,
+            "vault_id": self.vault_root.name,
+            "active_file": active_file,
+            "active_leaf": str(ctx.get("active_leaf") or ""),
+            "note_id": str((note_meta or {}).get("note_id") or ctx.get("active_note_id") or ""),
+            "title": str((note_meta or {}).get("title") or (active_file.rsplit("/", 1)[-1][:-3] if active_file.endswith(".md") else active_file)),
+            "visible": bool(ctx.get("active_file_visible", False)),
+            "timestamp": str(ctx.get("active_file_updated_utc") or datetime.now(timezone.utc).isoformat()),
+        }
+
     def focus_node(
         self,
         target: str,

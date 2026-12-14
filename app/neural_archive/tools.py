@@ -5,7 +5,11 @@ ejecutar realmente la herramienta, verificar su resultado y confirmar éxito o f
 """
 from __future__ import annotations
 
+import asyncio
 import re
+import sys
+import threading
+import time
 from typing import Any
 
 from .engine import NeuralArchiveEngine, get_neural_archive_engine
@@ -162,7 +166,19 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
         res = _eng(ctx).get_pending_tasks(project=args.get("project"))
         return _wrap(res, f"{res.get('count', 0)} tareas pendientes encontradas en Neural Archive.")
 
+    async def run_visual_action(name: str, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        # El WebSocket que recibe la confirmación comparte bucle con las herramientas.
+        custom = ctx.get("archive_engine")
+        out = await asyncio.to_thread(
+            execute_archive_fast_command, {"tool_name": name, "tool_args": args},
+            engine=custom if isinstance(custom, NeuralArchiveEngine) else None,
+        )
+        return _wrap({**out["result"], "ok": out["ok"]}, out["reply"])
+
     async def h_open_view(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        # Una nota se abre en su propia pestaña y no emite el acuse de un modo 3D.
+        if str(args.get("view_id") or "").strip().lower() != "note":
+            return await run_visual_action("archive.open_view", args, ctx)
         res = _eng(ctx).open_view(
             str(args.get("view_id") or "ophanim"),
             args.get("context") if isinstance(args.get("context"), dict) else {},
@@ -179,17 +195,53 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
         return _wrap(res, f"Hito {res['milestone_id']} reabierto ({res['status']}).")
 
     async def h_focus_node(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
-        res = _eng(ctx).focus_node(
-            str(args.get("target") or args.get("node_id") or ""),
-            mode=args.get("mode"),
-            domain=args.get("domain"),
-            actor="seraph",
-        )
-        return _wrap(res, f"Enfoque 3D solicitado sobre «{res.get('title') or res.get('target')}» en Ophanim.")
+        target = args.get("target") or args.get("node_id") or ""
+        return await run_visual_action("archive.focus_node", {**args, "target": target}, ctx)
 
     async def h_get_workspace_context(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         res = _eng(ctx).get_workspace_context()
-        return _wrap(res, f"Contexto actual de Ophanim: modo={res.get('mode')}, nodo={res.get('selected_id') or 'ninguno'}.")
+        return _wrap(res, f"Contexto actual de Ophanim: modo={res.get('mode')}, nodo={res.get('selected_id') or 'ninguno'}, nota activa={res.get('active_file') or 'ninguna'}.")
+
+    async def h_list_notes(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        eng = _eng(ctx)
+        notes = eng.indexer.list_notes(
+            domain=args.get("domain"),
+            status=args.get("status"),
+            project=args.get("project"),
+            include_archived=bool(args.get("include_archived", False)),
+            include_templates=False,
+            include_index_boiler=False,
+            limit=int(args.get("limit") or 20),
+        )
+        folder_q = str(args.get("folder") or "").replace("\\", "/").strip().lower()
+        if folder_q:
+            notes = [n for n in notes if folder_q in str(n.get("rel_path") or "").lower()]
+        items = [
+            {
+                "note_id": n["note_id"],
+                "rel_path": n["rel_path"],
+                "title": n["title"],
+                "domain": n.get("domain") or "",
+                "status": n.get("status") or "",
+            }
+            for n in notes
+        ]
+        titles = ", ".join(it["title"] for it in items[:6]) or "ninguna"
+        return _wrap({"ok": True, "count": len(items), "notes": items}, f"{len(items)} notas en Neural Archive: {titles}.")
+
+    async def h_open_note(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        return await run_visual_action("archive.open_note", args, ctx)
+
+    async def h_get_active_note(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        eng = _eng(ctx)
+        res = await asyncio.to_thread(eng.get_active_note, refresh_timeout_s=float(args.get("refresh_timeout_s") or 0.8))
+        if res.get("active_file"):
+            msg = f"Documento activo en Obsidian: «{res['title']}» ({res['active_file']})."
+        elif res.get("obsidian_connected"):
+            msg = "Obsidian está conectado, pero no hay ningún documento Markdown activo en este momento."
+        else:
+            msg = "Obsidian no está conectado; no puedo comprobar el documento activo en vivo."
+        return _wrap(res, msg)
 
     async def h_create_research_line(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         res = _eng(ctx).create_research_line(
@@ -963,6 +1015,50 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
             },
             handler=h_get_epistemic_history,
         ),
+        ToolSpec(
+            name="archive.list_notes",
+            family="archive",
+            permission="reversible",
+            description="Lista notas reales de Neural Archive con sus note_id y rel_path canónicos filtrables por dominio, proyecto, carpeta o estado.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "domain": {"type": "string"},
+                    "project": {"type": "string"},
+                    "folder": {"type": "string"},
+                    "status": {"type": "string"},
+                    "limit": {"type": "integer"},
+                },
+            },
+            handler=h_list_notes,
+        ),
+        ToolSpec(
+            name="archive.open_note",
+            family="archive",
+            permission="reversible",
+            description="Abre un documento Markdown REAL en una pestaña de Obsidian (preservando Ophanim) y espera confirmación correlacionada con active_file.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Título, nombre de archivo (.md) o consulta de la nota"},
+                    "note_id": {"type": "string", "description": "Identificador canónico de la nota"},
+                    "rel_path": {"type": "string", "description": "Ruta relativa canónica dentro de la bóveda"},
+                    "preserve_ophanim": {"type": "boolean"},
+                },
+            },
+            handler=h_open_note,
+        ),
+        ToolSpec(
+            name="archive.get_active_note",
+            family="archive",
+            permission="reversible",
+            description="Consulta qué documento Markdown está activo actualmente en Obsidian mediante la API del plugin.",
+            parameters={
+                "type": "object",
+                "properties": {"refresh_timeout_s": {"type": "number"}},
+            },
+            handler=h_get_active_note,
+        ),
     ]
     for spec in tools:
         registry.register(spec)
@@ -977,11 +1073,83 @@ def _fold_text(text: str) -> str:
     return re.sub(r"[¿?¡!.,;]+$", "", clean).strip().lower()
 
 
+def _desktop_archive_request(q: str, original: str) -> dict[str, Any] | None:
+    """Órdenes acotadas al archivo. No ejecutar acciones sugeridas en explicaciones."""
+    def command(name: str, **args: Any) -> dict[str, Any]:
+        return {"action": "archive_tool", "tool_name": "archive." + name, "tool_args": args,
+                "intent_class": "ACTION", "requires_ack": False}
+
+    prefix = r"^(?:(?:seraf|oye|por favor|ahora|necesito que|quiero que|puedes|podrias|puedas)[ ,¿?]+)*"
+    q = re.sub(prefix, "", q)
+    q = re.sub(r"[, ]+(?:por favor|porfa)$", "", q)
+    # Solo en órdenes de lectura. Nunca normalizar el cuerpo de una nota dictada.
+    if re.match(r"^(?:(?:no[, ]+)?(?:mejor[, ]+)+)?(?:abre|abrir|muestra|muestrame|enfoca|centra|busca|consulta|que|dime|llevame|quiero ver)\b", q):
+        q = re.sub(r"^(?:no[, ]+)?(?:mejor[, ]+)+", "", q)
+        q = re.sub(r"\bobsidiana\b", "obsidian", q)
+        q = re.sub(r"\b(?:off?ani[mn]?|ophani[mn]?|ofanim)\b", "ophanim", q)
+        q = re.sub(r"\b(muestrame|muestra|busca|enfoca)(?:[ ,]+\1)+\b", r"\1", q)
+        q = re.sub(r"[, ]+(?:por favor|porfa)[, ]+", " ", q)
+        q = re.sub(r"\ben (?:la )?(?:representacion|vista|interfaz|ventana|grafo) de ", "en ", q)
+        q = re.sub(r"\ben (?:en )+", "en ", q)
+        q = re.sub(r"\bobsidian(?: de)? ophanim\b", "ophanim", q)
+        if q in {"abre obsidian", "abrir obsidian", "muestrame obsidian"}:
+            return {**command("open_view", view_id="ophanim", context={}), "open_desktop_workspace":True}
+    archive = r"(?:(?:mi|el|la|tu)\s+)?(?:neural archive|archivo neuronal|boveda|obsidian|ophanim)"
+    location = rf"(?:en|de|del|desde)\s+{archive}"
+    scoped = bool(re.search(rf"\b{archive}\b", q))
+    clean = re.sub(rf"[, ]*{location}\b[,: ]*", " ", q).strip()
+    if scoped:
+        if re.fullmatch(r"(?:que (?:hay|tengo|tenemos)|dame (?:un |el )?resumen|resume|estado|muestrame (?:el )?resumen)", clean):
+            return command("summary")
+        if re.fullmatch(r"(?:lista|muestra|muestrame|dime|cuales son|que) (?:mis |los |las )?(?:proyectos|investigaciones)(?: (?:tengo|hay|activos|activas|en curso))?", clean):
+            return command("projects")
+        if re.fullmatch(r"(?:que tengo pendiente|(?:dime|lista|muestrame|muestra) (?:mis |las )?(?:tareas|pendientes)(?: pendientes)?)", clean):
+            return command("get_pending_tasks")
+        m = re.fullmatch(r"(?:busca(?:me|r)?|encuentra|consulta|que (?:hay|tengo|tenemos|sabes)|revisa) (?:todas las |las |mis )?(?:notas? )?(?:sobre |de |acerca de |relacionadas con )?(.+)", clean)
+        if m:
+            return command("search", query=m[1].strip(), limit=8, prefer_title=True)
+        # Separación estricta (Sección 6): abrir una NOTA/DOCUMENTO abre el Markdown real (archive.open_note),
+        # mientras enfocar o abrir un NODO/CÚMULO/DOMINIO/RAMA opera sobre la vista 3D de Ophanim (archive.focus_node).
+        m_open_doc = re.fullmatch(r"(?:abre|abrir|abreme|muestra|muestrame|lee|leer) (?:la |el )?(?:nota|documento|apunte|archivo) (?:llamada |titulada |de |sobre )?(.+)", clean)
+        if m_open_doc:
+            return command("open_note", target=m_open_doc[1].strip(), preserve_ophanim=True)
+        m = re.fullmatch(r"(?:abre|muestra|muestrame|enfoca|centra|enfocar|llevame a) (?:el |la )?(?:nodo |cumulo |dominio |rama |proyecto )?(?:de |sobre )?(.+)", clean)
+        if m and (re.search(r"\b(?:nodo|cumulo|dominio|rama)\b", clean) or clean.startswith(("enfoca", "centra"))):
+            return command("focus_node", target=m[1].strip(), mode="ophanim")
+        if re.match(r"^(?:abre|muestra|muestrame|quiero ver|llevame a) ",clean):
+            topic = re.sub(r"^(?:abre|muestra|muestrame|quiero ver|llevame a) (?:mis? |nuestro |nuestra |el |la |los |las )?", "", clean)
+            if topic and not re.search(r"\b(?:arbol|brain|universo|universe|research|competencias|timeline|cronologia|linea de tiempo|cerebro|grafo|proyecto phi|ultima sesion|modo|ophanim|obsidian|neural archive|boveda)\b",topic):
+                return command("locate", topic=topic)
+        # Conservar mayúsculas, acentos y contenido del dictado.
+        new = re.fullmatch(rf"(?:crea|crear|guarda|registra) (?:una |la )?nota (?:{location} )?(?:llamada |titulada |sobre )?(.+?)(?: {location})?", q)
+        if new and not re.search(r"\b(?:no|nunca|tampoco)\s+(?:crea|guarda|registra)", q):
+            raw = original.strip().rstrip("?!.,; ")
+            base = raw.lower().find("nota ")
+            if base >= 0:
+                title_start = base + new.start(1) - q.index("nota ")
+                content = raw[title_start:title_start + len(new[1])].strip()
+                title, _, body = content.partition(":")
+                if title.strip():
+                    return command("create_note", title=title.strip(), type="concept", body=body.strip() or "# " + title.strip())
+    m = re.fullmatch(r"(?:abre|muestra|muestrame|cambia al?|ve al?|pon|activa|llevame al?) (?:el |la )?(?:vista |modo )?(brain|universe|universo|research|competencias|timeline|linea de tiempo|cronologia|ophanim)", clean)
+    if m and (scoped or m[1] in {"brain", "universe", "research", "ophanim", "timeline"}):
+        mode = {"brain": "neural-brain", "universe": "knowledge-universe", "universo": "knowledge-universe",
+                "research": "research-tree", "competencias": "competency-tree", "ophanim": "ophanim"}.get(m[1], "timeline")
+        return {**command("open_view", view_id=mode, context={}), "open_desktop_workspace": mode == "ophanim"}
+    return None
+
+
 def parse_archive_fast_command(text: str) -> dict[str, Any] | None:
     """Enruta determinísticamente órdenes directas de Neural Archive por voz o texto."""
     q = _fold_text(text)
     if not q:
         return None
+
+    from app.system_agent import is_desktop_os_agent_enabled
+    if is_desktop_os_agent_enabled():
+        direct = _desktop_archive_request(q, text)
+        if direct:
+            return direct
 
     # 1. Abrir o actualizar árbol de competencias (por dominio opcional)
     m_comp_open = re.search(
@@ -1195,14 +1363,25 @@ def parse_archive_fast_command(text: str) -> dict[str, Any] | None:
             "intent_class": "ACTION",
             "requires_ack": False,
         }
-    if re.search(r"\b(?:abre|abreme|muestra|muestrame)\s+(?:el\s+)?(?:neural\s+archive|ophanim|panel\s+ophanim|boveda\s+en\s+obsidian)\b", q):
+    # Las transcripciones pueden repetir el nombre después de «por favor».
+    if re.fullmatch(
+        r"(?:(?:por favor|ahora|necesito que|quiero que|puedes|podrias|puedas|seraf)[ ,]+)*"
+        r"(?:abre|abreme|abrir|abras|muestra|muestrame|inicia)\s+(?:(?:el|la)\s+)?"
+        r"(?:obsidian|neural archive|ophanim|panel ophanim|boveda en obsidian)"
+        r"(?:[ ,.;]+(?:por favor|porfa|ahora|obsidian))*", q
+    ):
         return {
             "action": "archive_tool",
             "tool_name": "archive.open_view",
             "tool_args": {"view_id": "ophanim", "context": {}},
+            "open_desktop_workspace": True,
             "intent_class": "ACTION",
             "requires_ack": False,
         }
+    if re.search(r"\b(?:abre|abreme|muestra|muestrame)\s+(?:el\s+)?(?:neural\s+archive|ophanim|panel\s+ophanim|boveda\s+en\s+obsidian)\b", q):
+        return {"action": "archive_tool", "tool_name": "archive.open_view",
+                "tool_args": {"view_id": "ophanim", "context": {}},
+                "intent_class": "ACTION", "requires_ack": False}
     if re.search(r"\b(?:abre|abreme|muestra|muestrame)\s+(?:el\s+)?(?:neural\s+brain|cerebro\s+neuronal|knowledge\s+graph|grafo\s+(?:de\s+conocimiento|cognitivo))\b", q):
         return {
             "action": "archive_tool",
@@ -1363,6 +1542,69 @@ def _resolve_entity_flexible(eng: NeuralArchiveEngine, query: str) -> dict[str, 
     return None
 
 
+def _open_desktop_workspace(eng: NeuralArchiveEngine) -> dict[str, Any] | None:
+    from app.system_agent import is_desktop_os_agent_enabled
+    if sys.platform != "win32" or not is_desktop_os_agent_enabled():
+        return None
+    from app.desktop.workspace import WorkspaceLayoutManager
+    from app.system_agent.agent import get_system_agent
+    from app.system_agent.permissions import AuthorityLevel
+    permissions = get_system_agent(archive_engine=eng).permissions
+    for action in ("os.launch_app", "os.control_window"):
+        permissions.authorize(action, AuthorityLevel.L2_DAILY_OP, origin="user", target="obsidian", mutating=True)
+    mgr = WorkspaceLayoutManager()
+    if mgr.find_target_windows()["seraph"]:
+        return mgr.open_workspace(wait_seraph_s=0)
+    return mgr.ensure_obsidian_open(vault_name=eng.vault_root.name)
+
+
+_workspace_lock = threading.Lock()
+_workspace_worker: threading.Thread | None = None
+_workspace_last = 0.0
+
+
+def _wake_workspace(eng: NeuralArchiveEngine) -> None:
+    """La cola del bus conserva el orden mientras Electron inicia. No bloquear la voz."""
+    global _workspace_worker, _workspace_last
+    if sys.platform != "win32":
+        return
+
+    def launch() -> None:
+        import logging
+        try:
+            result = _open_desktop_workspace(eng)
+            if result and not result.get("ok"):
+                logging.getLogger(__name__).warning("No se confirmó la distribución de Workspace")
+        except Exception:
+            logging.getLogger(__name__).exception("No se pudo abrir Workspace")
+
+    with _workspace_lock:
+        if _workspace_worker and (_workspace_worker.is_alive() or time.monotonic() - _workspace_last < 12):
+            return
+        _workspace_last = time.monotonic()
+        _workspace_worker = threading.Thread(target=launch, daemon=True, name="OphanimWorkspace")
+        _workspace_worker.start()
+
+
+def _confirmed_view(eng: NeuralArchiveEngine, result: dict[str, Any], timeout: float = 3.0) -> bool:
+    """Exigir un contexto nuevo de Ophanim posterior a la solicitud."""
+    mode = {"graph": "neural-brain", "dashboard": "ophanim"}.get(result["view_id"], result["view_id"])
+    deadline = time.monotonic() + timeout
+    while True:
+        for event in eng.events.replay_since(result["event_seq"]):
+            payload = event["payload"]
+            if (event["type"] == "workspace.context.changed" and event["source"] == "obsidian"
+                    and payload.get("mode") == mode
+                    and payload.get("view_seq", None if "scene" in payload else result["event_seq"]) == result["event_seq"]
+                    and eng.events.obsidian_connected):
+                if "scene" in payload:
+                    result["scene"] = payload["scene"]
+                return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.08)
+
+
 def execute_archive_fast_command(cmd: dict[str, Any], engine: NeuralArchiveEngine | None = None) -> dict[str, Any]:
     """Ejecuta realmente la herramienta de Neural Archive (o System Agent Desktop si aplica) con confirmación verificable."""
     tname = str(cmd.get("tool_name") or "")
@@ -1378,17 +1620,190 @@ def execute_archive_fast_command(cmd: dict[str, Any], engine: NeuralArchiveEngin
     eng = engine or get_neural_archive_engine(start_watcher=True)
     args = dict(cmd.get("tool_args") or {})
     try:
+        if tname == "archive.locate":
+            topic = str(args["topic"])
+            terms = re.split(r"\s+(?:relacionad[oa]s? con|vinculad[oa]s? (?:con|a)|acerca de|sobre)\s+", topic, maxsplit=1)
+            graph = eng.indexer.get_graph_snapshot(include_templates=False, include_index_boiler=False, max_nodes=1500)
+            names = {n["id"]: n["title"] for n in graph["nodes"]}
+            def matches(term):
+                wanted = set(_fold_text(term).split()) - {"de","del","el","la","los","las","y","en","a"}
+                if not wanted:
+                    return []
+                return sorted((nid for nid, title in names.items() if wanted <= set(_fold_text(title).split())),
+                              key=lambda nid: (_fold_text(names[nid]) != _fold_text(term), len(names[nid])))
+            targets = matches(terms[-1])
+            if not targets:
+                return execute_archive_fast_command({"tool_name":"archive.search","tool_args":{"query":topic}},engine=eng)
+            if len(targets)>1 and _fold_text(names[targets[0]]) != terms[-1]:
+                options = ", ".join(names[n] for n in targets[:3])
+                return {"ok":False,"result":{"options":targets[:3]},"reply":f"Encontré varias coincidencias. ¿Cuál quieres enfocar entre {options}?"}
+            target = targets[0]
+            adjacent = {e["source"] if e["target"] == target else e["target"] for e in graph["edges"]
+                        if target in (e["source"],e["target"])}
+            detail = ""
+            if len(terms)>1:
+                linked = [n for n in matches(terms[0]) if n in adjacent]
+                if linked:
+                    target = linked[0]
+                    detail = f" Hay un enlace directo con {names[targets[0]]}."
+                else:
+                    detail = f" No encontré un enlace directo con «{terms[0]}» en el grafo."
+            related = [names[e["target"]] for e in graph["edges"] if e["source"] == target and e["relation"] == "requires" and e["target"] in names]
+            if related:
+                detail += " Prerrequisitos registrados: " + ", ".join(related[:4]) + "."
+            out = execute_archive_fast_command({"tool_name":"archive.focus_node",
+                "tool_args":{"target":target,"mode":"ophanim"}},engine=engine)
+            out["reply"] += detail
+            return out
+        if tname in {"archive.summary", "archive.projects"}:
+            projects = eng.list_projects()
+            active = [p for p in projects if (p.get("project_state") or p.get("status")) not in
+                      {"completed", "suspended", "closed", "discarded", "archived"}]
+            titles = ", ".join(p["title"] for p in active[:5])
+            reply = f"Hay {len(active)} proyectos e investigaciones en curso."
+            if titles:
+                reply += f" Entre ellos, {titles}."
+            if tname == "archive.summary":
+                pending = eng.get_pending_tasks()
+                reply += f" Tienes {pending['count']} tareas pendientes."
+                if pending.get("tasks"):
+                    reply += " " + pending["tasks"][0]["text"]
+            return {"ok": True, "reply": reply, "result": {"projects": active}}
         if tname == "archive.open_view":
-            eng.sync_incremental()
+            cold = engine is None and not eng.events.obsidian_connected
+            if cold:
+                _wake_workspace(eng)
+            workspace = _open_desktop_workspace(eng) if not cold and cmd.get("open_desktop_workspace") else None
+            if workspace is not None and not workspace.get("ok"):
+                return {"ok": False, "result": workspace,
+                        "reply": "No pude confirmar la apertura de la bóveda y la distribución de las ventanas."}
+            # El watcher se ocupa de indexar. Cambiar de vista no requiere releer el disco.
             res = eng.open_view(str(args.get("view_id") or "ophanim"), args.get("context"))
-            conn_msg = "abierta en Obsidian" if res["obsidian_connected"] else "encolada para abrirse al conectar Obsidian"
-            return {"ok": True, "result": res, "reply": f"Vista {res['view_id']} de Neural Archive {conn_msg}."}
+            confirmed = bool(res["obsidian_connected"]) and _confirmed_view(eng, res, timeout=1.5)
+            # Igual que focus_node, aceptar la entrega en cola sin prometer que ya se vio.
+            queued = bool(res.get("queued_for_reconnect")) and not confirmed
+            res.update(ok=confirmed or queued, confirmed=confirmed, obsidian_connected=eng.events.obsidian_connected)
+            if confirmed:
+                label = {"neural-brain": "Brain", "knowledge-universe": "Universe", "research-tree": "Investigación",
+                         "competency-tree": "Competencias", "timeline": "Línea de tiempo", "ophanim": "Ophanim",
+                         "graph": "Brain", "dashboard": "Ophanim"}.get(res["view_id"], res["view_id"])
+                reply = f"Obsidian confirmó la vista {label} de Neural Archive."
+                if res.get("scene", {}).get("visible") is False:
+                    reply = f"Obsidian activó {label} en segundo plano."
+            elif queued:
+                reply = "La vista quedó en cola hasta que Ophanim confirme la conexión."
+            elif res["obsidian_connected"]:
+                reply = "Obsidian está conectado, pero Ophanim no confirmó la vista solicitada."
+            else:
+                reply = "Ophanim no está conectado. No pude confirmar la solicitud."
+            return {"ok": res["ok"], "result": res, "reply": reply}
         if tname == "archive.focus_node":
-            res = eng.focus_node(str(args.get("target") or ""), mode=args.get("mode"), domain=args.get("domain"))
+            target = str(args.get("target") or "").strip()
+            if " " in target and not args.get("domain"):
+                exact = [n for n in eng.indexer.search_fts(target, limit=40)
+                         if _fold_text(n["title"]) == _fold_text(target) and n.get("status") != "archived"]
+                if len(exact) == 1:
+                    target = exact[0]["note_id"]
+                elif len(exact) > 1:
+                    return {"ok": False, "result": {"options": exact},
+                            "reply": "Hay varias notas con ese título. Indícame la carpeta para elegir la correcta."}
+            if engine is None and not eng.events.obsidian_connected:
+                _wake_workspace(eng)
+            res = eng.focus_node(target, mode=args.get("mode"), domain=args.get("domain"))
             if not res.get("ok"):
                 return {"ok": False, "result": res, "reply": f"No encontré el nodo o cúmulo «{args.get('target')}» en Neural Archive."}
-            conn_msg = "enfocado en Obsidian Ophanim" if res["obsidian_connected"] else "encolado para enfocar al conectar Obsidian"
-            return {"ok": True, "result": res, "reply": f"Cúmulo/nodo «{res['title']}» {conn_msg}."}
+            if not res.get("node_id") and res.get("domain"):
+                res["title"] = {
+                    "physics": "Física", "mathematics": "Matemáticas", "astronomy": "Astronomía",
+                    "research-projects": "Investigación", "engineering": "Ingeniería", "electronics": "Electrónica",
+                    "computing": "Computación", "ai": "Inteligencia artificial", "photonics": "Fotónica",
+                    "emerging-tech": "Tecnologías emergentes", "academic": "Formación", "library-memory": "Biblioteca",
+                }.get(res["domain"], res["title"])
+            if not res["obsidian_connected"]:
+                res.update(queued_for_reconnect=True, confirmed=False)
+                return {"ok": True, "result": res, "reply": f"Enfoque de «{res['title']}» en cola hasta que se conecte Ophanim."}
+            deadline = time.monotonic() + 1.25
+            state = ""
+            background = False
+            while time.monotonic() < deadline:
+                for ev in eng.events.replay_since(res["event_seq"]):
+                    data = ev["payload"]
+                    if (ev["source"] == "obsidian" and ev["type"] == "workspace.context.changed"
+                            and data.get("focus_seq") == res["event_seq"]
+                            and (not res.get("node_id") or data.get("selected_id") == res["node_id"])):
+                        state = data.get("focus_state", "selected")
+                        background = data.get("scene", {}).get("visible") is False
+                        if background or data.get("scene", {}).get("context_lost"):
+                            state = "selected"
+                if state == "rendered" or (state == "selected" and background):
+                    break
+                if state == "selected":
+                    deadline = min(deadline, time.monotonic() + 0.72)
+                time.sleep(0.025)
+            if state == "selected":
+                res.update(confirmed=False, selected=True)
+                if background:
+                    return {"ok": True, "result": res,
+                            "reply": f"Seleccioné «{res['title']}» en Ophanim. La vista está en segundo plano."}
+                return {"ok": True, "result": res,
+                        "reply": f"Ophanim seleccionó «{res['title']}». Aún no confirmó el encuadre."}
+            confirmed = state == "rendered"
+            res.update(confirmed=confirmed, ok=confirmed)
+            msg = f"Ophanim enfocó «{res['title']}»." if confirmed else f"Encontré «{res['title']}», pero Ophanim no confirmó el enfoque."
+            return {"ok": confirmed, "result": res, "reply": msg}
+        if tname == "archive.open_note":
+            cold = engine is None and not eng.events.obsidian_connected
+            if cold:
+                _wake_workspace(eng)
+            res = eng.open_note(
+                str(args.get("target") or ""),
+                note_id=str(args.get("note_id") or ""),
+                rel_path=str(args.get("rel_path") or ""),
+                request_id=str(args.get("request_id") or ""),
+                action_id=str(args.get("action_id") or ""),
+                preserve_ophanim=bool(args.get("preserve_ophanim", True)),
+                wait_ack_s=float(args.get("wait_ack_s") or (0.2 if cold else 2.5)),
+            )
+            if res.get("confirmed"):
+                vis_note = "" if res.get("visible") else " (en segundo plano)"
+                reply = f"Obsidian confirmó la apertura de la nota «{res['title']}» ({res['active_file']}){vis_note}."
+                return {"ok": True, "result": res, "reply": reply}
+            if res.get("status") == "not_found":
+                rels = res.get("related") or []
+                if rels:
+                    alt_titles = ", ".join(f"«{r['title']}»" for r in rels[:4])
+                    reply = f"{res['error']} No lo crearé automáticamente. Notas reales relacionadas disponibles: {alt_titles}."
+                else:
+                    reply = f"{res['error']} No se encontró ninguna nota relacionada y no se creó ningún archivo."
+                return {"ok": False, "result": res, "reply": reply}
+            if res.get("status") == "ambiguous":
+                opts = res.get("options") or []
+                opt_titles = ", ".join(f"«{o['title']}»" for o in opts[:4])
+                reply = f"{res['error']} Opciones reales: {opt_titles}. Indícame cuál prefieres o dime «cualquiera»."
+                return {"ok": False, "result": res, "reply": reply}
+            if res.get("queued_for_reconnect"):
+                reply = f"La apertura de «{res['title']}» quedó en cola hasta que Obsidian conecte y confirme la pestaña activa."
+                return {"ok": False, "result": res, "reply": reply}
+            reply = str(res.get("error") or f"No pude confirmar la apertura de la nota en Obsidian.")
+            return {"ok": False, "result": res, "reply": reply}
+        if tname == "archive.list_notes":
+            notes = eng.indexer.list_notes(
+                domain=args.get("domain"),
+                status=args.get("status"),
+                project=args.get("project"),
+                include_archived=False,
+                include_templates=False,
+                include_index_boiler=False,
+                limit=int(args.get("limit") or 15),
+            )
+            items = [{"note_id": n["note_id"], "rel_path": n["rel_path"], "title": n["title"], "domain": n.get("domain") or "", "status": n.get("status") or ""} for n in notes]
+            titles = ", ".join(it["title"] for it in items[:6]) or "ninguna"
+            return {"ok": True, "result": {"count": len(items), "notes": items}, "reply": f"Hay {len(items)} notas disponibles en Neural Archive: {titles}."}
+        if tname == "archive.get_active_note":
+            res = eng.get_active_note(refresh_timeout_s=float(args.get("refresh_timeout_s") or 0.8))
+            if res.get("active_file"):
+                return {"ok": True, "result": res, "reply": f"La nota activa en Obsidian es «{res['title']}» ({res['active_file']})."}
+            return {"ok": False, "result": res, "reply": "No hay una nota Markdown activa confirmada en Obsidian en este momento."}
         if tname == "archive.get_workspace_context":
             res = eng.get_workspace_context()
             return {"ok": True, "result": res, "reply": f"Ophanim está en modo {res.get('mode')} (nodo activo: {res.get('selected_title') or res.get('selected_id') or 'ninguno'})."}
@@ -1498,14 +1913,31 @@ def execute_archive_fast_command(cmd: dict[str, Any], engine: NeuralArchiveEngin
             return {"ok": True, "result": res, "reply": f"Actualizado «{found['title']}» en Neural Archive (rev {res['revision']})."}
         if tname == "archive.search":
             flt = args.get("filters") if isinstance(args.get("filters"), dict) else None
-            res = eng.search(str(args.get("query") or ""), filters=flt, limit=int(args.get("limit") or 8))
+            query = str(args.get("query") or "")
+            limit = int(args.get("limit") or 8)
+            exact = []
+            if args.get("prefer_title") and query and not flt:
+                # Evitar cargar el modelo semántico si el título ya identifica una nota.
+                candidates = eng.indexer.search_fts(query, limit=40)
+                exact = [n for n in candidates if _fold_text(n["title"]) == _fold_text(query)
+                         and n.get("status") != "archived"][:limit]
+            if exact:
+                res = {"ok":True, "query":query, "results":exact, "count":len(exact), "model_id":"title-fts"}
+                eng.events.publish("search.completed", {"query": query, "count":len(exact),
+                    "hit_ids":[n["note_id"] for n in exact], "model_id":"title-fts"},source="engine")
+            else:
+                res = eng.search(query, filters=flt, limit=limit)
             hits = res.get("results") or []
             if not hits:
                 return {"ok": True, "result": res, "reply": f"No encontré notas sobre «{args.get('query')}» en Neural Archive."}
             if args.get("focus_top"):
                 eng.focus_node(hits[0]["note_id"])
             top_titles = ", ".join(h["title"] for h in hits[:4])
-            return {"ok": True, "result": res, "reply": f"Encontré {len(hits)} notas en Neural Archive: {top_titles}."}
+            if exact:
+                reply = f"Coincidencia de título en Neural Archive: {top_titles}."
+            else:
+                reply = f"Encontré {len(hits)} notas en Neural Archive: {top_titles}."
+            return {"ok": True, "result": res, "reply": reply}
         if tname == "archive.get_learning_dependencies":
             dom_f = args.get("domain_filter")
             res = eng.get_learning_dependencies(str(args.get("concept_id") or ""), domain_filter=dom_f)

@@ -48,6 +48,12 @@ CANONICAL_EVENT_TYPES: frozenset[str] = frozenset(
         "seraph.disconnected",
         "operation.completed",
         "operation.failed",
+        # Integración documental real con Obsidian y confirmaciones correlacionadas (Sección 6)
+        "note.open_requested",
+        "note.open_confirmed",
+        "note.open_failed",
+        "active_note.requested",
+        "active_note.reported",
         # Compatibilidad con comandos de vista
         "open_view",
     }
@@ -115,6 +121,11 @@ class ArchiveEventBus:
             "quality": "balanced",
             "updated_utc": "",
             "client": "none",
+            "active_file": "",
+            "active_leaf": "",
+            "active_note_id": "",
+            "active_file_visible": False,
+            "active_file_updated_utc": "",
         }
 
     def subscribe(self, loop: asyncio.AbstractEventLoop, *, is_obsidian: bool = False) -> asyncio.Queue[dict[str, Any]]:
@@ -244,11 +255,28 @@ class ArchiveEventBus:
 
     def update_workspace_context(self, patch: dict[str, Any], *, source: str = "obsidian", correlation_id: str = "") -> dict[str, Any]:
         with self._lock:
-            for key in ("mode", "selected_id", "selected_title", "selected_rel_path", "domain_filter", "project_id", "quality", "client"):
+            for key in (
+                "mode", "selected_id", "selected_title", "selected_rel_path",
+                "domain_filter", "project_id", "quality", "client",
+                "active_file", "active_leaf", "active_note_id", "active_file_visible",
+            ):
                 if key in patch:
                     self._workspace_context[key] = patch[key]
+            if "active_file" in patch:
+                self._workspace_context["active_file_updated_utc"] = datetime.now(timezone.utc).isoformat()
             self._workspace_context["updated_utc"] = datetime.now(timezone.utc).isoformat()
             snap = dict(self._workspace_context)
+            scene = patch.get("scene")
+            if isinstance(scene, dict):
+                snap["scene"] = {k: scene[k] for k in ("visible", "running", "context_lost", "frame_age_ms", "fps")
+                                 if type(scene.get(k)) in (bool, int)}
+            # Solo para este evento. Una selección posterior no debe confirmar una orden antigua.
+            if isinstance(patch.get("focus_seq"), int):
+                snap["focus_seq"] = patch["focus_seq"]
+                if patch.get("focus_state") in ("selected", "rendered"):
+                    snap["focus_state"] = patch["focus_state"]
+            if isinstance(patch.get("view_seq"), int):
+                snap["view_seq"] = patch["view_seq"]
         self.publish(
             "workspace.context.changed",
             snap,
@@ -257,6 +285,65 @@ class ArchiveEventBus:
             correlation_id=correlation_id,
         )
         return snap
+
+    def record_note_open_ack(self, ack: dict[str, Any], *, source: str = "obsidian") -> dict[str, Any]:
+        """Registra una confirmación correlacionada de apertura de documento Markdown en Obsidian (Sección 6)."""
+        ok = bool(ack.get("ok", not bool(ack.get("error"))))
+        payload = {
+            "request_id": str(ack.get("request_id") or ""),
+            "action_id": str(ack.get("action_id") or ""),
+            "vault_id": str(ack.get("vault_id") or ""),
+            "note_id": str(ack.get("note_id") or ""),
+            "rel_path": str(ack.get("rel_path") or "").replace("\\", "/"),
+            "active_file": str(ack.get("active_file") or "").replace("\\", "/"),
+            "active_leaf": str(ack.get("active_leaf") or ""),
+            "visible": bool(ack.get("visible", False)),
+            "timestamp": str(ack.get("timestamp") or datetime.now(timezone.utc).isoformat()),
+            "error": str(ack.get("error") or ""),
+            "ok": ok,
+        }
+        if ok and payload["active_file"]:
+            with self._lock:
+                self._workspace_context["active_file"] = payload["active_file"]
+                self._workspace_context["active_leaf"] = payload["active_leaf"]
+                self._workspace_context["active_note_id"] = payload["note_id"]
+                self._workspace_context["active_file_visible"] = payload["visible"]
+                self._workspace_context["active_file_updated_utc"] = payload["timestamp"]
+        ev_type = "note.open_confirmed" if ok else "note.open_failed"
+        return self.publish(
+            ev_type,
+            payload,
+            entity_id=payload["note_id"] or payload["rel_path"],
+            source=source,
+            correlation_id=payload["request_id"],
+        )
+
+    def record_active_note_report(self, report: dict[str, Any], *, source: str = "obsidian") -> dict[str, Any]:
+        """Registra el documento Markdown activo real reportado por la API de Obsidian."""
+        payload = {
+            "request_id": str(report.get("request_id") or ""),
+            "vault_id": str(report.get("vault_id") or ""),
+            "active_file": str(report.get("active_file") or "").replace("\\", "/"),
+            "active_leaf": str(report.get("active_leaf") or ""),
+            "note_id": str(report.get("note_id") or ""),
+            "visible": bool(report.get("visible", False)),
+            "timestamp": str(report.get("timestamp") or datetime.now(timezone.utc).isoformat()),
+            "error": str(report.get("error") or ""),
+        }
+        with self._lock:
+            self._workspace_context["active_file"] = payload["active_file"]
+            self._workspace_context["active_leaf"] = payload["active_leaf"]
+            if payload["note_id"]:
+                self._workspace_context["active_note_id"] = payload["note_id"]
+            self._workspace_context["active_file_visible"] = payload["visible"]
+            self._workspace_context["active_file_updated_utc"] = payload["timestamp"]
+        return self.publish(
+            "active_note.reported",
+            payload,
+            entity_id=payload["note_id"] or payload["active_file"],
+            source=source,
+            correlation_id=payload["request_id"],
+        )
 
 
 def _put_nowait_drop_oldest(q: asyncio.Queue[dict[str, Any]], item: dict[str, Any]) -> None:
@@ -304,11 +391,15 @@ class VaultPollingWatcher:
             self._thread.join(timeout=3.0)
 
     def _run(self) -> None:
+        delay = self.interval_s
         while not self._stop.is_set():
             try:
                 res = self._sync_fn()
                 if res.get("added") or res.get("updated") or res.get("deleted"):
+                    delay = self.interval_s
                     self._on_change(res)
+                else:
+                    delay = min(max(self.interval_s, 2.5), delay * 1.5)
             except Exception:
                 pass
-            self._stop.wait(self.interval_s)
+            self._stop.wait(delay)

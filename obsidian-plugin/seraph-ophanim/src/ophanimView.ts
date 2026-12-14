@@ -71,6 +71,10 @@ export class OphanimView extends ItemView {
   private modeButtons: Map<ArchiveViewMode, HTMLButtonElement> = new Map();
   private tabButtons: Map<InspectorMode, HTMLButtonElement> = new Map();
   private refreshDebounce: number | null = null;
+  private refreshing: Promise<void> | null = null;
+  private refreshAgain = false;
+  private focusGeneration = 0;
+  private recording = false;
   private keydownHandlerBound: ((e: KeyboardEvent) => void) | null = null;
 
   constructor(leaf: WorkspaceLeaf, private deps: OphanimHostDeps) {
@@ -201,6 +205,23 @@ export class OphanimView extends ItemView {
     this.hudPillEl = bottomBar.createDiv({ cls: "seraph-hud-pill", text: "Inicializando motor 3D…" });
 
     const bottomActions = bottomBar.createDiv({ cls: "seraph-hud-actions" });
+    const back = bottomActions.createEl("button", { cls:"seraph-icon-btn", text:"↶", title:"Volver al encuadre anterior" });
+    back.onclick = () => { this.scene3d?.backToOverview(); this.setInspectorOpen(false); };
+    const clip = bottomActions.createEl("button",{cls:"seraph-icon-btn",text:"◉",title:"Grabar 15 s de la escena 3D sin audio en la carpeta de capturas de Ophanim"});
+    clip.onclick = async () => {
+      if (this.recording || !this.scene3d) return;
+      this.recording=true;
+      clip.setText("15 s");
+      try {
+        const video=await this.scene3d.captureClip();
+        const folder = this.app.vault.configDir + "/ophanim-capturas";
+        if (!await this.app.vault.adapter.exists(folder)) await this.app.vault.adapter.mkdir(folder);
+        const file = folder + "/ophanim-" + Date.now() + ".webm";
+        await this.app.vault.adapter.writeBinary(file,video);
+        new Notice("Grabación guardada en " + file);
+      } catch(e) { new Notice("No se pudo guardar el vídeo. " + String(e)); }
+      finally { this.recording=false; clip.setText("◉"); }
+    };
     const zOut = bottomActions.createEl("button", { cls: "seraph-icon-btn", text: "−", title: "Alejar" });
     const zIn = bottomActions.createEl("button", { cls: "seraph-icon-btn", text: "+", title: "Acercar" });
     const isoBtn = bottomActions.createEl("button", { cls: "seraph-icon-btn", text: "Vecindario", title: "Aislar vecindario" });
@@ -268,6 +289,7 @@ export class OphanimView extends ItemView {
     this.scene3d.setReducedMotion(Boolean(settings.reducedMotion));
     this.scene3d.setShowLabels(settings.showLabels !== false);
     this.scene3d.setMaxNodes(settings.maxRenderedNodes || 1500);
+    this.scene3d.setBeatSeconds((settings as typeof settings & {beatSeconds?:number}).beatSeconds ?? 2.5);
     this.scene3d.start();
 
     // 7. Atajos de teclado dentro de la vista
@@ -330,7 +352,8 @@ export class OphanimView extends ItemView {
       // Continuar con refreshData()
     }
 
-    await this.refreshData();
+    // La vista local está lista. La red no debe bloquear la recepción de órdenes.
+    void this.refreshData().catch(() => this.onSeraphStatus(false));
   }
 
   async onClose(): Promise<void> {
@@ -346,7 +369,7 @@ export class OphanimView extends ItemView {
     this.scene3d = null;
   }
 
-  async setMode(mode: ArchiveViewMode): Promise<void> {
+  async setMode(mode: ArchiveViewMode, viewSeq?: number): Promise<void> {
     const clean = normalizeViewMode(mode);
     this.mode = clean;
     for (const [m, btn] of this.modeButtons.entries()) {
@@ -354,7 +377,7 @@ export class OphanimView extends ItemView {
     }
     this.scene3d?.setMode(clean);
     this.updateHud();
-    this.pushWorkspaceContext();
+    this.pushWorkspaceContext({view_seq: viewSeq});
   }
 
   private setInspectorOpen(open: boolean): void {
@@ -391,10 +414,12 @@ export class OphanimView extends ItemView {
     }
   }
 
-  private pushWorkspaceContext(): void {
+  private pushWorkspaceContext(ack: {view_seq?: number; focus_seq?: number; focus_state?: "selected" | "rendered"} = {}): void {
     const sel = this.findSelectedArchiveNode();
     this.deps.client.sendWorkspaceContext({
       mode: this.mode,
+      scene: this.scene3d?.renderStatus(),
+      ...ack,
       selected_id: this.selectedId,
       selected_title: sel?.title || "",
       selected_rel_path: sel?.rel_path || "",
@@ -443,6 +468,11 @@ export class OphanimView extends ItemView {
       return;
     }
 
+    if (msg.type === "note.open_requested") {
+      this.pushActivity("note.open_requested", `Abriendo nota Markdown: ${String(p.title || p.rel_path || eid)}`, eid);
+      return;
+    }
+
     if (msg.type === "open_view") {
       const vid = String(p.view_id || "ophanim");
       const ctx = (p.context as Record<string, unknown>) || {};
@@ -457,31 +487,40 @@ export class OphanimView extends ItemView {
           if (this.domainSelectEl) this.domainSelectEl.value = ctx.domain;
           this.scene3d?.setDomainFilter(ctx.domain);
         }
-        void this.setMode(normalizeViewMode(vid));
+        void this.setMode(normalizeViewMode(vid), msg.seq);
       }
       this.pushActivity("open_view", `SERAPH abrió vista ${vid}`);
       return;
     }
 
     if (msg.type === "workspace.focus_requested") {
+      const generation = ++this.focusGeneration;
+      const ack = () => {
+        if (!this.scene3d || generation !== this.focusGeneration) return;
+        this.pushWorkspaceContext({focus_seq:msg.seq, focus_state:"selected"});
+        this.scene3d.afterFocusRendered(() => {
+          if (generation === this.focusGeneration && this.selectedId === (p.node_id || null))
+            this.pushWorkspaceContext({focus_seq:msg.seq, focus_state:"rendered"});
+        });
+      };
       if (typeof p.mode === "string" && p.mode) {
         void this.setMode(normalizeViewMode(p.mode));
       }
       if (typeof p.node_id === "string" && p.node_id) {
         this.selectedId = p.node_id;
         const okFocus = this.scene3d?.focusNode(p.node_id);
-        this.openInspector("node");
+        if (okFocus) { ack(); this.openInspector("node"); }
         if (!okFocus) {
           // Si la vista se acaba de montar, esperar hidratación y re-enfocar el nodo
           void this.refreshData().then(() => {
-            if (this.selectedId === p.node_id) {
-              this.scene3d?.focusNode(p.node_id as string);
-              this.renderInspector();
+            if (generation===this.focusGeneration && this.selectedId===p.node_id && this.scene3d?.focusNode(p.node_id as string)) {
+              ack();
+              this.openInspector("node");
             }
           });
         }
       } else if (typeof p.domain === "string" && p.domain) {
-        this.scene3d?.focusDomain(p.domain);
+        if (this.scene3d?.focusDomain(p.domain)) { this.selectedId=null; this.setInspectorOpen(false); ack(); }
       }
       this.pushActivity("workspace.focus_requested", `Enfoque 3D: ${String(p.title || p.target || "")}`, eid);
       return;
@@ -510,6 +549,10 @@ export class OphanimView extends ItemView {
     if (msg.type === "note.created" || msg.type === "entity.created") {
       if (eid) this.scene3d?.triggerActivityPulse("create", [eid]);
       this.pushActivity(msg.type, `Nueva entidad: ${String(p.title || eid)}`, eid);
+    } else if (msg.type === "note.updated" || msg.type === "entity.unlinked" || msg.type === "branch.pruned") {
+      if (eid) this.scene3d?.triggerActivityPulse("update", [eid]);
+      this.pushActivity(msg.type, String(p.title || eid || msg.type), eid);
+      this.scheduleRefresh();
     } else if (msg.type === "entity.linked") {
       const ids = [String(p.source_id || ""), String(p.target_id || "")].filter(Boolean);
       this.scene3d?.triggerActivityPulse("link", ids);
@@ -565,6 +608,22 @@ export class OphanimView extends ItemView {
   }
 
   async refreshData(): Promise<void> {
+    if (this.refreshing) {
+      this.refreshAgain=true;
+      return this.refreshing;
+    }
+    this.refreshing=this.loadSnapshot();
+    try { await this.refreshing; }
+    finally {
+      this.refreshing=null;
+      if (this.refreshAgain && this.scene3d) {
+        this.refreshAgain=false;
+        this.scheduleRefresh();
+      }
+    }
+  }
+
+  private async loadSnapshot(): Promise<void> {
     const settings = this.deps.getSettings();
     const projectId = settings.selectedProjectId || "project-phi";
     const includeBoiler = !settings.hideBoilerplateIndexNodes;
@@ -581,16 +640,22 @@ export class OphanimView extends ItemView {
 
     if (online) {
       try {
-        const [d, g, r, c, tl, evs] = await Promise.all([
+        // El grafo es prioritario y puede llegar antes del resumen de la bóveda.
+        graph = await this.deps.client.getGraph(includeBoiler);
+        if (graph && this.scene3d && this.mode==="ophanim") {
+          this.graphData=graph;
+          this.scene3d.setData({graph});
+          this.updateHud();
+        }
+        const [d, r, c, tl, evs] = await Promise.all([
           this.deps.client.getDashboard(),
-          this.deps.client.getGraph(includeBoiler),
           this.deps.client.getResearchTree(projectId),
           this.deps.client.getCompetencies(),
           this.deps.client.getTimeline(),
-          this.deps.client.getRecentEvents(0, 25),
+          this.activityLog.length ? null : this.deps.client.getRecentEvents(0, 25),
         ]);
         dash = d;
-        graph = g;
+        if (!graph) graph = await this.deps.client.getGraph(includeBoiler);
         research = r;
         comp = c;
         timeline = tl?.items ?? [];
@@ -609,6 +674,7 @@ export class OphanimView extends ItemView {
       }
     }
 
+    if (!this.scene3d) return;
     if (!dash) dash = await this.deps.vaultReader.getDashboardSummary();
     if (!graph) graph = this.deps.vaultReader.getGraphSnapshot(!includeBoiler);
     if (!research) research = this.deps.vaultReader.getResearchTree(projectId);
@@ -651,8 +717,8 @@ export class OphanimView extends ItemView {
   private updateHud(): void {
     if (!this.hudPillEl) return;
     const dash = this.dashboardData;
-    const nodesN = dash?.graph_stats.substantive_nodes ?? this.graphData?.node_count ?? 0;
-    const edgesN = dash?.graph_stats.relations ?? this.graphData?.edge_count ?? 0;
+    const nodesN = this.graphData?.node_count ?? dash?.graph_stats.substantive_nodes ?? 0;
+    const edgesN = this.graphData?.edge_count ?? dash?.graph_stats.relations ?? 0;
     const resN = dash?.active_research.length ?? 0;
     const primaryRes =
       this.researchData && this.researchData.progress.total_milestones > 0
@@ -664,8 +730,10 @@ export class OphanimView extends ItemView {
     const fpsTxt = this.lastPerf ? ` · ${this.lastPerf.fps} FPS` : "";
     const syncLabel = this.seraphConnected ? "Live" : "Local";
     this.hudPillEl.setText(
-      `Entidades: ${nodesN} · Relaciones: ${edgesN} · Inv: ${resN} · Hitos: ${valMs}/${totMs} · Contradicciones: ${ctrN} · ${syncLabel}${fpsTxt}`
+      `${nodesN} entidades · ${edgesN} enlaces · ${syncLabel}${fpsTxt}`
     );
+    this.hudPillEl.title = `${resN} investigaciones · ${valMs}/${totMs} hitos · ${ctrN} contradicciones`;
+    this.hudPillEl.toggleClass("local", !this.seraphConnected);
   }
 
   private async handleSearchInput(): Promise<void> {
@@ -729,8 +797,21 @@ export class OphanimView extends ItemView {
   private async openNoteInObsidian(relPath: string): Promise<void> {
     const file = this.app.vault.getAbstractFileByPath(relPath);
     if (file instanceof TFile) {
-      const leaf = this.app.workspace.getLeaf(false);
-      await leaf.openFile(file);
+      // Abrir en pestaña nueva o reutilizar existente para preservar la vista Ophanim
+      let existingLeaf: WorkspaceLeaf | null = null;
+      this.app.workspace.iterateAllLeaves((l) => {
+        if (existingLeaf) return;
+        const v = l.view as { file?: TFile };
+        if (l.view?.getViewType?.() === "markdown" && v.file?.path === file.path) {
+          existingLeaf = l;
+        }
+      });
+      const leaf = existingLeaf || this.app.workspace.getLeaf("tab");
+      if (!existingLeaf) {
+        await leaf.openFile(file, { active: true });
+      }
+      this.app.workspace.revealLeaf(leaf);
+      this.app.workspace.setActiveLeaf(leaf, { focus: true });
     } else {
       new Notice(`Nota no encontrada en bóveda: ${relPath}`);
     }
@@ -1173,6 +1254,16 @@ export class OphanimView extends ItemView {
     const s = this.deps.getSettings();
     const card = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
     card.createDiv({ cls: "seraph-card-h", text: "Sincronización y diagnóstico real" });
+    const rhythm = card.createEl("label",{text:"Latido ambiental (segundos) "});
+    const interval = rhythm.createEl("input",{type:"number",attr:{min:"1.5", max:"6", step:"0.25"}});
+    const options = s as typeof s & {beatSeconds?:number};
+    interval.value = String(options.beatSeconds ?? 2.5);
+    interval.onchange=async () => {
+      if (!interval.checkValidity() || !interval.value) return;
+      options.beatSeconds=Number(interval.value);
+      this.scene3d?.setBeatSeconds(options.beatSeconds);
+      await this.deps.saveSettings();
+    };
     card.createDiv({ cls: "seraph-meta-line", text: `Estado: ${diag.connected ? "Conectado" : "Desconectado"}` });
     card.createDiv({ cls: "seraph-meta-line", text: `Detalle: ${diag.reason}` });
     card.createDiv({ cls: "seraph-meta-line", text: `Token local hallado: ${diag.tokenFound ? "Sí" : "No"}` });

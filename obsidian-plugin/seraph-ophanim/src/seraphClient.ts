@@ -343,6 +343,32 @@ export class SeraphArchiveClient {
     }
   }
 
+  sendNoteOpenAck(ack: Record<string, unknown>): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({ type: "note_open_ack", ack }));
+        return;
+      } catch {
+        // fallback HTTP
+      }
+    }
+    void this.reqJson("POST", "/api/archive/notes/open-ack", ack);
+  }
+
+  sendActiveNoteReport(report: Record<string, unknown>): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({ type: "active_note_report", report }));
+        return;
+      } catch {
+        // fallback HTTP
+      }
+    }
+    if (this.connected) {
+      void this.reqJson("POST", "/api/archive/notes/active-report", report);
+    }
+  }
+
   async getDashboard(): Promise<DashboardSummary | null> {
     return this.reqJson<DashboardSummary>("GET", "/api/archive/dashboard");
   }
