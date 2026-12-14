@@ -1235,6 +1235,15 @@ def is_executive_or_contextual_request(text: str, state: ExecutiveOperationalSta
             or _NOW_IN_OBSIDIAN_RE.match(q)
         ):
             return True
+    # Planificación semántica general (Sección 2): cubre formulaciones inéditas, corrupciones STT,
+    # continuidad tras interrupción, quejas de visibilidad, cronología filtrada, T(p,q), Fourier y astronomía.
+    try:
+        from .semantic_planner import semantic_planner
+        sem_plan = semantic_planner.plan_sync(text, state)
+        if sem_plan is not None and sem_plan.resolved_intent != "conversation" and (sem_plan.actions or sem_plan.ambiguities):
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -1626,6 +1635,20 @@ def plan_executive_goal(
                     [_act(1, "Enfocar ventana activa", "os.control_window", {"target": wt, "action": "focus"}, criteria="window_verified")],
                 )
 
+    # ------------------------------------------------------------------
+    # Planificador semántico general (Sección 2): cuando la vía determinista directa
+    # no resolvió la intención completa, aplicar análisis de marcos semánticos.
+    # ------------------------------------------------------------------
+    try:
+        from .semantic_planner import semantic_planner
+        sem_plan = semantic_planner.plan_sync(text, state)
+        if sem_plan is not None and sem_plan.resolved_intent != "conversation" and sem_plan.actions:
+            sem_goal = sem_plan.to_executive_goal(request_id=req_id)
+            if sem_goal is not None:
+                return sem_goal
+    except Exception:
+        pass
+
     return None
 
 
@@ -1693,16 +1716,31 @@ class ExecutiveCycleRunner:
         ctx: dict[str, Any],
         *,
         is_cancelled: Any = None,
+        max_replans: int = 2,
     ) -> dict[str, Any]:
-        """Ejecuta el plan completo con observación, verificación, autocorrección acotada e idempotencia."""
+        """Ejecuta el plan completo: INTERPRETAR → PLANIFICAR → VALIDAR PERTINENCIA →
+        EJECUTAR → OBSERVAR → VERIFICAR → CORREGIR/REPLANIFICAR → COMPLETAR (Sección 3)."""
+        from .tool_pertinence import tool_pertinence_guard
+
         self.state.set_active_goal(goal)
         goal.status = ExecutiveGoalState.EXECUTING
         step_outputs: dict[str, dict[str, Any]] = {}
         evidences: list[ActionEvidence] = []
         replies: list[str] = []
+        seen_signatures: set[str] = set()
+        replans_used = 0
         t_all0 = time.perf_counter()
+        session_obj = ctx.get("session") if isinstance(ctx, dict) else None
+        exec_ctx = dict(ctx or {})
+        exec_ctx.setdefault("user_text", goal.original_request)
+        exec_ctx.setdefault("active_goal", goal)
+        self.state.record_decision("cycle_start", goal.objective, request_id=goal.request_id, goal_id=goal.goal_id)
 
-        for action in goal.actions:
+        idx_action = 0
+        while idx_action < len(goal.actions):
+            action = goal.actions[idx_action]
+            idx_action += 1
+
             if callable(is_cancelled) and is_cancelled():
                 action.status = ExecutiveGoalState.INTERRUPTED
                 goal.status = ExecutiveGoalState.INTERRUPTED
@@ -1718,6 +1756,7 @@ class ExecutiveCycleRunner:
                 action.status = ExecutiveGoalState.FAILED
                 ev = ActionEvidence(
                     request_id=goal.request_id,
+                    goal_id=goal.goal_id,
                     action_id=action.action_id,
                     tool_name=action.tool_name,
                     stage=ActionStage.PLANNED,
@@ -1736,6 +1775,7 @@ class ExecutiveCycleRunner:
                 action.status = ExecutiveGoalState.FAILED
                 ev = ActionEvidence(
                     request_id=goal.request_id,
+                    goal_id=goal.goal_id,
                     action_id=action.action_id,
                     tool_name=action.tool_name,
                     stage=ActionStage.PLANNED,
@@ -1746,6 +1786,52 @@ class ExecutiveCycleRunner:
                 action.evidence = ev
                 evidences.append(ev)
                 replies.append(hydrate_err)
+                step_outputs[action.action_id] = {"ok": False, "_step_usable": False, "data": {}}
+                continue
+
+            # Prevención de bucles (idempotencia por firma herramienta + args)
+            sig = f"{action.tool_name}:{sorted((str(k), repr(v)) for k, v in args.items())}"
+            if sig in seen_signatures:
+                action.status = ExecutiveGoalState.BLOCKED
+                ev = ActionEvidence(
+                    request_id=goal.request_id,
+                    goal_id=goal.goal_id,
+                    action_id=action.action_id,
+                    tool_name=action.tool_name,
+                    stage=ActionStage.PLANNED,
+                    ok=False,
+                    observed_result="loop_prevented",
+                    verification_method="loop_guard",
+                    error="Se evitó repetir una operación idéntica en bucle.",
+                    summary="Evité repetir la misma operación sin cambios.",
+                )
+                action.evidence = ev
+                evidences.append(ev)
+                step_outputs[action.action_id] = {"ok": False, "_step_usable": False, "data": {}}
+                continue
+            seen_signatures.add(sig)
+
+            # Compuerta obligatoria de pertinencia ANTES de ejecutar (P0.1)
+            pert = tool_pertinence_guard.evaluate(
+                action.tool_name,
+                args,
+                user_text=str(exec_ctx.get("user_text") or goal.original_request),
+                active_goal=goal,
+                executive_state=self.state,
+                source="executive_cycle",
+            )
+            if not pert.allowed:
+                action.status = ExecutiveGoalState.BLOCKED
+                ev = self.state.record_tool_outcome(
+                    action.tool_name,
+                    args,
+                    {"ok": False, "state": "rejected_impertinent", "error": pert.reason, "summary": pert.reason, "data": {}},
+                    request_id=goal.request_id,
+                    goal_id=goal.goal_id,
+                    action_id=action.action_id,
+                )
+                action.evidence = ev
+                evidences.append(ev)
                 step_outputs[action.action_id] = {"ok": False, "_step_usable": False, "data": {}}
                 continue
 
@@ -1760,7 +1846,7 @@ class ExecutiveCycleRunner:
                 exec_id = f"{action.action_id}-a{attempt}"
                 try:
                     res = await asyncio.wait_for(
-                        self.registry.execute(action.tool_name, args, ctx, execution_id=exec_id),
+                        self.registry.execute(action.tool_name, args, exec_ctx, execution_id=exec_id),
                         timeout=action.timeout_s,
                     )
                 except asyncio.TimeoutError:
@@ -1771,14 +1857,24 @@ class ExecutiveCycleRunner:
                         "summary": f"Tiempo de espera agotado ejecutando {action.tool_name}.",
                         "data": {"timeout": True},
                     }
+                # Si la herramienta produjo ui_events y hay sesión real conectada, despachar y esperar ACK
+                confs: list[dict[str, Any]] = []
+                if session_obj is not None and isinstance(res.get("ui_events"), list) and res.get("ui_events") and hasattr(session_obj, "_dispatch_ui_events"):
+                    try:
+                        action.status = ExecutiveGoalState.WAITING_FOR_EVIDENCE
+                        confs = await session_obj._dispatch_ui_events(res["ui_events"])
+                    except Exception:
+                        confs = []
                 dur_ms = (time.perf_counter() - t0) * 1000.0
-                final_res = res
+                final_res = {**res, "frontend_confirmations": confs} if confs else res
                 final_ev = self.state.record_tool_outcome(
                     action.tool_name,
                     args,
-                    res,
+                    final_res,
                     request_id=goal.request_id,
+                    goal_id=goal.goal_id,
                     action_id=action.action_id,
+                    expected_result=action.success_criteria,
                     duration_ms=dur_ms,
                 )
 
@@ -1796,26 +1892,47 @@ class ExecutiveCycleRunner:
 
                 # Errores deterministas que NO deben reintentarse en bucle
                 err_code = str(data.get("status") or data.get("reason") or res.get("state") or "").lower()
-                if err_code in {"not_found", "ambiguous", "permission_denied", "untrusted_origin", "read_only_mode", "emergency_stop", "path_not_authorized"}:
+                if err_code in {"not_found", "ambiguous", "permission_denied", "untrusted_origin", "read_only_mode", "emergency_stop", "path_not_authorized", "rejected_impertinent", "mission_unavailable"}:
                     action.status = ExecutiveGoalState.FAILED
                     break
 
-                # CORREGIR: si falló una acción transitoria de ventana o foco, pequeña pausa y reintento acotado
                 if attempt < attempts_allowed:
                     await asyncio.sleep(0.25)
 
             assert final_ev is not None
             action.evidence = final_ev
-            if action.status == ExecutiveGoalState.EXECUTING:
+            if action.status in {ExecutiveGoalState.EXECUTING, ExecutiveGoalState.WAITING_FOR_EVIDENCE}:
                 action.status = ExecutiveGoalState.VERIFIED if final_ev.verified else (ExecutiveGoalState.QUEUED if final_ev.queued else ExecutiveGoalState.FAILED)
 
+            # REPLANIFICACIÓN ACOTADA (Sección 3): si la acción no cumplió criterio visual o filtro,
+            # intentar recuperación operativa real (sin bucles) antes de abandonar.
+            if replans_used < max_replans and action.status != ExecutiveGoalState.VERIFIED:
+                if final_ev.observed_result == "global_timeline_unfiltered":
+                    req_flt = (args.get("context") or {}).get("filter") if isinstance(args.get("context"), dict) else None
+                    if isinstance(req_flt, dict) and any(req_flt.get(k) for k in ("project_id", "note_id", "domain")):
+                        replans_used += 1
+                        action.status = ExecutiveGoalState.NEEDS_REPLANNING
+                        self.state.record_decision("replan", "timeline_unfiltered -> archive.get_timeline", request_id=goal.request_id, goal_id=goal.goal_id)
+                        goal.actions.insert(
+                            idx_action,
+                            ExecutiveAction(
+                                action_id=f"{goal.request_id}-replan-{replans_used}",
+                                title="Recuperar eventos filtrados reales de la cronología",
+                                tool_name="archive.get_timeline",
+                                args={k: v for k, v in req_flt.items() if k in {"project_id", "note_id", "domain"}},
+                                success_criteria="timeline_filter_verified",
+                                max_retries=0,
+                            ),
+                        )
+
             evidences.append(final_ev)
-            # Determinar si el paso provee datos utilizables al siguiente paso
             usable = action.status == ExecutiveGoalState.VERIFIED
             if action.tool_name == "archive.open_view" and action.status == ExecutiveGoalState.QUEUED:
-                usable = True  # permitir continuar buscando en el índice local aunque Obsidian esté arrancando
+                usable = True
             if action.tool_name == "archive.search":
                 usable = bool(final_res.get("ok")) and bool((final_res.get("data") or {}).get("results"))
+            if action.tool_name in {"archive.get_timeline", "astro.resolve_object"}:
+                usable = bool(final_res.get("ok"))
             step_outputs[action.action_id] = {**final_res, "_step_usable": usable}
 
             if final_ev.summary:
@@ -1824,6 +1941,12 @@ class ExecutiveCycleRunner:
                 replies.append(final_ev.error)
 
         goal.recompute_status()
+        self.state.record_decision(
+            "cycle_end",
+            f"status={goal.status.value} evidences={len(evidences)} replans={replans_used}",
+            request_id=goal.request_id,
+            goal_id=goal.goal_id,
+        )
         total_ms = (time.perf_counter() - t_all0) * 1000.0
         combined_reply = " ".join(dict.fromkeys(r.strip() for r in replies if r and r.strip())).strip()
         if not combined_reply:
@@ -1836,6 +1959,7 @@ class ExecutiveCycleRunner:
             "goal": goal.to_dict(),
             "evidences": [e.to_dict() for e in evidences],
             "reply": combined_reply,
+            "replans": replans_used,
             "duration_ms": round(total_ms, 2),
         }
 
@@ -1915,8 +2039,9 @@ _CLAIM_CATEGORIES: tuple[tuple[str, re.Pattern[str], set[str]], ...] = (
             re.I,
         ),
         {
-            "simulation.create", "simulation.update", "simulation.configure",
-            "sci3d.build", "scene.build", "scene.update", "scene.add_particle",
+            "simulation.create", "simulation.open", "simulation.update_parameters", "simulation.configure",
+            "sci3d.build", "sci3d.generate_scientific_scene", "sci3d.generate_parametric_surface",
+            "scene.build", "scene.create_scene", "scene.update_scene", "scene.add_particle",
             "runtime.execute_scientific_model", "math_studio.open", "math_studio.create",
             "calculus.create_function", "calculus.plot", "cad.create", "lesson.motion",
         },
@@ -1931,10 +2056,10 @@ _CLAIM_CATEGORIES: tuple[tuple[str, re.Pattern[str], set[str]], ...] = (
             re.I,
         ),
         {
-            "astro.resolve_target", "astro.query_irsa", "astro.query_simbad",
-            "astro.query_gaia", "astro.query_vizier", "astro.query_mast",
-            "astro.identify_at_position", "astro.extract_region_spectrum",
-            "astro.goto_target", "astro.get_viewport_state",
+            "astro.resolve_target", "astro.resolve_object", "astro.discover_irsa", "astro.query_irsa",
+            "astro.query_simbad", "astro.query_gaia", "astro.query_vizier", "astro.query_mast",
+            "astro.identify_at_position", "astro.extract_region_spectrum", "astro.extract_spectrum",
+            "astro.goto_target", "astro.goto_object", "astro.get_viewport_state",
         },
     ),
     (

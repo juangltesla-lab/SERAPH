@@ -118,7 +118,9 @@ _UNDIRECTED_BACKGROUND_RE = re.compile(
 _DIRECTED_TO_SERAPH_RE = re.compile(r"\bseraph\b", re.I)
 
 _CONTINUE_TASK_RE = re.compile(
-    r"\b(?:continua|sigue\s+explicando|reanuda|no\s+te\s+preocupes.*continua|resume|keep\s+going)\b",
+    r"\b(?:continua|sigue\s+(?:explicando|en\s+lo\s+que\s+ibas|con\s+lo\s+(?:anterior|tuyo))|"
+    r"reanuda|retoma(?:lo)?|(?:no\s+te\s+preocupes|tranquil[oa]|no\s+pasa\s+nada).*(?:continua|sigue|retoma)|"
+    r"resume|keep\s+going)\b",
     re.I,
 )
 

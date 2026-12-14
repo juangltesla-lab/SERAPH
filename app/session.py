@@ -3224,8 +3224,8 @@ class Session:
             turn_marks["contextual_classification_ms"] = turn_marks["intent_classified_ms"]
             record(self.turn, "intent_classified", turn_marks["intent_classified_ms"], "ok", intent_class)
 
-            # Motor Ejecutivo Autónomo (Secciones 2, 3, 4, 6 y 7):
-            # Resolución semántica de referencias y planes ejecutivos (Obsidian/Neural Archive/Windows) antes del LLM.
+            # Motor Ejecutivo Autónomo V2 (Secciones 2, 3, 4, 6 y 7):
+            # Resolución semántica general de referencias y planes ejecutivos antes del LLM.
             from .cognitive.executive_engine import is_executive_or_contextual_request, plan_executive_goal, verify_executive_claims
             t_ref0 = time.perf_counter()
             mode_command = fast_cmd and fast_cmd["action"] in {"hard_stop", "conference_mode", "silent_listening_mode"}
