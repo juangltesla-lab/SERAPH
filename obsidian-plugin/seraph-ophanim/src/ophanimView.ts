@@ -541,6 +541,18 @@ export class OphanimView extends ItemView {
       if (eid) this.scene3d?.triggerActivityPulse("update", [eid]);
       this.pushActivity(msg.type, `Transacción estructural (${msg.type}): ${eid}`, eid);
       this.scheduleRefresh();
+    } else if (msg.type === "governor.profile_changed" || msg.type === "governor.resources_released") {
+      const targetQ = String(p.ophanim_quality || "");
+      if (targetQ === "eco" || targetQ === "balanced" || targetQ === "cinematic") {
+        this.deps.getSettings().graphicsQuality = targetQ;
+        if (this.qualitySelectEl) this.qualitySelectEl.value = targetQ;
+        this.scene3d?.setQuality(targetQ);
+      }
+      const label = msg.type === "governor.profile_changed"
+        ? `Perfil operativo: ${String(p.profile || "")} (calidad ${targetQ || "sin cambio"})`
+        : `Recursos SERAPH liberados (${String(p.freed_mb ?? 0)} MB, calidad ${targetQ || "eco"})`;
+      this.pushActivity(msg.type, label);
+      this.updateHud();
     }
   }
 
