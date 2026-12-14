@@ -282,9 +282,50 @@ async def archive_competency_tree(
 @router.get("/api/archive/competencies/{concept_id}/dependencies")
 async def archive_learning_deps(
     concept_id: str,
+    domain_filter: str | None = Query(default=None),
     engine: NeuralArchiveEngine = Depends(_require_local_auth),
 ) -> dict[str, Any]:
-    return engine.get_learning_dependencies(concept_id)
+    return engine.get_learning_dependencies(concept_id, domain_filter=domain_filter)
+
+
+@router.get("/api/archive/domains")
+async def archive_domain_overview(engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> dict[str, Any]:
+    return engine.get_domain_overview()
+
+
+@router.get("/api/archive/focus-guidance")
+async def archive_focus_guidance(engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> dict[str, Any]:
+    return engine.prioritize_focus()
+
+
+@router.get("/api/archive/states/{state}")
+async def archive_list_by_state(
+    state: str,
+    entity_type: str | None = Query(default=None),
+    domain: str | None = Query(default=None),
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    return engine.list_entities_by_state(state, entity_type=entity_type, domain=domain)
+
+
+@router.post("/api/archive/research-lines")
+async def archive_create_research_line(
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    try:
+        return engine.create_research_line(
+            str(body.get("topic") or ""),
+            domain=str(body.get("domain") or "research"),
+            secondary_domains=body.get("secondary_domains"),
+            status=str(body.get("status") or "exploratory-interest"),
+            description=str(body.get("description") or ""),
+            prerequisites=body.get("prerequisites"),
+            actor=str(body.get("actor") or "obsidian-user"),
+            idempotency_key=body.get("idempotency_key"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
 
 
 @router.post("/api/archive/competencies/{competency_id}/evidence")

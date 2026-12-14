@@ -22,13 +22,18 @@ from .research import ResearchTreeManager
 from .retriever import HybridArchiveRetriever
 from .schema import (
     DOMAIN_TO_DEFAULT_FOLDER,
+    LIFECYCLE_STATES,
+    MACRO_DOMAINS,
     RELATION_TYPES,
     dump_markdown_note,
     generate_persistent_id,
     infer_domain_from_path,
+    normalize_domain_list,
     normalize_entity_type,
     normalize_relation_entry,
     parse_markdown_note,
+    resolve_macro_domain,
+    slugify_id,
     today_iso,
     validate_note_metadata,
 )
@@ -151,8 +156,15 @@ class NeuralArchiveEngine:
             "title": n["title"],
             "entity_type": n["entity_type"],
             "domain": n["domain"],
+            "macro_domain": n.get("macro_domain") or resolve_macro_domain(n["domain"]),
+            "secondary_domains": list(n.get("secondary_domains") or []),
+            "secondary_macro_domains": list(n.get("secondary_macro_domains") or []),
+            "subregion": n.get("subregion") or "",
             "color": n["color"],
             "status": n["status"],
+            "learning_state": n.get("learning_state") or "",
+            "project_state": n.get("project_state") or "",
+            "hypothesis_state": n.get("hypothesis_state") or "",
             "epistemic_status": n["epistemic_status"],
             "project": n["project"],
             "weight": n["weight"],
@@ -335,9 +347,16 @@ class NeuralArchiveEngine:
             "created": now_d,
             "updated": now_d,
         }
-        for extra_k in ("weight", "dependencies", "prerequisites", "tags", "track", "learning_objectives", "stage", "stage_order"):
+        for extra_k in (
+            "weight", "dependencies", "prerequisites", "tags", "track", "learning_objectives",
+            "stage", "stage_order", "secondary_domains", "subregion", "learning_state",
+            "project_state", "hypothesis_state",
+        ):
             if data.get(extra_k) is not None:
-                meta[extra_k] = data[extra_k]
+                if extra_k == "secondary_domains":
+                    meta[extra_k] = normalize_domain_list(data[extra_k], primary=domain)
+                else:
+                    meta[extra_k] = data[extra_k]
 
         errs = validate_note_metadata(meta, rel_path=rel_path)
         if errs:
@@ -386,12 +405,16 @@ class NeuralArchiveEngine:
         # Aplicar cambios estructurados de metadatos sin borrar propiedades previas
         meta_patch = changes.get("metadata") if isinstance(changes.get("metadata"), dict) else {}
         for k in (
-            "title", "status", "epistemic_status", "domain", "project", "provenance",
+            "title", "status", "epistemic_status", "domain", "secondary_domains", "subregion",
+            "learning_state", "project_state", "hypothesis_state", "project", "provenance",
             "weight", "validated", "evidence", "references", "dependencies", "prerequisites",
             "tags", "relations", "ai_generated", "stage", "stage_order",
         ):
             if k in changes and changes[k] is not None:
-                meta[k] = changes[k]
+                if k == "secondary_domains":
+                    meta[k] = normalize_domain_list(changes[k], primary=str(meta.get("domain") or note["domain"]))
+                else:
+                    meta[k] = changes[k]
         for k, v in meta_patch.items():
             meta[k] = v
 
@@ -568,8 +591,304 @@ class NeuralArchiveEngine:
     def get_competency_tree(self, *, domain: str | None = None) -> dict[str, Any]:
         return self.competencies.get_competency_tree(domain=domain)
 
-    def get_learning_dependencies(self, concept_id: str) -> dict[str, Any]:
-        return self.competencies.get_learning_dependencies(concept_id)
+    def get_learning_dependencies(self, concept_id: str, *, domain_filter: str | None = None) -> dict[str, Any]:
+        return self.competencies.get_learning_dependencies(concept_id, domain_filter=domain_filter)
+
+    def create_research_line(
+        self,
+        topic: str,
+        *,
+        domain: str = "research",
+        secondary_domains: list[str] | None = None,
+        status: str = "exploratory-interest",
+        description: str = "",
+        prerequisites: list[str] | None = None,
+        actor: str = "seraph",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Abre dinámicamente una nueva línea de investigación científica sin inventar resultados (Sección 26)."""
+        clean_topic = str(topic or "").strip()
+        if not clean_topic:
+            raise ValueError("Se requiere el nombre o tema de la línea de investigación (`topic`).")
+        dom_clean = str(domain or "research").strip().lower()
+        sec_doms = normalize_domain_list(secondary_domains or [], primary=dom_clean)
+        if dom_clean != "research" and "research" not in sec_doms:
+            sec_doms.append("research")
+        st_clean = str(status or "exploratory-interest").strip().lower()
+        proj_st = "active-research" if st_clean == "active-research" else "pending" if st_clean == "pending" else "exploratory-interest"
+
+        pid = slugify_id("research", clean_topic)
+        existing = self.indexer.get_note(pid)
+        if existing is not None:
+            return {
+                "ok": True,
+                "already_exists": True,
+                "project_id": existing["note_id"],
+                "note_id": existing["note_id"],
+                "title": existing["title"],
+                "rel_path": existing["rel_path"],
+                "status": existing["status"],
+            }
+
+        safe_folder = re.sub(r'[<>:"/\\|?*]+', "-", clean_topic).strip(" .")[:72] or pid
+        rel_path = f"05_Research/{safe_folder}/Overview.md"
+        prereq_ids: list[str] = []
+        rels: list[dict[str, Any]] = []
+        for p in (prerequisites or []):
+            found = self.indexer.get_note(str(p))
+            if found:
+                prereq_ids.append(found["note_id"])
+                rels.append(
+                    {
+                        "target": found["note_id"],
+                        "relation": "requires",
+                        "justification": f"Prerrequisito registrado al abrir línea de investigación sobre {clean_topic}.",
+                        "ai_proposed": actor == "seraph",
+                        "verified": actor != "seraph",
+                    }
+                )
+        # Enlazar automáticamente si existe una competencia homónima en el árbol (p. ej. Gravedad cuántica)
+        comp_match = self.competencies.get_learning_dependencies(clean_topic)
+        if comp_match.get("ok") and comp_match.get("target"):
+            cid = comp_match["target"]["id"]
+            if cid not in prereq_ids:
+                rels.append(
+                    {
+                        "target": cid,
+                        "relation": "related_to",
+                        "justification": "Vinculación automática con el árbol de competencias de la bóveda.",
+                        "ai_proposed": False,
+                        "verified": True,
+                    }
+                )
+
+        desc_txt = (
+            description.strip()
+            if description and description.strip()
+            else f"Línea de investigación abierta sobre **{clean_topic}**. Estado inicial honesto sin resultados ni hitos validados todavía."
+        )
+        body = (
+            f"# Investigación: {clean_topic}\n\n"
+            f"> [!info] Estado inicial verificado\n"
+            f"> Línea creada dinámicamente (`{st_clean}`). Ningún hito, ecuación ni resultado ha sido validado aún.\n\n"
+            f"## Planteamiento inicial\n\n{desc_txt}\n\n"
+            f"## Preguntas y problemas abiertos\n\n"
+            f"- [ ] Delimitar preguntas fundamentales y criterios de falsabilidad para {clean_topic}.\n"
+            f"- [ ] Vincular prerrequisitos matemáticos y referencias bibliográficas verificadas.\n\n"
+            f"## Evidencias y avances\n\nPendiente de registro.\n"
+        )
+        out = self.create_note(
+            {
+                "id": pid,
+                "title": f"Investigación: {clean_topic}",
+                "type": "research-project",
+                "domain": dom_clean,
+                "secondary_domains": sec_doms,
+                "subregion": clean_topic,
+                "rel_path": rel_path,
+                "status": st_clean,
+                "project_state": proj_st if proj_st in {"proposal", "pending", "in-progress", "in-application", "active-research", "blocked", "suspended", "completed", "discarded"} else "pending",
+                "hypothesis_state": "exploratory",
+                "epistemic_status": "hypothesis",
+                "provenance": f"Línea de investigación creada por {actor}",
+                "relations": rels,
+                "body": body,
+            },
+            actor=actor,
+            idempotency_key=idempotency_key,
+        )
+        self.events.publish(
+            "project.updated",
+            {"project_id": pid, "title": out["title"], "action": "create_research_line"},
+            entity_id=pid,
+            source=actor,
+            revision=out.get("revision", ""),
+        )
+        return {**out, "project_id": pid, "already_exists": False, "status": st_clean}
+
+    def list_entities_by_state(
+        self,
+        state: str,
+        *,
+        entity_type: str | None = None,
+        domain: str | None = None,
+        limit: int = 80,
+    ) -> dict[str, Any]:
+        """Consulta entidades por cualquiera de los 10 estados independientes (Sección 25)."""
+        st_raw = str(state or "").strip().lower().replace("_", "-").replace(" ", "-")
+        alias = {
+            "suspendido": "suspended",
+            "suspendidas": "suspended",
+            "suspendidos": "suspended",
+            "pausado": "suspended",
+            "pausadas": "suspended",
+            "exploratorio": "exploratory-interest",
+            "interes-exploratorio": "exploratory-interest",
+            "en-formacion": "in-training",
+            "formacion": "in-training",
+            "en-aplicacion": "in-application",
+            "investigacion-activa": "active-research",
+            "activa": "active-research",
+            "competencia-demostrada": "demonstrated-competency",
+            "pendiente-de-estudio": "pending-study",
+            "bloqueado": "blocked",
+            "completado": "completed",
+            "descartado": "discarded",
+        }
+        st = alias.get(st_raw, st_raw)
+        notes = self.indexer.list_notes(
+            status=st,
+            entity_type=entity_type,
+            domain=domain,
+            include_templates=False,
+            include_index_boiler=False,
+            limit=limit,
+        )
+        items = [
+            {
+                "note_id": n["note_id"],
+                "title": n["title"],
+                "rel_path": n["rel_path"],
+                "entity_type": n["entity_type"],
+                "domain": n["domain"],
+                "macro_domain": n["macro_domain"],
+                "secondary_domains": n["secondary_domains"],
+                "status": n["status"],
+                "learning_state": n["learning_state"],
+                "project_state": n["project_state"],
+                "hypothesis_state": n["hypothesis_state"],
+                "updated": n["updated"],
+            }
+            for n in notes
+        ]
+        return {"ok": True, "state": st, "count": len(items), "items": items}
+
+    def get_domain_overview(self) -> dict[str, Any]:
+        """Resumen diferenciado por los 12 macro-dominios cognitivos (Sección 24 y 25 — cero % global de dominio)."""
+        notes = self.indexer.list_notes(include_templates=False, include_index_boiler=False, limit=1500)
+        comp_tree = self.get_competency_tree()
+        comps_by_macro: dict[str, list[dict[str, Any]]] = {m["id"]: [] for m in MACRO_DOMAINS}
+        for c in comp_tree["nodes"]:
+            md = resolve_macro_domain(c["domain"])
+            comps_by_macro.setdefault(md, []).append(c)
+
+        buckets: dict[str, dict[str, Any]] = {}
+        for md in MACRO_DOMAINS:
+            buckets[md["id"]] = {
+                "id": md["id"],
+                "label": md["label"],
+                "color": md["color"],
+                "ring_index": md["ring_index"],
+                "primary_documents": 0,
+                "interdisciplinary_links": 0,
+                "active_research": 0,
+                "tech_projects": 0,
+                "experiments_recorded": 0,
+                "open_problems": 0,
+                "references_count": 0,
+                "demonstrated_competencies": 0,
+                "total_competencies": len(comps_by_macro.get(md["id"], [])),
+                "by_state": {s: 0 for s in LIFECYCLE_STATES},
+                "pending_development": True,
+            }
+
+        for n in notes:
+            md = n["macro_domain"]
+            if md not in buckets:
+                continue
+            b = buckets[md]
+            b["primary_documents"] += 1
+            b["pending_development"] = False
+            et = n["entity_type"]
+            if et == "research-project":
+                b["active_research"] += 1
+            elif et == "project":
+                b["tech_projects"] += 1
+            elif et == "experiment":
+                b["experiments_recorded"] += 1
+            elif et in {"contradiction", "open-question"}:
+                b["open_problems"] += 1
+            refs = (n.get("metadata") or {}).get("references") or []
+            if isinstance(refs, list):
+                b["references_count"] += len(refs)
+            for st_val in {n["status"], n["learning_state"], n["project_state"]}:
+                if st_val in b["by_state"]:
+                    b["by_state"][st_val] += 1
+            for smd in n.get("secondary_macro_domains") or []:
+                if smd in buckets and smd != md:
+                    buckets[smd]["interdisciplinary_links"] += 1
+
+        for md_id, clist in comps_by_macro.items():
+            if md_id in buckets:
+                buckets[md_id]["demonstrated_competencies"] = sum(1 for c in clist if c["acquired"])
+
+        library_papers = len(
+            self.indexer.list_notes(domain="library", include_secondary_domains=False, include_templates=False, include_index_boiler=False)
+        )
+        return {
+            "ok": True,
+            "domains": list(buckets.values()),
+            "library_documents_count": library_papers,
+            "library_pending_development": library_papers == 0,
+            "policy": (
+                "Indicadores diferenciados por dominio y tipo de actividad. "
+                "No se calcula ningún porcentaje global arbitrario de conocimiento del usuario."
+            ),
+        }
+
+    def prioritize_focus(self) -> dict[str, Any]:
+        """Guía anti-dispersión: prioriza áreas activas, detecta cuellos de botella y visibiliza líneas suspendidas (Sección 25)."""
+        projects = self.list_projects()
+        active_res = [
+            p for p in projects
+            if p["entity_type"] == "research-project"
+            and p.get("project_state") in {"active-research", "in-progress", "active", "in-application"}
+        ]
+        active_tech = [
+            p for p in projects
+            if p["entity_type"] == "project"
+            and p.get("project_state") in {"in-progress", "in-application", "active"}
+        ]
+        suspended = self.list_entities_by_state("suspended")["items"]
+        exploratory = self.list_entities_by_state("exploratory-interest")["items"]
+
+        # Calcular competencias puente con mayor impacto aguas abajo (cuántas competencias dependen de ellas)
+        comp_tree = self.get_competency_tree()
+        downstream: dict[str, int] = {n["id"]: 0 for n in comp_tree["nodes"]}
+        for ed in comp_tree["edges"]:
+            if ed["source"] in downstream:
+                downstream[ed["source"]] += 1
+        bottlenecks = [
+            {
+                "id": n["id"],
+                "title": n["title"],
+                "domain": n["domain"],
+                "status": n["status"],
+                "unlocks_count": downstream.get(n["id"], 0),
+                "ready_to_study": n["ready_to_study"],
+            }
+            for n in comp_tree["nodes"]
+            if not n["acquired"] and downstream.get(n["id"], 0) > 0
+        ]
+        bottlenecks.sort(key=lambda x: (-x["unlocks_count"], 0 if x["ready_to_study"] else 1, x["title"]))
+
+        total_active_fronts = len(active_res) + len(active_tech)
+        dispersion_warning = (
+            f"Tienes {total_active_fronts} frentes activos simultáneos ({len(active_res)} investigaciones y {len(active_tech)} proyectos). "
+            "Conviene concentrar esfuerzo en 1 investigación principal y 1–2 entregables técnicos antes de abrir frentes nuevos."
+            if total_active_fronts > 3
+            else "Carga de frentes activos controlada."
+        )
+        return {
+            "ok": True,
+            "active_research": [{"project_id": p["project_id"], "title": p["title"], "status": p["project_state"]} for p in active_res],
+            "active_projects": [{"project_id": p["project_id"], "title": p["title"], "status": p["project_state"]} for p in active_tech],
+            "suspended_items": suspended,
+            "exploratory_count": len(exploratory),
+            "high_leverage_prerequisites": bottlenecks[:6],
+            "dispersion_risk": total_active_fronts > 3,
+            "recommendation": dispersion_warning,
+        }
 
     def find_related_concepts(self, concept_id: str, *, hops: int = 2) -> dict[str, Any]:
         note = self.indexer.get_note(concept_id)
@@ -656,15 +975,20 @@ class NeuralArchiveEngine:
         """Enfoca un nodo, proyecto o cúmulo de dominio dentro de la escena 3D de Ophanim."""
         q = str(target or "").strip()
         domain_aliases = {
-            "fisica": "physics", "física": "physics", "physics": "physics",
+            "fisica": "physics", "física": "physics", "physics": "physics", "fisica fundamental": "physics",
             "matematicas": "mathematics", "matemáticas": "mathematics", "mathematics": "mathematics",
-            "ingenieria": "engineering", "ingeniería": "engineering", "engineering": "engineering",
-            "investigacion": "research", "investigación": "research", "research": "research",
-            "proyectos": "projects", "projects": "projects",
+            "astronomia": "astronomy", "astronomía": "astronomy", "astrofisica": "astronomy", "astrofísica": "astronomy", "astronomy": "astronomy",
+            "ingenieria": "engineering", "ingeniería": "engineering", "engineering": "engineering", "mecatronica": "engineering", "robotica": "engineering",
+            "electronica": "electronics", "electrónica": "electronics", "embebidos": "electronics", "electronics": "electronics",
+            "computacion": "computing", "computación": "computing", "software": "computing", "computing": "computing",
+            "ia": "ai", "ai": "ai", "inteligencia artificial": "ai", "machine learning": "ai",
+            "fotonica": "photonics", "fotónica": "photonics", "optica": "photonics", "óptica": "photonics", "photonics": "photonics", "laser": "photonics",
+            "neurociencia": "emerging-tech", "emergentes": "emerging-tech", "materiales": "emerging-tech", "emerging-tech": "emerging-tech",
+            "investigacion": "research-projects", "investigación": "research-projects", "research": "research-projects",
+            "proyectos": "research-projects", "projects": "research-projects", "research-projects": "research-projects",
             "formacion": "academic", "formación": "academic", "academico": "academic", "academic": "academic",
-            "biblioteca": "library", "library": "library",
-            "memoria": "cognitive-memory", "cognitive-memory": "cognitive-memory",
-            "seraph": "system", "ojo": "system",
+            "biblioteca": "library-memory", "library": "library-memory", "memoria": "library-memory", "library-memory": "library-memory",
+            "cognitive-memory": "library-memory", "seraph": "library-memory", "ojo": "library-memory",
         }
         resolved_domain = domain or domain_aliases.get(q.lower())
         resolved_note = self.indexer.get_note(q) if q else None
@@ -840,6 +1164,8 @@ class NeuralArchiveEngine:
             "recent_sessions": recent_sessions,
             "developing_competencies": developing_comps,
             "recent_documents": recent_docs,
+            "macro_domains": self.get_domain_overview()["domains"],
+            "focus_guidance": self.prioritize_focus(),
             "graph_stats": {
                 "substantive_nodes": graph["node_count"],
                 "relations": graph["edge_count"],

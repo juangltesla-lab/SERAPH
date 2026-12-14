@@ -13,9 +13,14 @@ from .engine import NeuralArchiveEngine, get_neural_archive_engine
 ARCHIVE_QUERY_RE = re.compile(
     r"\b(neural\s+archive|ophanim|obsidian|b[oó]veda|archivo\s+neural|"
     r"campo\s+(?:phi|fi|Φ)|proyecto\s+(?:phi|fi|Φ)|"
-    r"[aá]rbol\s+(?:de\s+)?(?:investigaci[oó]n|competencias|trabajo|phi|fi|Φ)|"
+    r"[aá]rbol\s+(?:de\s+)?(?:investigaci[oó]n|competencias|trabajo|phi|fi|Φ|c[aá]lculo\s+tensorial)|"
     r"prerrequisitos?|competencias?|hitos?|contradicci[oó]n(?:es)?|"
-    r"registra(?:r)?\s+(?:esta\s+|la\s+)?(?:deducci[oó]n|sesi[oó]n|contradicci[oó]n|nota|evidencia|avances?)|"
+    r"l[ií]nea\s+de\s+investigaci[oó]n|gravedad\s+cu[aá]ntica|teor[ií]a\s+cu[aá]ntica\s+de\s+campos|"
+    r"spherex|astral\s+sentinels|banco\s+hologr[aá]fico|frey\s+l[aá]ser|solidcraft|"
+    r"investigaciones?\s+(?:que\s+he\s+dejado\s+)?suspendidas?|prioriz(?:a|ar)|enfoque\s+de\s+estudio|"
+    r"transformada\s+de\s+laplace|relaciona(?:r)?\s+.+\s+con\s+|vincula(?:r)?\s+.+\s+con\s+|"
+    r"registra(?:r)?\s+(?:esta\s+|este\s+|la\s+|los\s+)?(?:deducci[oó]n|sesi[oó]n|contradicci[oó]n|nota|evidencia|avances?|experimento|demostraci[oó]n)|"
+    r"a[nñ]ade\s+(?:esta\s+|este\s+)?(?:demostraci[oó]n|nota|evidencia)|"
     r"busca(?:r)?\s+(?:todas?\s+las?\s+)?notas?|notas?\s+relacionadas?|"
     r"d[oó]nde\s+nos\s+quedamos|sesi[oó]n\s+de\s+estudio|tareas?\s+pendientes?|"
     r"enfoca(?:r)?\s+(?:el\s+)?(?:c[uú]mulo|nodo|dominio)|"
@@ -143,7 +148,10 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
         return _wrap(res, f"Contradicción registrada ({res['contradiction_id']}).")
 
     async def h_get_learning_deps(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
-        res = _eng(ctx).get_learning_dependencies(str(args.get("concept_id") or ""))
+        res = _eng(ctx).get_learning_dependencies(
+            str(args.get("concept_id") or ""),
+            domain_filter=args.get("domain_filter"),
+        )
         return _wrap(res, f"Dependencias de aprendizaje consultadas para {args.get('concept_id')}.")
 
     async def h_find_related(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -182,6 +190,36 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
     async def h_get_workspace_context(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         res = _eng(ctx).get_workspace_context()
         return _wrap(res, f"Contexto actual de Ophanim: modo={res.get('mode')}, nodo={res.get('selected_id') or 'ninguno'}.")
+
+    async def h_create_research_line(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).create_research_line(
+            str(args.get("topic") or ""),
+            domain=str(args.get("domain") or "research"),
+            secondary_domains=args.get("secondary_domains"),
+            status=str(args.get("status") or "exploratory-interest"),
+            description=str(args.get("description") or ""),
+            prerequisites=args.get("prerequisites"),
+            actor="seraph",
+            idempotency_key=args.get("idempotency_key"),
+        )
+        return _wrap(res, f"Línea de investigación «{res['title']}» disponible en {res['rel_path']} ({res['status']}).")
+
+    async def h_list_by_state(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).list_entities_by_state(
+            str(args.get("state") or "suspended"),
+            entity_type=args.get("entity_type"),
+            domain=args.get("domain"),
+            limit=int(args.get("limit") or 60),
+        )
+        return _wrap(res, f"{res['count']} entidades encontradas en estado «{res['state']}».")
+
+    async def h_get_domain_overview(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).get_domain_overview()
+        return _wrap(res, f"Resumen interdisciplinario de {len(res['domains'])} macro-dominios cognitivos.")
+
+    async def h_prioritize_focus(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).prioritize_focus()
+        return _wrap(res, res["recommendation"])
 
     tools = [
         ToolSpec(
@@ -394,7 +432,10 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
             description="Consulta la ruta ordenada de prerrequisitos y competencias faltantes para estudiar un concepto o disciplina.",
             parameters={
                 "type": "object",
-                "properties": {"concept_id": {"type": "string"}},
+                "properties": {
+                    "concept_id": {"type": "string"},
+                    "domain_filter": {"type": "string", "description": "Filtro opcional (p. ej. mathematics, physics)."},
+                },
                 "required": ["concept_id"],
             },
             handler=h_get_learning_deps,
@@ -480,6 +521,57 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
             parameters={"type": "object", "properties": {}},
             handler=h_get_workspace_context,
         ),
+        ToolSpec(
+            name="archive.create_research_line",
+            family="archive",
+            permission="reversible",
+            description="Abre dinámicamente una nueva línea de investigación científica (p. ej. gravedad cuántica) con estado inicial honesto y sin resultados inventados.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "topic": {"type": "string"},
+                    "domain": {"type": "string"},
+                    "secondary_domains": {"type": "array", "items": {"type": "string"}},
+                    "status": {"type": "string"},
+                    "description": {"type": "string"},
+                    "prerequisites": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["topic"],
+            },
+            handler=h_create_research_line,
+        ),
+        ToolSpec(
+            name="archive.list_by_state",
+            family="archive",
+            permission="reversible",
+            description="Lista entidades por estado independiente (exploratory-interest, pending-study, in-training, in-application, active-research, demonstrated-competency, blocked, suspended, completed, discarded).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "state": {"type": "string"},
+                    "entity_type": {"type": "string"},
+                    "domain": {"type": "string"},
+                },
+                "required": ["state"],
+            },
+            handler=h_list_by_state,
+        ),
+        ToolSpec(
+            name="archive.get_domain_overview",
+            family="archive",
+            permission="reversible",
+            description="Devuelve indicadores diferenciados de los 12 macro-dominios cognitivos sin porcentaje global arbitrario de conocimiento.",
+            parameters={"type": "object", "properties": {}},
+            handler=h_get_domain_overview,
+        ),
+        ToolSpec(
+            name="archive.prioritize_focus",
+            family="archive",
+            permission="reversible",
+            description="Analiza frentes activos, investigaciones suspendidas y prerrequisitos de mayor impacto para evitar dispersión.",
+            parameters={"type": "object", "properties": {}},
+            handler=h_prioritize_focus,
+        ),
     ]
     for spec in tools:
         registry.register(spec)
@@ -500,9 +592,9 @@ def parse_archive_fast_command(text: str) -> dict[str, Any] | None:
     if not q:
         return None
 
-    # 1. Abrir árbol de competencias (por dominio opcional)
+    # 1. Abrir o actualizar árbol de competencias (por dominio opcional)
     m_comp_open = re.search(
-        r"\b(?:abre|abreme|muestra|muestrame|ver|ir\s+al?)\s+(?:el\s+)?[aá]rbol\s+de\s+competencias(?:\s+de\s+([a-záéíóúñ\s]+))?",
+        r"\b(?:abre|abreme|muestra|muestrame|actualiza|ver|ir\s+al?)\s+(?:el\s+|mi\s+)?[aá]rbol\s+de\s+competencias(?:\s+cient[ií]ficas)?(?:\s+de\s+([a-záéíóúñ\s]+))?",
         q,
     )
     if m_comp_open:
@@ -510,6 +602,8 @@ def parse_archive_fast_command(text: str) -> dict[str, Any] | None:
         dom_map = {
             "matematicas": "mathematics", "matematica": "mathematics",
             "fisica": "physics", "ingenieria": "engineering",
+            "astronomia": "astronomy", "electronica": "electronics",
+            "computacion": "computing", "ia": "ai", "fotonica": "photonics",
             "investigacion": "research", "proyectos": "projects",
             "formacion": "academic", "academico": "academic",
         }
@@ -518,6 +612,129 @@ def parse_archive_fast_command(text: str) -> dict[str, Any] | None:
             "action": "archive_tool",
             "tool_name": "archive.open_view",
             "tool_args": {"view_id": "competency-tree", "context": {"domain": dom} if dom else {}},
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+
+    # 1b. Abrir nueva línea de investigación (Sección 26)
+    m_new_res = re.search(
+        r"\b(?:abre|abreme|crea|inicia|abrir)\s+(?:una\s+)?nueva\s+linea\s+de\s+investigacion\s+(?:sobre|de|en)\s+(.+)$",
+        q,
+    )
+    if m_new_res:
+        topic = m_new_res.group(1).strip()
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.create_research_line",
+            "tool_args": {"topic": topic, "status": "exploratory-interest"},
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+
+    # 1c. Consultar investigaciones o proyectos suspendidos / por estado (Sección 25 y 26)
+    if re.search(r"\b(?:muestra|muestrame|cuales\s+son|lista|listar)\s+(?:las\s+|los\s+|mis\s+)?(?:investigaciones|proyectos|lineas)\s+(?:que\s+he\s+dejado\s+|en\s+estado\s+)?(?:suspendid[oa]s?|pausad[oa]s?)\b", q):
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.list_by_state",
+            "tool_args": {"state": "suspended"},
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+
+    # 1d. Priorizar áreas / guía anti-dispersión (Sección 25)
+    if re.search(r"\b(?:que\s+debo\s+priorizar|como\s+priorizar|guia\s+de\s+enfoque|evitar\s+dispersion|prioriza\s+mis\s+areas)\b", q):
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.prioritize_focus",
+            "tool_args": {},
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+
+    # 1e. Relacionar o vincular dos entidades (Sección 26)
+    m_link = re.search(
+        r"\b(?:relaciona|vincula|conecta)\s+(?:la\s+|el\s+|los\s+|las\s+|este\s+|esta\s+)?(.+?)\s+con\s+(?:mis\s+estudios\s+de\s+|el\s+proyecto\s+de\s+|el\s+proyecto\s+|la\s+|el\s+)?(.+)$",
+        q,
+    )
+    if m_link:
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.link_entities",
+            "tool_args": {
+                "source_query": m_link.group(1).strip(),
+                "target_query": m_link.group(2).strip(),
+                "relation": "applies_to" if "estudios" in q or "control" in q else "related_to",
+                "justification": f"Relación solicitada por instrucción natural: {text.strip()[:140]}",
+            },
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+
+    # 1f. Añadir demostración a un árbol / competencia (Sección 26)
+    m_proof = re.search(
+        r"\b(?:anade|agrega|registra)\s+(?:esta\s+)?demostracion\s+(?:al\s+arbol\s+de\s+|en\s+el\s+arbol\s+de\s+|a\s+|en\s+)(.+)$",
+        q,
+    )
+    if m_proof:
+        target_area = m_proof.group(1).strip()
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.create_note",
+            "tool_args": {
+                "title": f"Demostración ({target_area})",
+                "type": "proof",
+                "domain": "mathematics",
+                "target_link": target_area,
+                "status": "in-progress",
+                "epistemic_status": "deduction",
+                "body": f"# Demostración ({target_area})\n\nRegistro abierto a partir de instrucción natural. Pendiente de completar enunciado, pasos formales y revisión.\n",
+            },
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+
+    # 1g. Registrar experimento (p. ej. experimento de óptica) (Sección 26)
+    m_exp = re.search(r"\bregistra\s+(?:este\s+|un\s+)?experimento\s+(?:de\s+|sobre\s+)?(.+)$", q)
+    if m_exp:
+        area = m_exp.group(1).strip()
+        dom = "photonics" if re.search(r"optic|laser|fotonic|hologr|luz", area) else "electronics" if re.search(r"circuito|esp32|fpga|sensor|emg", area) else "physics"
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.create_note",
+            "tool_args": {
+                "title": f"Experimento de {area}",
+                "type": "experiment",
+                "domain": dom,
+                "status": "in-progress",
+                "epistemic_status": "experimental-result",
+                "body": f"# Experimento de {area}\n\n## Montaje y parámetros\nPendiente de documentar instrumentos, incertidumbre y mediciones reales.\n\n## Observaciones\nSin mediciones fabricadas.\n",
+            },
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+
+    # 1h. Registrar avances del banco holográfico u otro proyecto (Sección 26)
+    m_adv = re.search(r"\bregistra\s+(?:los\s+)?avances?\s+(?:del?\s+|en\s+)(.+)$", q)
+    if m_adv:
+        proj_q = m_adv.group(1).strip()
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.update_note",
+            "tool_args": {
+                "target_query": proj_q,
+                "append": f"### Registro de avance solicitado\n\nAvance señalado por el usuario sobre «{proj_q}». Pendiente de detallar mediciones, pruebas o rediseños observados.",
+            },
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+
+    # 1i. Recuperar desarrollos (p. ej. SPHEREx / NASA Space Apps) (Sección 26)
+    m_rec = re.search(r"\b(?:recupera|recuperar|muestra|muestrame)\s+(?:nuestros\s+|los\s+)?desarrollos?\s+(?:de\s+|sobre\s+)?(.+)$", q)
+    if m_rec:
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.search",
+            "tool_args": {"query": m_rec.group(1).strip(), "limit": 8, "focus_top": True},
             "intent_class": "ACTION",
             "requires_ack": False,
         }
@@ -566,7 +783,7 @@ def parse_archive_fast_command(text: str) -> dict[str, Any] | None:
 
     # 2b. Enfocar cúmulo o nodo en Ophanim 3D
     m_focus = re.search(r"\b(?:enfoca|centra|ir\s+al?)\s+(?:el\s+)?(?:cumulo\s+de\s+|dominio\s+de\s+|nodo\s+de\s+|nodo\s+|cumulo\s+)?(.+)$", q)
-    if m_focus and re.search(r"\b(cumulo|nodo|dominio|matematicas|fisica|ingenieria|investigacion|proyectos|phi|fi|ophanim|gravitacion)\b", q):
+    if m_focus and re.search(r"\b(cumulo|nodo|dominio|matematicas|fisica|astronomia|ingenieria|electronica|computacion|ia|fotonica|neurociencia|investigacion|proyectos|formacion|biblioteca|phi|fi|ophanim|gravitacion|spherex)\b", q):
         return {
             "action": "archive_tool",
             "tool_name": "archive.focus_node",
@@ -599,7 +816,20 @@ def parse_archive_fast_command(text: str) -> dict[str, Any] | None:
             "requires_ack": False,
         }
 
-    # 4. Consultar prerrequisitos / ruta de aprendizaje
+    # 4. Consultar prerrequisitos / qué matemáticas necesito dominar antes de estudiar X (Sección 26)
+    m_math_pre = re.search(
+        r"\bque\s+matematicas\s+(?:necesito|debo)\s+(?:dominar|estudiar|saber)\s+(?:antes\s+de\s+(?:estudiar|ver|abordar)\s+|para\s+(?:estudiar\s+)?)(.+)$",
+        q,
+    )
+    if m_math_pre:
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.get_learning_dependencies",
+            "tool_args": {"concept_id": m_math_pre.group(1).strip(), "domain_filter": "mathematics"},
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+
     m_prereq = re.search(
         r"\b(?:que\s+)?prerrequisitos?\s+(?:necesito\s+para\s+(?:estudiar|aprender|entender)\s+|de\s+|para\s+)(.+)$",
         q,
@@ -636,6 +866,38 @@ def parse_archive_fast_command(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _resolve_entity_flexible(eng: NeuralArchiveEngine, query: str) -> dict[str, Any] | None:
+    q = str(query or "").strip()
+    if not q:
+        return None
+    direct = eng.indexer.get_note(q)
+    if direct is not None:
+        return direct
+    qf = _fold_text(q)
+    quick_aliases = {
+        "transformada de laplace": "comp-fourier-laplace",
+        "laplace": "comp-fourier-laplace",
+        "control": "comp-control-theory",
+        "teoria de control": "comp-control-theory",
+        "calculo tensorial": "comp-tensor-calculus",
+        "banco holografico": "project-holographic-bench",
+        "spherex": "project-astral-sentinels-spherex",
+        "analisis astronomico": "project-astral-sentinels-spherex",
+        "proyecto de analisis astronomico": "project-astral-sentinels-spherex",
+        "frey laser": "project-frey-laser",
+        "campo phi": "project-phi",
+    }
+    for ak, aid in quick_aliases.items():
+        if ak in qf:
+            found = eng.indexer.get_note(aid)
+            if found is not None:
+                return found
+    hits = eng.search(q, limit=1, emit_events=False).get("results") or []
+    if hits:
+        return eng.indexer.get_note(hits[0]["note_id"])
+    return None
+
+
 def execute_archive_fast_command(cmd: dict[str, Any], engine: NeuralArchiveEngine | None = None) -> dict[str, Any]:
     """Ejecuta realmente la herramienta de Neural Archive y devuelve confirmación verificable."""
     eng = engine or get_neural_archive_engine(start_watcher=True)
@@ -643,6 +905,7 @@ def execute_archive_fast_command(cmd: dict[str, Any], engine: NeuralArchiveEngin
     args = dict(cmd.get("tool_args") or {})
     try:
         if tname == "archive.open_view":
+            eng.sync_incremental()
             res = eng.open_view(str(args.get("view_id") or "ophanim"), args.get("context"))
             conn_msg = "abierta en Obsidian" if res["obsidian_connected"] else "encolada para abrirse al conectar Obsidian"
             return {"ok": True, "result": res, "reply": f"Vista {res['view_id']} de Neural Archive {conn_msg}."}
@@ -655,18 +918,100 @@ def execute_archive_fast_command(cmd: dict[str, Any], engine: NeuralArchiveEngin
         if tname == "archive.get_workspace_context":
             res = eng.get_workspace_context()
             return {"ok": True, "result": res, "reply": f"Ophanim está en modo {res.get('mode')} (nodo activo: {res.get('selected_title') or res.get('selected_id') or 'ninguno'})."}
+        if tname == "archive.create_research_line":
+            res = eng.create_research_line(
+                str(args.get("topic") or ""),
+                domain=str(args.get("domain") or "research"),
+                secondary_domains=args.get("secondary_domains"),
+                status=str(args.get("status") or "exploratory-interest"),
+                actor="seraph",
+            )
+            eng.focus_node(res["project_id"])
+            verb = "ya existía" if res.get("already_exists") else "abierta"
+            return {
+                "ok": True,
+                "result": res,
+                "reply": f"Línea de investigación «{res['title']}» {verb} en {res['rel_path']} (estado: {res['status']}, sin resultados inventados).",
+            }
+        if tname == "archive.list_by_state":
+            res = eng.list_entities_by_state(str(args.get("state") or "suspended"))
+            items = res.get("items") or []
+            if not items:
+                return {"ok": True, "result": res, "reply": f"No tienes elementos registrados en estado «{res['state']}»."}
+            titles = ", ".join(it["title"] for it in items[:6])
+            return {"ok": True, "result": res, "reply": f"Tienes {len(items)} registros en estado «{res['state']}»: {titles}."}
+        if tname == "archive.prioritize_focus":
+            res = eng.prioritize_focus()
+            top_b = ", ".join(b["title"] for b in (res.get("high_leverage_prerequisites") or [])[:3])
+            extra = f" Prerrequisitos de mayor impacto: {top_b}." if top_b else ""
+            return {"ok": True, "result": res, "reply": f"{res['recommendation']}{extra}"}
+        if tname == "archive.link_entities":
+            src = _resolve_entity_flexible(eng, str(args.get("source_id") or args.get("source_query") or ""))
+            dst = _resolve_entity_flexible(eng, str(args.get("target_id") or args.get("target_query") or ""))
+            if src is None or dst is None:
+                missing = args.get("source_query") if src is None else args.get("target_query")
+                return {
+                    "ok": False,
+                    "result": {"source_found": src is not None, "target_found": dst is not None},
+                    "reply": f"No encontré en Neural Archive la entidad «{missing}» para vincularla. Indica su nombre exacto o créala primero.",
+                }
+            res = eng.link_entities(
+                src["note_id"],
+                dst["note_id"],
+                str(args.get("relation") or "related_to"),
+                justification=str(args.get("justification") or ""),
+                ai_proposed=False,
+                verified=True,
+                actor="seraph",
+            )
+            return {
+                "ok": True,
+                "result": res,
+                "reply": f"Relación registrada en Neural Archive: «{src['title']}» -[{res['relation']}]-> «{dst['title']}».",
+            }
+        if tname == "archive.create_note":
+            target_link = str(args.pop("target_link", "") or "").strip()
+            res = eng.create_note(args, actor="seraph")
+            linked_msg = ""
+            if target_link:
+                dst = _resolve_entity_flexible(eng, target_link)
+                if dst is not None:
+                    eng.link_entities(res["note_id"], dst["note_id"], "applies_to", justification="Vinculado desde instrucción directa", ai_proposed=False, verified=True, actor="seraph")
+                    linked_msg = f" y vinculado a «{dst['title']}»"
+            eng.focus_node(res["note_id"])
+            return {"ok": True, "result": res, "reply": f"Registro «{res['title']}» creado en {res['rel_path']}{linked_msg}."}
+        if tname == "archive.update_note":
+            tq = str(args.get("note_id") or args.get("target_query") or "")
+            found = _resolve_entity_flexible(eng, tq)
+            if found is None:
+                return {"ok": False, "result": {}, "reply": f"No encontré la nota o proyecto «{tq}» para registrar avances."}
+            changes = {k: v for k, v in args.items() if k not in {"note_id", "target_query"}}
+            res = eng.update_note(found["note_id"], changes, actor="seraph")
+            eng.focus_node(found["note_id"])
+            return {"ok": True, "result": res, "reply": f"Actualizado «{found['title']}» en Neural Archive (rev {res['revision']})."}
         if tname == "archive.search":
             flt = args.get("filters") if isinstance(args.get("filters"), dict) else None
             res = eng.search(str(args.get("query") or ""), filters=flt, limit=int(args.get("limit") or 8))
             hits = res.get("results") or []
             if not hits:
                 return {"ok": True, "result": res, "reply": f"No encontré notas sobre «{args.get('query')}» en Neural Archive."}
+            if args.get("focus_top"):
+                eng.focus_node(hits[0]["note_id"])
             top_titles = ", ".join(h["title"] for h in hits[:4])
             return {"ok": True, "result": res, "reply": f"Encontré {len(hits)} notas en Neural Archive: {top_titles}."}
         if tname == "archive.get_learning_dependencies":
-            res = eng.get_learning_dependencies(str(args.get("concept_id") or ""))
+            dom_f = args.get("domain_filter")
+            res = eng.get_learning_dependencies(str(args.get("concept_id") or ""), domain_filter=dom_f)
             if not res.get("ok"):
                 return {"ok": False, "result": res, "reply": res.get("error") or "No encontré esa competencia registrada."}
+            if dom_f == "mathematics" and res.get("math_prerequisites"):
+                math_list = " → ".join(n["title"] for n in res["math_prerequisites"])
+                miss_m = sum(1 for n in res["math_prerequisites"] if not n["acquired"])
+                return {
+                    "ok": True,
+                    "result": res,
+                    "reply": f"Matemáticas previas para {res['target']['title']}: {math_list}. Pendientes de evidenciar dominio: {miss_m}.",
+                }
             route = " → ".join(n["title"] for n in res.get("ordered_route") or [])
             miss = len(res.get("missing_prerequisites") or [])
             return {"ok": True, "result": res, "reply": f"Ruta de prerrequisitos: {route}. Prerrequisitos pendientes sin validar: {miss}."}
