@@ -88,14 +88,23 @@ _RAW_JSON_OBJECT_DUMP_RE = re.compile(
     r"\{\s*\"(?:ID|id|designation|source_id|ra|RA|parallax|pmra|Distance_arcsec|obs_id|main_id)\"[\s\S]*?\}",
     re.I,
 )
-# Frases donde el modelo SOLO promete que va a ejecutar algo pero no entregó resultados reales
+# Frases donde el modelo SOLO promete que va a ejecutar algo o afirma haber ejecutado acciones sin herramientas reales
 _PROMISE_WITHOUT_ACTION_RE = re.compile(
     r"\b(?:"
-    r"perm[ií]tame\s+(?:obtener|consultar|buscar|revisar|verificar|analizar|acceder|simular|graficar|cargar)|"
-    r"voy\s+a\s+(?:obtener|consultar|buscar|revisar|verificar|realizar|ejecutar|analizar|simular|graficar|trazar|cargar|abrir|mostrar)\s+(?:el\s+estado|los\s+datos|simbad|gaia|irsa|mast|spherex|la\s+regi[oó]n|las?\s+observaciones|la\s+funci[oó]n|esta\s+funci[oó]n|una\s+funci[oó]n|el\s+laboratorio|la\s+simulaci[oó]n|los\s+c[aá]lculos)|"
-    r"proceder[eé]\s+a\s+(?:consultar|buscar|analizar|obtener|realizar|simular|graficar|ejecutar)|"
+    r"perm[ií]t[ae]me\s+(?:obtener|consultar|buscar|revisar|verificar|analizar|acceder|simular|graficar|cargar|abrir|mostrar|ejecutar)|"
+    r"voy\s+a\s+(?:obtener|consultar|buscar|revisar|verificar|realizar|ejecutar|analizar|simular|graficar|trazar|cargar|abrir|mostrar|minimizar|maximizar|restaurar|enfocar|crear|guardar|lanzar|iniciar)\b|"
+    r"proceder[eé]\s+a\s+(?:consultar|buscar|analizar|obtener|realizar|simular|graficar|ejecutar|abrir|mostrar|minimizar|enfocar|crear|guardar)|"
     r"ejecutando\s+motor\s+num[eé]rico|"
     r"necesito\s+(?:obtener\s+el\s+estado|las\s+coordenadas\s+exactas\s+de\s+la\s+regi[oó]n\s+que\s+est[aá]s?\s+se[nñ]alando)"
+    r")\b",
+    re.I,
+)
+
+# Afirmaciones de efecto externo ejecutado sin respaldo de herramientas (Sección 5)
+_UNVERIFIED_EXTERNAL_ACTION_CLAIM_RE = re.compile(
+    r"\b(?:"
+    r"(?:he\s+abierto|abr[ií]|ya\s+est[aá]\s+abiert[oa]|qued[oó]\s+abiert[oa])\s+(?:el\s+archivo|la\s+nota|el\s+documento|las?\s+notas|los\s+archivos|obsidian|el\s+bloc\s+de\s+notas|la\s+aplicaci[oó]n|la\s+ventana)|"
+    r"(?:he\s+(?:creado|guardado|modificado|eliminado|borrado|minimizado|maximizado|restaurado|enfocado|lanzado|iniciado))\s+(?:el\s+archivo|la\s+nota|el\s+documento|la\s+ventana|el\s+nodo|la\s+aplicaci[oó]n)"
     r")\b",
     re.I,
 )
@@ -154,17 +163,24 @@ def detect_hallucinated_tool_or_empty_promise(text: str, *, executed_tools_count
         if _looks_like_raw_tool_dump(m.group(1)):
             has_fenced_dump = True
             break
-    # Promesa vacía: el modelo anunció que va a consultar/analizar pero NO ejecutó ninguna herramienta
+    # Promesa vacía o afirmación ejecutiva falsa: el modelo anunció/afirmó una acción pero NO ejecutó ninguna herramienta
     clean_len = len(re.sub(r"\s+", " ", s).strip())
     is_empty_promise = (
         executed_tools_count == 0
         and bool(_PROMISE_WITHOUT_ACTION_RE.search(s))
         and clean_len < 650
     )
+    has_unverified_claim = (
+        executed_tools_count == 0
+        and bool(_UNVERIFIED_EXTERNAL_ACTION_CLAIM_RE.search(s))
+    )
     return {
         "has_fake_tool_syntax": has_fake_tags or has_fake_py or has_raw_json or has_fenced_dump,
         "is_empty_promise": is_empty_promise,
-        "needs_autonomous_recovery": (has_fake_tags or has_fake_py or has_raw_json or has_fenced_dump or is_empty_promise),
+        "has_unverified_action_claim": has_unverified_claim,
+        "needs_autonomous_recovery": (
+            has_fake_tags or has_fake_py or has_raw_json or has_fenced_dump or is_empty_promise or has_unverified_claim
+        ),
     }
 
 
