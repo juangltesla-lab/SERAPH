@@ -449,12 +449,17 @@ class ArchiveIndexer:
                 for r in conn.execute("SELECT rel_path, note_id, mtime_ns, size_bytes FROM notes").fetchall()
             }
 
+            added_ids: list[str] = []
+            updated_ids: list[str] = []
+            deleted_ids: list[str] = []
+
             # Borrados
             for rel_path, (old_id, _m, _s) in existing.items():
                 if rel_path not in disk_map:
                     conn.execute("DELETE FROM notes WHERE rel_path = ?", (rel_path,))
                     conn.execute("DELETE FROM notes_fts WHERE note_id = ?", (old_id,))
                     deleted += 1
+                    deleted_ids.append(old_id)
 
             # Nuevos y modificados
             for rel_path, info in disk_map.items():
@@ -470,8 +475,10 @@ class ArchiveIndexer:
                 changed_note_ids.append(nid)
                 if prev is None:
                     added += 1
+                    added_ids.append(nid)
                 else:
                     updated += 1
+                    updated_ids.append(nid)
 
             if added or updated or deleted or force_full:
                 self._resolve_relation_targets(conn)
@@ -489,6 +496,9 @@ class ArchiveIndexer:
             "added": added,
             "updated": updated,
             "deleted": deleted,
+            "added_ids": added_ids,
+            "updated_ids": updated_ids,
+            "deleted_ids": deleted_ids,
             "changed_note_ids": changed_note_ids,
             "total_notes": total_notes,
             "total_relations": total_rels,

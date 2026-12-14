@@ -506,8 +506,31 @@ class ResearchTreeManager:
             "status": meta["status"],
             "validated": bool(meta["validated"]),
             "evidence": cur_ev,
+            "project_id": pid,
             "progress": self.get_project(pid)["progress"] if pid else None,
         }
+
+    def reopen_milestone(
+        self,
+        milestone_id: str,
+        *,
+        reason: str = "",
+        target_status: str = "needs-reformulation",
+        actor: str = "seraph",
+    ) -> dict[str, Any]:
+        """Reabre un hito previamente validado o en revisión, recalculando el progreso ponderado."""
+        st = str(target_status or "needs-reformulation").strip().lower()
+        if st not in {"pending", "in-progress", "needs-reformulation", "blocked"}:
+            st = "needs-reformulation"
+        note_append = f"Hito reabierto ({st}). Motivo: {reason.strip() or 'Revisión solicitada'}."
+        out = self.update_milestone(
+            milestone_id,
+            status=st,
+            validated=False,
+            note_append=note_append,
+            actor=actor,
+        )
+        return {**out, "reopened": True, "reason": reason.strip()}
 
     def register_contradiction(
         self,

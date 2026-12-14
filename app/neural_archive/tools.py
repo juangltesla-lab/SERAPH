@@ -15,10 +15,12 @@ ARCHIVE_QUERY_RE = re.compile(
     r"campo\s+(?:phi|fi|Φ)|proyecto\s+(?:phi|fi|Φ)|"
     r"[aá]rbol\s+(?:de\s+)?(?:investigaci[oó]n|competencias|trabajo|phi|fi|Φ)|"
     r"prerrequisitos?|competencias?|hitos?|contradicci[oó]n(?:es)?|"
-    r"registra(?:r)?\s+(?:esta\s+|la\s+)?(?:deducci[oó]n|sesi[oó]n|contradicci[oó]n|nota|evidencia)|"
+    r"registra(?:r)?\s+(?:esta\s+|la\s+)?(?:deducci[oó]n|sesi[oó]n|contradicci[oó]n|nota|evidencia|avances?)|"
     r"busca(?:r)?\s+(?:todas?\s+las?\s+)?notas?|notas?\s+relacionadas?|"
     r"d[oó]nde\s+nos\s+quedamos|sesi[oó]n\s+de\s+estudio|tareas?\s+pendientes?|"
-    r"knowledge\s+graph|grafo\s+(?:de\s+conocimiento|cognitivo))\b",
+    r"enfoca(?:r)?\s+(?:el\s+)?(?:c[uú]mulo|nodo|dominio)|"
+    r"neural\s+brain|cerebro\s+neuronal|knowledge\s+universe|universo\s+del?\s+conocimiento|"
+    r"l[ií]nea\s+temporal|timeline|knowledge\s+graph|grafo\s+(?:de\s+conocimiento|cognitivo))\b",
     re.I,
 )
 
@@ -158,6 +160,28 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
             args.get("context") if isinstance(args.get("context"), dict) else {},
         )
         return _wrap(res, f"Vista {res['view_id']} solicitada en Obsidian Ophanim.")
+
+    async def h_reopen_milestone(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).reopen_milestone(
+            str(args.get("milestone_id") or ""),
+            reason=str(args.get("reason") or ""),
+            target_status=str(args.get("status") or "needs-reformulation"),
+            actor="seraph",
+        )
+        return _wrap(res, f"Hito {res['milestone_id']} reabierto ({res['status']}).")
+
+    async def h_focus_node(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).focus_node(
+            str(args.get("target") or args.get("node_id") or ""),
+            mode=args.get("mode"),
+            domain=args.get("domain"),
+            actor="seraph",
+        )
+        return _wrap(res, f"Enfoque 3D solicitado sobre «{res.get('title') or res.get('target')}» en Ophanim.")
+
+    async def h_get_workspace_context(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _eng(ctx).get_workspace_context()
+        return _wrap(res, f"Contexto actual de Ophanim: modo={res.get('mode')}, nodo={res.get('selected_id') or 'ninguno'}.")
 
     tools = [
         ToolSpec(
@@ -405,16 +429,56 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
             name="archive.open_view",
             family="archive",
             permission="reversible",
-            description="Abre una vista en Obsidian Ophanim (ophanim, graph, research-tree, competency-tree, timeline, note) con contexto opcional.",
+            description="Abre una vista en Obsidian Ophanim (ophanim, neural-brain, knowledge-universe, research-tree, competency-tree, timeline, note) con contexto opcional.",
             parameters={
                 "type": "object",
                 "properties": {
-                    "view_id": {"type": "string", "description": "ophanim | graph | research-tree | competency-tree | timeline | note"},
+                    "view_id": {"type": "string", "description": "ophanim | neural-brain | knowledge-universe | research-tree | competency-tree | timeline | note"},
                     "context": {"type": "object", "description": "p. ej. {project_id, domain, note_id, rel_path}"},
                 },
                 "required": ["view_id"],
             },
             handler=h_open_view,
+        ),
+        ToolSpec(
+            name="archive.reopen_milestone",
+            family="archive",
+            permission="reversible",
+            description="Reabre un hito validado o en revisión de una investigación registrando el motivo y recalculando el avance ponderado.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "milestone_id": {"type": "string"},
+                    "reason": {"type": "string"},
+                    "status": {"type": "string", "description": "needs-reformulation | in-progress | pending | blocked"},
+                },
+                "required": ["milestone_id"],
+            },
+            handler=h_reopen_milestone,
+        ),
+        ToolSpec(
+            name="archive.focus_node",
+            family="archive",
+            permission="reversible",
+            description="Enfoca la cámara 3D de Ophanim sobre un nodo, entidad, investigación o cúmulo de dominio (p. ej. matemáticas, física, project-phi).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "ID de nodo, título o dominio."},
+                    "mode": {"type": "string", "description": "Modo opcional a activar."},
+                    "domain": {"type": "string", "description": "Dominio opcional."},
+                },
+                "required": ["target"],
+            },
+            handler=h_focus_node,
+        ),
+        ToolSpec(
+            name="archive.get_workspace_context",
+            family="archive",
+            permission="reversible",
+            description="Consulta qué vista, dominio, investigación y entidad tiene seleccionada actualmente el usuario en Obsidian Ophanim.",
+            parameters={"type": "object", "properties": {}},
+            handler=h_get_workspace_context,
         ),
     ]
     for spec in tools:
@@ -458,8 +522,8 @@ def parse_archive_fast_command(text: str) -> dict[str, Any] | None:
             "requires_ack": False,
         }
 
-    # 2. Abrir árbol de investigación / Campo Phi / Ophanim / Knowledge Graph / Timeline
-    if re.search(r"\b(?:abre|abreme|muestra|muestrame|actualiza)\s+(?:el\s+)?(?:[aá]rbol\s+(?:de\s+investigaci[oó]n\s+)?(?:del?\s+)?(?:campo\s+)?(?:phi|fi)|proyecto\s+(?:phi|fi))\b", q):
+    # 2. Abrir vistas 3D / Árboles / Timeline
+    if re.search(r"\b(?:abre|abreme|muestra|muestrame|actualiza)\s+(?:el\s+)?(?:[aá]rbol\s+de\s+investigaci[oó]n(?:\s+(?:del?\s+)?(?:campo\s+)?(?:phi|fi))?|proyecto\s+(?:phi|fi))\b", q):
         return {
             "action": "archive_tool",
             "tool_name": "archive.open_view",
@@ -475,18 +539,55 @@ def parse_archive_fast_command(text: str) -> dict[str, Any] | None:
             "intent_class": "ACTION",
             "requires_ack": False,
         }
-    if re.search(r"\b(?:abre|abreme|muestra|muestrame)\s+(?:el\s+)?(?:knowledge\s+graph|grafo\s+(?:de\s+conocimiento|cognitivo))\b", q):
+    if re.search(r"\b(?:abre|abreme|muestra|muestrame)\s+(?:el\s+)?(?:neural\s+brain|cerebro\s+neuronal|knowledge\s+graph|grafo\s+(?:de\s+conocimiento|cognitivo))\b", q):
         return {
             "action": "archive_tool",
             "tool_name": "archive.open_view",
-            "tool_args": {"view_id": "graph", "context": {}},
+            "tool_args": {"view_id": "neural-brain", "context": {}},
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+    if re.search(r"\b(?:abre|abreme|muestra|muestrame)\s+(?:el\s+)?(?:knowledge\s+universe|universo\s+(?:del?\s+)?conocimiento)\b", q):
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.open_view",
+            "tool_args": {"view_id": "knowledge-universe", "context": {}},
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+    if re.search(r"\b(?:abre|abreme|muestra|muestrame)\s+(?:la\s+|el\s+)?(?:linea\s+temporal|timeline)\b", q):
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.open_view",
+            "tool_args": {"view_id": "timeline", "context": {}},
             "intent_class": "ACTION",
             "requires_ack": False,
         }
 
-    # 3. Buscar notas en Neural Archive
+    # 2b. Enfocar cúmulo o nodo en Ophanim 3D
+    m_focus = re.search(r"\b(?:enfoca|centra|ir\s+al?)\s+(?:el\s+)?(?:cumulo\s+de\s+|dominio\s+de\s+|nodo\s+de\s+|nodo\s+|cumulo\s+)?(.+)$", q)
+    if m_focus and re.search(r"\b(cumulo|nodo|dominio|matematicas|fisica|ingenieria|investigacion|proyectos|phi|fi|ophanim|gravitacion)\b", q):
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.focus_node",
+            "tool_args": {"target": m_focus.group(1).strip()},
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+
+    # 2c. Recuperar última sesión de estudio
+    if re.search(r"\b(?:recupera|muestrame|cual\s+fue|abre)\s+(?:nuestra\s+|la\s+)?ultima\s+sesion(?:\s+de\s+estudio)?\b", q):
+        return {
+            "action": "archive_tool",
+            "tool_name": "archive.search",
+            "tool_args": {"query": "", "filters": {"entity_type": "study-session"}, "limit": 3},
+            "intent_class": "ACTION",
+            "requires_ack": False,
+        }
+
+    # 3. Buscar notas o conocimiento aprendido en Neural Archive
     m_search = re.search(
-        r"\b(?:busca|buscar|encuentra|muestrame)\s+(?:todas?\s+las?\s+|las?\s+)?notas?\s+(?:relacionadas?\s+con|sobre|de)\s+(.+)$",
+        r"\b(?:busca|buscar|encuentra|muestrame)\s+(?:todas?\s+las?\s+notas?|las?\s+notas?|todo\s+lo\s+que\s+hemos\s+aprendido)\s+(?:relacionadas?\s+con|sobre|de)\s+(.+)$",
         q,
     )
     if m_search:
@@ -545,8 +646,18 @@ def execute_archive_fast_command(cmd: dict[str, Any], engine: NeuralArchiveEngin
             res = eng.open_view(str(args.get("view_id") or "ophanim"), args.get("context"))
             conn_msg = "abierta en Obsidian" if res["obsidian_connected"] else "encolada para abrirse al conectar Obsidian"
             return {"ok": True, "result": res, "reply": f"Vista {res['view_id']} de Neural Archive {conn_msg}."}
+        if tname == "archive.focus_node":
+            res = eng.focus_node(str(args.get("target") or ""), mode=args.get("mode"), domain=args.get("domain"))
+            if not res.get("ok"):
+                return {"ok": False, "result": res, "reply": f"No encontré el nodo o cúmulo «{args.get('target')}» en Neural Archive."}
+            conn_msg = "enfocado en Obsidian Ophanim" if res["obsidian_connected"] else "encolado para enfocar al conectar Obsidian"
+            return {"ok": True, "result": res, "reply": f"Cúmulo/nodo «{res['title']}» {conn_msg}."}
+        if tname == "archive.get_workspace_context":
+            res = eng.get_workspace_context()
+            return {"ok": True, "result": res, "reply": f"Ophanim está en modo {res.get('mode')} (nodo activo: {res.get('selected_title') or res.get('selected_id') or 'ninguno'})."}
         if tname == "archive.search":
-            res = eng.search(str(args.get("query") or ""), limit=int(args.get("limit") or 8))
+            flt = args.get("filters") if isinstance(args.get("filters"), dict) else None
+            res = eng.search(str(args.get("query") or ""), filters=flt, limit=int(args.get("limit") or 8))
             hits = res.get("results") or []
             if not hits:
                 return {"ok": True, "result": res, "reply": f"No encontré notas sobre «{args.get('query')}» en Neural Archive."}

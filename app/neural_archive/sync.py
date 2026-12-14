@@ -1,12 +1,11 @@
-"""Sincronización bidireccional local, autenticación por token y vigilancia incremental de la bóveda.
+"""Sincronización bidireccional orientada a eventos, autenticación local y vigilancia incremental.
 
-Características (Sección 12 y 15):
-- Funciona en Windows, Linux y Raspberry Pi (cero dependencias obligatorias de sistema operativo).
-- Token local persistente generado criptográficamente en `state_dir/archive_token.key` (nunca en Git ni en notas).
-- Vigilante incremental liviano (detecta ediciones manuales en Obsidian con baja CPU) y difunde eventos
-  por WebSocket local a todos los clientes conectados (plugin Obsidian Ophanim + frontend SERAPH).
-- Si Obsidian está cerrado, SERAPH sigue operando sobre los archivos. Si SERAPH está apagado,
-  Obsidian sigue funcionando de forma autónoma.
+Implementa la arquitectura reactiva de la Sección 11:
+- Eventos canónicos estructurados con `event_id`, `seq`, `type`, `entity_id`, `source`, `ts_utc`, `revision`, `correlation_id`.
+- Deduplicación e idempotencia anti-bucle entre Obsidian, watcher de archivos y SERAPH Runtime.
+- Buffer circular de reconciliación (`replay_since`) tras desconexiones temporales.
+- Estado vivo de contexto del workspace (`workspace.context.changed`) compartido con SERAPH.
+- Token local persistente en `state_dir/archive_token.key` (solo loopback).
 """
 from __future__ import annotations
 
@@ -15,8 +14,44 @@ import os
 import secrets
 import threading
 import time
+import uuid
+from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+CANONICAL_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "note.created",
+        "note.updated",
+        "note.deleted",
+        "note.renamed",
+        "note.moved",
+        "entity.created",
+        "entity.updated",
+        "entity.linked",
+        "entity.unlinked",
+        "project.updated",
+        "milestone.created",
+        "milestone.updated",
+        "milestone.validated",
+        "milestone.reopened",
+        "session.recorded",
+        "contradiction.registered",
+        "search.started",
+        "search.completed",
+        "index.updated",
+        "graph.updated",
+        "workspace.context.changed",
+        "workspace.focus_requested",
+        "seraph.connected",
+        "seraph.disconnected",
+        "operation.completed",
+        "operation.failed",
+        # Compatibilidad con comandos de vista
+        "open_view",
+    }
+)
 
 
 class LocalArchiveAuth:
@@ -58,17 +93,32 @@ class LocalArchiveAuth:
 
 
 class ArchiveEventBus:
-    """Hub de eventos asíncronos + cola de comandos pendientes hacia el plugin Obsidian Ophanim."""
+    """Hub de eventos asíncronos con deduplicación anti-bucle, replay y contexto de workspace."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, history_size: int = 250, dedup_ttl_s: float = 2.5) -> None:
         self._lock = threading.RLock()
         self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = set()
         self._obsidian_clients: int = 0
         self._pending_commands: list[dict[str, Any]] = []
         self._event_seq: int = 0
+        self._history: deque[dict[str, Any]] = deque(maxlen=max(50, int(history_size)))
+        self._dedup_ttl_s = max(0.2, float(dedup_ttl_s))
+        self._dedup_seen: dict[str, float] = {}
+        self._last_sync_utc: str = datetime.now(timezone.utc).isoformat()
+        self._workspace_context: dict[str, Any] = {
+            "mode": "ophanim",
+            "selected_id": None,
+            "selected_title": "",
+            "selected_rel_path": "",
+            "domain_filter": "all",
+            "project_id": "project-phi",
+            "quality": "balanced",
+            "updated_utc": "",
+            "client": "none",
+        }
 
     def subscribe(self, loop: asyncio.AbstractEventLoop, *, is_obsidian: bool = False) -> asyncio.Queue[dict[str, Any]]:
-        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
         with self._lock:
             self._subscribers.add((loop, q))
             if is_obsidian:
@@ -86,19 +136,87 @@ class ArchiveEventBus:
         with self._lock:
             return self._obsidian_clients > 0
 
-    def publish(self, event_type: str, payload: dict[str, Any] | None = None, *, queue_if_offline: bool = False) -> dict[str, Any]:
+    @property
+    def current_seq(self) -> int:
         with self._lock:
+            return self._event_seq
+
+    @property
+    def last_sync_utc(self) -> str:
+        with self._lock:
+            return self._last_sync_utc
+
+    def mark_synced(self) -> str:
+        ts = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._last_sync_utc = ts
+        return ts
+
+    def _prune_dedup_locked(self, now: float) -> None:
+        expired = [k for k, t in self._dedup_seen.items() if now - t > self._dedup_ttl_s]
+        for k in expired:
+            self._dedup_seen.pop(k, None)
+
+    def publish(
+        self,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        entity_id: str = "",
+        source: str = "engine",
+        revision: str = "",
+        correlation_id: str = "",
+        event_id: str = "",
+        dedup_key: str = "",
+        queue_if_offline: bool = False,
+    ) -> dict[str, Any]:
+        now = time.monotonic()
+        now_wall = time.time()
+        now_utc = datetime.now(timezone.utc).isoformat()
+        pl = dict(payload or {})
+        eid = str(entity_id or pl.get("note_id") or pl.get("milestone_id") or pl.get("project_id") or pl.get("session_id") or "")
+        rev = str(revision or pl.get("revision") or "")
+        ev_id = str(event_id or f"evt-{uuid.uuid4().hex[:12]}")
+
+        with self._lock:
+            self._prune_dedup_locked(now)
+            dkey = dedup_key or (f"{event_type}:{eid}:{rev}" if (eid and rev) else "")
+            if ev_id in self._dedup_seen or (dkey and dkey in self._dedup_seen):
+                return {
+                    "event_id": ev_id,
+                    "seq": self._event_seq,
+                    "type": event_type,
+                    "entity_id": eid,
+                    "source": source,
+                    "ts": round(now_wall, 3),
+                    "ts_utc": now_utc,
+                    "revision": rev,
+                    "correlation_id": correlation_id,
+                    "payload": pl,
+                    "deduplicated": True,
+                }
+            self._dedup_seen[ev_id] = now
+            if dkey:
+                self._dedup_seen[dkey] = now
+
             self._event_seq += 1
-            msg = {
+            msg: dict[str, Any] = {
+                "event_id": ev_id,
                 "seq": self._event_seq,
                 "type": event_type,
-                "ts": round(time.time(), 3),
-                "payload": dict(payload or {}),
+                "entity_id": eid,
+                "source": source,
+                "ts": round(now_wall, 3),
+                "ts_utc": now_utc,
+                "revision": rev,
+                "correlation_id": correlation_id,
+                "payload": pl,
             }
+            self._history.append(msg)
             if queue_if_offline and self._obsidian_clients == 0:
                 self._pending_commands.append(msg)
-                if len(self._pending_commands) > 32:
-                    self._pending_commands = self._pending_commands[-32:]
+                if len(self._pending_commands) > 48:
+                    self._pending_commands = self._pending_commands[-48:]
             subs = list(self._subscribers)
 
         for loop, q in subs:
@@ -109,11 +227,36 @@ class ArchiveEventBus:
                 pass
         return msg
 
+    def replay_since(self, since_seq: int = 0, *, limit: int = 80) -> list[dict[str, Any]]:
+        with self._lock:
+            items = [e for e in self._history if int(e.get("seq") or 0) > int(since_seq)]
+            return items[-max(1, min(200, int(limit))) :]
+
     def drain_pending_commands(self) -> list[dict[str, Any]]:
         with self._lock:
             out = list(self._pending_commands)
             self._pending_commands.clear()
             return out
+
+    def get_workspace_context(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._workspace_context)
+
+    def update_workspace_context(self, patch: dict[str, Any], *, source: str = "obsidian", correlation_id: str = "") -> dict[str, Any]:
+        with self._lock:
+            for key in ("mode", "selected_id", "selected_title", "selected_rel_path", "domain_filter", "project_id", "quality", "client"):
+                if key in patch:
+                    self._workspace_context[key] = patch[key]
+            self._workspace_context["updated_utc"] = datetime.now(timezone.utc).isoformat()
+            snap = dict(self._workspace_context)
+        self.publish(
+            "workspace.context.changed",
+            snap,
+            entity_id=str(snap.get("selected_id") or snap.get("project_id") or ""),
+            source=source,
+            correlation_id=correlation_id,
+        )
+        return snap
 
 
 def _put_nowait_drop_oldest(q: asyncio.Queue[dict[str, Any]], item: dict[str, Any]) -> None:
@@ -129,20 +272,24 @@ def _put_nowait_drop_oldest(q: asyncio.Queue[dict[str, Any]], item: dict[str, An
 
 
 class VaultPollingWatcher:
-    """Vigilante incremental liviano de cambios manuales en la bóveda (sin bloquear el hilo principal)."""
+    """Vigilante incremental liviano de cambios manuales en la bóveda (sub-segundo, baja CPU)."""
 
     def __init__(
         self,
         sync_fn: Callable[[], dict[str, Any]],
         on_change: Callable[[dict[str, Any]], None],
         *,
-        interval_s: float = 2.0,
+        interval_s: float = 0.6,
     ):
         self._sync_fn = sync_fn
         self._on_change = on_change
-        self.interval_s = max(0.5, float(interval_s))
+        self.interval_s = max(0.3, float(interval_s))
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():

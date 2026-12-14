@@ -152,11 +152,22 @@ COMPETENCY_SPECS: list[dict[str, Any]] = [
         "id": "comp-tensor-calculus",
         "title": "Cálculo tensorial",
         "domain": "mathematics",
-        "track": "Álgebra → Cálculo Tensorial",
+        "track": "Álgebra → Geometría Diferencial",
         "prerequisites": ["comp-multilinear-forms"],
         "learning_objectives": [
             "Aplicar notación de índices, contracción, conexión afín, símbolos de Christoffel y derivada covariante.",
             "Derivar el tensor de curvatura de Riemann y las identidades de Bianchi.",
+        ],
+    },
+    {
+        "id": "comp-diff-geometry",
+        "title": "Geometría diferencial",
+        "domain": "mathematics",
+        "track": "Álgebra → Geometría Diferencial",
+        "prerequisites": ["comp-tensor-calculus"],
+        "learning_objectives": [
+            "Formular variedades diferenciables, espacios tangentes, métricas riemannianas y geodésicas.",
+            "Relacionar curvatura intrínseca, transporte paralelo y formulaciones covariantes en física teórica.",
         ],
     },
     {

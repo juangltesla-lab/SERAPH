@@ -104,7 +104,7 @@ class NeuralArchiveEngine:
         state_dir: Path | str | None = None,
         backup_dir: Path | str | None = None,
         start_watcher: bool = False,
-        watcher_interval_s: float = 2.0,
+        watcher_interval_s: float = 0.6,
         allow_onnx_download: bool = False,
     ):
         self.vault_root = Path(vault_root).resolve()
@@ -141,28 +141,91 @@ class NeuralArchiveEngine:
     def stop_watcher(self) -> None:
         self._watcher.stop()
 
+    def _node_delta(self, note_id: str) -> dict[str, Any] | None:
+        n = self.indexer.get_note(note_id)
+        if not n:
+            return None
+        return {
+            "id": n["note_id"],
+            "rel_path": n["rel_path"],
+            "title": n["title"],
+            "entity_type": n["entity_type"],
+            "domain": n["domain"],
+            "color": n["color"],
+            "status": n["status"],
+            "epistemic_status": n["epistemic_status"],
+            "project": n["project"],
+            "weight": n["weight"],
+            "validated": n["validated"],
+            "ai_generated": n["ai_generated"],
+            "provenance": n["provenance"],
+            "created": n["created"],
+            "updated": n["updated"],
+            "revision": n["revision"],
+        }
+
     def _on_external_vault_change(self, sync_res: dict[str, Any]) -> None:
         try:
             self.embeddings.sync_vectors_incremental()
         except Exception:
             pass
-        self.events.publish("vault_changed", sync_res)
+        self.events.mark_synced()
+        added_ids = list(sync_res.get("added_ids") or [])
+        updated_ids = list(sync_res.get("updated_ids") or [])
+        removed_ids = list(sync_res.get("deleted_ids") or [])
+        for nid in added_ids:
+            nd = self._node_delta(nid)
+            self.events.publish("note.created", {"note_id": nid, "node": nd}, entity_id=nid, source="watcher", revision=(nd or {}).get("revision", ""))
+        for nid in updated_ids:
+            nd = self._node_delta(nid)
+            self.events.publish("note.updated", {"note_id": nid, "node": nd}, entity_id=nid, source="watcher", revision=(nd or {}).get("revision", ""))
+        for nid in removed_ids:
+            self.events.publish("note.deleted", {"note_id": nid}, entity_id=nid, source="watcher")
+        self.events.publish("index.updated", {"sync": sync_res}, source="watcher")
+        self.events.publish(
+            "graph.updated",
+            {
+                "incremental": True,
+                "added_nodes": [x for x in (self._node_delta(i) for i in added_ids) if x],
+                "updated_nodes": [x for x in (self._node_delta(i) for i in updated_ids) if x],
+                "removed_ids": removed_ids,
+                "sync": sync_res,
+            },
+            source="watcher",
+        )
 
     def sync_incremental(self, *, force_full: bool = False) -> dict[str, Any]:
         res = self.indexer.sync_incremental(force_full=force_full)
+        self.events.mark_synced()
         if res.get("added") or res.get("updated") or res.get("deleted") or force_full:
             try:
                 vec_res = self.embeddings.sync_vectors_incremental()
                 res["vectors"] = vec_res
             except Exception as exc:
                 res["vectors_error"] = str(exc)
+            self.events.publish("index.updated", {"force_full": force_full, "sync": res}, source="engine")
         return res
 
     # ------------------------------------------------------------------
     # Operaciones documentales canónicas (Sección 11 y 15)
     # ------------------------------------------------------------------
-    def search(self, query: str, filters: dict[str, Any] | None = None, *, limit: int = 12) -> dict[str, Any]:
-        return self.retriever.search(query, filters=filters, limit=limit)
+    def search(self, query: str, filters: dict[str, Any] | None = None, *, limit: int = 12, emit_events: bool = True) -> dict[str, Any]:
+        if emit_events and (query or "").strip():
+            self.events.publish("search.started", {"query": query, "filters": filters or {}}, source="engine")
+        res = self.retriever.search(query, filters=filters, limit=limit)
+        if emit_events and (query or "").strip():
+            self.events.publish(
+                "search.completed",
+                {
+                    "query": query,
+                    "count": res.get("count", 0),
+                    "hit_ids": [r["note_id"] for r in res.get("results", [])[:8]],
+                    "elapsed_ms": res.get("elapsed_ms", 0),
+                    "model_id": res.get("model_id", ""),
+                },
+                source="engine",
+            )
+        return res
 
     def build_rag_context(
         self,
@@ -298,7 +361,10 @@ class NeuralArchiveEngine:
             operation="create_note",
         )
         self.sync_incremental()
-        self.events.publish("note_created", {"note_id": note_id, "rel_path": res["rel_path"], "title": title})
+        nd = self._node_delta(note_id)
+        self.events.publish("note.created", {"note_id": note_id, "rel_path": res["rel_path"], "title": title, "node": nd}, entity_id=note_id, source=actor, revision=res["revision"])
+        self.events.publish("entity.created", {"note_id": note_id, "entity_type": entity_type, "domain": domain, "node": nd}, entity_id=note_id, source=actor, revision=res["revision"])
+        self.events.publish("graph.updated", {"incremental": True, "added_nodes": [nd] if nd else [], "updated_nodes": [], "removed_ids": []}, entity_id=note_id, source=actor, revision=res["revision"])
         return {**res, "note_id": note_id, "title": title, "domain": domain, "entity_type": entity_type}
 
     def update_note(
@@ -353,7 +419,10 @@ class NeuralArchiveEngine:
             operation="update_note",
         )
         self.sync_incremental()
-        self.events.publish("note_updated", {"note_id": note["note_id"], "rel_path": rel_path, "revision": res["revision"]})
+        nd = self._node_delta(note["note_id"])
+        self.events.publish("note.updated", {"note_id": note["note_id"], "rel_path": rel_path, "revision": res["revision"], "node": nd}, entity_id=note["note_id"], source=actor, revision=res["revision"])
+        self.events.publish("entity.updated", {"note_id": note["note_id"], "node": nd}, entity_id=note["note_id"], source=actor, revision=res["revision"])
+        self.events.publish("graph.updated", {"incremental": True, "added_nodes": [], "updated_nodes": [nd] if nd else [], "removed_ids": []}, entity_id=note["note_id"], source=actor, revision=res["revision"])
         return {**res, "note_id": note["note_id"]}
 
     def link_entities(
@@ -417,7 +486,16 @@ class NeuralArchiveEngine:
             operation="link_entities",
         )
         self.sync_incremental()
-        self.events.publish("relation_linked", {"source_id": src["note_id"], "target_id": dst["note_id"], "relation": rel_clean})
+        edge_payload = {
+            "source": src["note_id"],
+            "target": dst["note_id"],
+            "relation": rel_clean,
+            "justification": new_entry["justification"],
+            "ai_proposed": bool(ai_proposed),
+            "verified": is_verified,
+        }
+        self.events.publish("entity.linked", {"source_id": src["note_id"], "target_id": dst["note_id"], "relation": rel_clean, "edge": edge_payload}, entity_id=src["note_id"], source=actor, revision=res["revision"])
+        self.events.publish("graph.updated", {"incremental": True, "added_edges": [edge_payload]}, entity_id=src["note_id"], source=actor, revision=res["revision"])
         return {
             **res,
             "source_id": src["note_id"],
@@ -441,12 +519,28 @@ class NeuralArchiveEngine:
 
     def create_milestone(self, project_id: str, data: dict[str, Any], *, actor: str = "seraph", idempotency_key: str | None = None) -> dict[str, Any]:
         out = self.research.create_milestone(project_id, data, actor=actor, idempotency_key=idempotency_key)
-        self.events.publish("project_updated", {"project_id": out["project_id"], "milestone_id": out["milestone_id"], "action": "create_milestone"})
+        nd = self._node_delta(out["milestone_id"])
+        self.events.publish("milestone.created", {"project_id": out["project_id"], "milestone_id": out["milestone_id"], "node": nd}, entity_id=out["milestone_id"], source=actor, revision=out.get("revision", ""))
+        self.events.publish("project.updated", {"project_id": out["project_id"], "milestone_id": out["milestone_id"], "action": "create_milestone"}, entity_id=out["project_id"], source=actor)
+        self.events.publish("graph.updated", {"incremental": True, "added_nodes": [nd] if nd else []}, entity_id=out["milestone_id"], source=actor)
         return out
 
     def update_milestone(self, milestone_id: str, **kwargs: Any) -> dict[str, Any]:
         out = self.research.update_milestone(milestone_id, **kwargs)
-        self.events.publish("project_updated", {"milestone_id": out["milestone_id"], "status": out["status"], "action": "update_milestone"})
+        actor = str(kwargs.get("actor") or "seraph")
+        nd = self._node_delta(out["milestone_id"])
+        ev_type = "milestone.validated" if out.get("validated") else "milestone.updated"
+        self.events.publish(ev_type, {"milestone_id": out["milestone_id"], "project_id": out.get("project_id", ""), "status": out["status"], "validated": out.get("validated", False), "node": nd}, entity_id=out["milestone_id"], source=actor, revision=out.get("revision", ""))
+        self.events.publish("project.updated", {"project_id": out.get("project_id", ""), "milestone_id": out["milestone_id"], "status": out["status"], "action": "update_milestone"}, entity_id=out.get("project_id") or out["milestone_id"], source=actor)
+        self.events.publish("graph.updated", {"incremental": True, "updated_nodes": [nd] if nd else []}, entity_id=out["milestone_id"], source=actor)
+        return out
+
+    def reopen_milestone(self, milestone_id: str, *, reason: str = "", target_status: str = "needs-reformulation", actor: str = "seraph") -> dict[str, Any]:
+        out = self.research.reopen_milestone(milestone_id, reason=reason, target_status=target_status, actor=actor)
+        nd = self._node_delta(out["milestone_id"])
+        self.events.publish("milestone.reopened", {"milestone_id": out["milestone_id"], "project_id": out.get("project_id", ""), "status": out["status"], "reason": reason, "node": nd}, entity_id=out["milestone_id"], source=actor, revision=out.get("revision", ""))
+        self.events.publish("project.updated", {"project_id": out.get("project_id", ""), "milestone_id": out["milestone_id"], "status": out["status"], "action": "reopen_milestone"}, entity_id=out.get("project_id") or out["milestone_id"], source=actor)
+        self.events.publish("graph.updated", {"incremental": True, "updated_nodes": [nd] if nd else []}, entity_id=out["milestone_id"], source=actor)
         return out
 
     def get_progress(self, project_id: str) -> dict[str, Any]:
@@ -455,13 +549,20 @@ class NeuralArchiveEngine:
 
     def register_contradiction(self, project_id: str, data: dict[str, Any], *, actor: str = "seraph") -> dict[str, Any]:
         out = self.research.register_contradiction(project_id, data, actor=actor)
-        self.events.publish("contradiction_registered", {"project_id": out["project_id"], "contradiction_id": out["contradiction_id"]})
+        nd = self._node_delta(out["contradiction_id"])
+        self.events.publish("contradiction.registered", {"project_id": out["project_id"], "contradiction_id": out["contradiction_id"], "reopened_milestones": out.get("reopened_milestones", []), "node": nd}, entity_id=out["contradiction_id"], source=actor, revision=out.get("revision", ""))
+        for rmid in out.get("reopened_milestones") or []:
+            self.events.publish("milestone.reopened", {"project_id": out["project_id"], "milestone_id": rmid, "reason": f"Contradicción {out['contradiction_id']}"}, entity_id=rmid, source=actor)
+        self.events.publish("project.updated", {"project_id": out["project_id"], "action": "register_contradiction"}, entity_id=out["project_id"], source=actor)
+        self.events.publish("graph.updated", {"incremental": True, "added_nodes": [nd] if nd else []}, entity_id=out["contradiction_id"], source=actor)
         return out
 
     def record_session(self, session_data: dict[str, Any], *, actor: str = "seraph", confirmed: bool = False, idempotency_key: str | None = None) -> dict[str, Any]:
         out = self.sessions.record_session(session_data, actor=actor, confirmed=confirmed, idempotency_key=idempotency_key)
         if out.get("ok"):
-            self.events.publish("session_recorded", {"session_id": out["session_id"], "rel_path": out["rel_path"]})
+            nd = self._node_delta(out["session_id"])
+            self.events.publish("session.recorded", {"session_id": out["session_id"], "rel_path": out["rel_path"], "node": nd}, entity_id=out["session_id"], source=actor, revision=out.get("revision", ""))
+            self.events.publish("graph.updated", {"incremental": True, "added_nodes": [nd] if nd else []}, entity_id=out["session_id"], source=actor)
         return out
 
     def get_competency_tree(self, *, domain: str | None = None) -> dict[str, Any]:
@@ -506,7 +607,17 @@ class NeuralArchiveEngine:
     def open_view(self, view_id: str, context: dict[str, Any] | None = None) -> dict[str, Any]:
         """Solicita al plugin Ophanim abrir una vista/modo o nota concreta en Obsidian."""
         ctx = dict(context or {})
-        valid_views = {"ophanim", "graph", "research-tree", "competency-tree", "timeline", "note", "dashboard"}
+        valid_views = {
+            "ophanim",
+            "neural-brain",
+            "knowledge-universe",
+            "graph",
+            "research-tree",
+            "competency-tree",
+            "timeline",
+            "note",
+            "dashboard",
+        }
         vid = str(view_id or "ophanim").strip().lower()
         if vid not in valid_views:
             vid = "ophanim"
@@ -517,7 +628,7 @@ class NeuralArchiveEngine:
                 ctx["rel_path"] = found["rel_path"]
                 ctx["title"] = found["title"]
 
-        ev = self.events.publish("open_view", {"view_id": vid, "context": ctx}, queue_if_offline=True)
+        ev = self.events.publish("open_view", {"view_id": vid, "context": ctx}, entity_id=str(ctx.get("note_id") or ctx.get("project_id") or vid), source="seraph", queue_if_offline=True)
         vault_name = self.vault_root.name
         obsidian_uri = (
             f"obsidian://open?vault={quote(vault_name)}&file={quote(str(ctx['rel_path']))}"
@@ -532,6 +643,121 @@ class NeuralArchiveEngine:
             "queued_for_reconnect": not self.events.obsidian_connected,
             "obsidian_uri": obsidian_uri,
             "event_seq": ev["seq"],
+        }
+
+    def focus_node(
+        self,
+        target: str,
+        *,
+        mode: str | None = None,
+        domain: str | None = None,
+        actor: str = "seraph",
+    ) -> dict[str, Any]:
+        """Enfoca un nodo, proyecto o cúmulo de dominio dentro de la escena 3D de Ophanim."""
+        q = str(target or "").strip()
+        domain_aliases = {
+            "fisica": "physics", "física": "physics", "physics": "physics",
+            "matematicas": "mathematics", "matemáticas": "mathematics", "mathematics": "mathematics",
+            "ingenieria": "engineering", "ingeniería": "engineering", "engineering": "engineering",
+            "investigacion": "research", "investigación": "research", "research": "research",
+            "proyectos": "projects", "projects": "projects",
+            "formacion": "academic", "formación": "academic", "academico": "academic", "academic": "academic",
+            "biblioteca": "library", "library": "library",
+            "memoria": "cognitive-memory", "cognitive-memory": "cognitive-memory",
+            "seraph": "system", "ojo": "system",
+        }
+        resolved_domain = domain or domain_aliases.get(q.lower())
+        resolved_note = self.indexer.get_note(q) if q else None
+        if resolved_note is None and q and not resolved_domain:
+            hits = self.search(q, limit=1, emit_events=False).get("results") or []
+            if hits:
+                resolved_note = self.indexer.get_note(hits[0]["note_id"])
+
+        payload: dict[str, Any] = {
+            "target": q,
+            "node_id": resolved_note["note_id"] if resolved_note else None,
+            "title": resolved_note["title"] if resolved_note else (resolved_domain or q),
+            "rel_path": resolved_note["rel_path"] if resolved_note else "",
+            "domain": resolved_domain or (resolved_note["domain"] if resolved_note else None),
+            "mode": mode,
+        }
+        ev = self.events.publish(
+            "workspace.focus_requested",
+            payload,
+            entity_id=str(payload["node_id"] or payload["domain"] or ""),
+            source=actor,
+            queue_if_offline=True,
+        )
+        return {
+            "ok": bool(payload["node_id"] or payload["domain"]),
+            **payload,
+            "obsidian_connected": self.events.obsidian_connected,
+            "event_seq": ev["seq"],
+        }
+
+    def get_workspace_context(self) -> dict[str, Any]:
+        return {"ok": True, "obsidian_connected": self.events.obsidian_connected, **self.events.get_workspace_context()}
+
+    def update_workspace_context(self, patch: dict[str, Any], *, source: str = "obsidian") -> dict[str, Any]:
+        snap = self.events.update_workspace_context(patch, source=source)
+        return {"ok": True, **snap}
+
+    def get_recent_events(self, *, since_seq: int = 0, limit: int = 60) -> dict[str, Any]:
+        events = self.events.replay_since(since_seq, limit=limit)
+        return {"ok": True, "current_seq": self.events.current_seq, "count": len(events), "events": events}
+
+    def notify_obsidian_vault_event(
+        self,
+        event_kind: str,
+        rel_path: str,
+        *,
+        old_path: str = "",
+        correlation_id: str = "",
+    ) -> dict[str, Any]:
+        ev_map = {
+            "create": "note.created",
+            "modify": "note.updated",
+            "delete": "note.deleted",
+            "rename": "note.renamed",
+            "move": "note.moved",
+        }
+        canonical = ev_map.get(str(event_kind or "modify").lower(), "note.updated")
+        sync_res = self.sync_incremental()
+        note = self.indexer.get_note(rel_path) if rel_path else None
+        nd = self._node_delta(note["note_id"]) if note else None
+        nid = note["note_id"] if note else rel_path
+        rev = note["revision"] if note else ""
+        ev = self.events.publish(
+            canonical,
+            {"event": event_kind, "rel_path": rel_path, "old_path": old_path, "node": nd, "sync": sync_res},
+            entity_id=nid,
+            source="obsidian",
+            revision=rev,
+            correlation_id=correlation_id,
+        )
+        delta_payload: dict[str, Any] = {"incremental": True, "sync": sync_res}
+        if canonical == "note.created" and nd:
+            delta_payload["added_nodes"] = [nd]
+        elif canonical in {"note.updated", "note.renamed", "note.moved"} and nd:
+            delta_payload["updated_nodes"] = [nd]
+        elif canonical == "note.deleted":
+            delta_payload["removed_ids"] = [nid]
+        self.events.publish("graph.updated", delta_payload, entity_id=nid, source="obsidian", revision=rev, correlation_id=correlation_id)
+        return {"ok": True, "event": canonical, "rel_path": rel_path, "event_id": ev["event_id"], "seq": ev["seq"], "sync": sync_res}
+
+    def get_diagnostics(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "vault_root": str(self.vault_root),
+            "vault_exists": self.vault_root.is_dir(),
+            "token_file": str(self.auth.token_path),
+            "token_present": self.auth.token_path.is_file(),
+            "watcher_running": self._watcher.is_running,
+            "obsidian_connected": self.events.obsidian_connected,
+            "current_seq": self.events.current_seq,
+            "last_sync_utc": self.events.last_sync_utc,
+            "workspace_context": self.events.get_workspace_context(),
+            "embeddings": self.embeddings.status(),
         }
 
     # ------------------------------------------------------------------
@@ -603,6 +829,9 @@ class NeuralArchiveEngine:
             "vault_root": str(self.vault_root),
             "seraph_connected": True,
             "obsidian_connected": self.events.obsidian_connected,
+            "last_sync_utc": self.events.last_sync_utc,
+            "event_seq": self.events.current_seq,
+            "workspace_context": self.events.get_workspace_context(),
             "active_research": research_active,
             "active_projects": tech_projects,
             "priority_tasks": tasks,

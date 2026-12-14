@@ -372,17 +372,76 @@ async def archive_open_view(
     )
 
 
+@router.get("/api/archive/events")
+async def archive_recent_events(
+    since_seq: int = Query(default=0),
+    limit: int = Query(default=60),
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    return engine.get_recent_events(since_seq=since_seq, limit=limit)
+
+
+@router.get("/api/archive/diagnostics")
+async def archive_diagnostics(engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> dict[str, Any]:
+    return engine.get_diagnostics()
+
+
+@router.get("/api/archive/workspace-context")
+async def archive_get_workspace_context(engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> dict[str, Any]:
+    return engine.get_workspace_context()
+
+
+@router.post("/api/archive/workspace-context")
+async def archive_update_workspace_context(
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    return engine.update_workspace_context(body, source=str(body.get("source") or "obsidian"))
+
+
+@router.post("/api/archive/focus")
+async def archive_focus_node(
+    body: dict[str, Any],
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    return engine.focus_node(
+        str(body.get("target") or body.get("node_id") or ""),
+        mode=body.get("mode"),
+        domain=body.get("domain"),
+        actor=str(body.get("actor") or "seraph"),
+    )
+
+
+@router.post("/api/archive/milestones/{milestone_id}/reopen")
+async def archive_reopen_milestone(
+    milestone_id: str,
+    body: dict[str, Any] | None = None,
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    payload = body or {}
+    try:
+        return engine.reopen_milestone(
+            milestone_id,
+            reason=str(payload.get("reason") or ""),
+            target_status=str(payload.get("status") or "needs-reformulation"),
+            actor=str(payload.get("actor") or "obsidian-user"),
+        )
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
 @router.post("/api/archive/obsidian-event")
 async def archive_obsidian_event(
     body: dict[str, Any],
     engine: NeuralArchiveEngine = Depends(_require_local_auth),
 ) -> dict[str, Any]:
-    """Recibe notificaciones reactivas del plugin Obsidian (create/modify/delete/rename) y reindexa al instante."""
-    ev_name = str(body.get("event") or "modify")
-    rel_path = str(body.get("rel_path") or "")
-    sync_res = engine.sync_incremental()
-    engine.events.publish("obsidian_vault_event", {"event": ev_name, "rel_path": rel_path, "sync": sync_res})
-    return {"ok": True, "event": ev_name, "rel_path": rel_path, "sync": sync_res}
+    """Recibe notificaciones reactivas del plugin Obsidian (create/modify/delete/rename/move) y reindexa al instante."""
+    return engine.notify_obsidian_vault_event(
+        str(body.get("event") or "modify"),
+        str(body.get("rel_path") or ""),
+        old_path=str(body.get("old_path") or ""),
+        correlation_id=str(body.get("correlation_id") or ""),
+    )
 
 
 async def serve_archive_ws(websocket: WebSocket) -> None:
@@ -390,6 +449,10 @@ async def serve_archive_ws(websocket: WebSocket) -> None:
     host = (websocket.client.host if websocket.client else "") or ""
     tok = websocket.query_params.get("token") or websocket.headers.get("x-seraph-archive-token")
     client_kind = (websocket.query_params.get("client") or "obsidian").lower()
+    try:
+        since_seq = int(websocket.query_params.get("since_seq") or 0)
+    except ValueError:
+        since_seq = 0
     if host not in {"127.0.0.1", "::1", "localhost", "testclient"} or not engine.auth.verify(tok):
         await websocket.close(code=4401)
         return
@@ -397,6 +460,7 @@ async def serve_archive_ws(websocket: WebSocket) -> None:
     await websocket.accept()
     loop = asyncio.get_running_loop()
     is_obs = client_kind == "obsidian"
+    engine.events.publish("seraph.connected", {"client": client_kind, "obsidian_connected": True if is_obs else engine.events.obsidian_connected}, source=client_kind)
     q = engine.events.subscribe(loop, is_obsidian=is_obs)
     try:
         await websocket.send_json(
@@ -404,9 +468,16 @@ async def serve_archive_ws(websocket: WebSocket) -> None:
                 "type": "hello",
                 "vault_name": engine.vault_root.name,
                 "obsidian_connected": engine.events.obsidian_connected,
+                "current_seq": engine.events.current_seq,
+                "last_sync_utc": engine.events.last_sync_utc,
                 "embeddings": engine.embeddings.status(),
+                "workspace_context": engine.events.get_workspace_context(),
             }
         )
+        # Reconciliación incremental tras desconexión
+        if since_seq > 0:
+            for missed in engine.events.replay_since(since_seq, limit=60):
+                await websocket.send_json(missed)
         if is_obs:
             for pending in engine.events.drain_pending_commands():
                 await websocket.send_json(pending)
@@ -425,10 +496,17 @@ async def serve_archive_ws(websocket: WebSocket) -> None:
                     continue
                 mtype = str(data.get("type") or "")
                 if mtype == "ping":
-                    await websocket.send_json({"type": "pong"})
+                    await websocket.send_json({"type": "pong", "seq": engine.events.current_seq})
                 elif mtype == "vault_event":
-                    sync_res = engine.sync_incremental()
-                    engine.events.publish("obsidian_vault_event", {"event": data.get("event"), "rel_path": data.get("rel_path"), "sync": sync_res})
+                    engine.notify_obsidian_vault_event(
+                        str(data.get("event") or "modify"),
+                        str(data.get("rel_path") or ""),
+                        old_path=str(data.get("old_path") or ""),
+                        correlation_id=str(data.get("correlation_id") or ""),
+                    )
+                elif mtype == "workspace_context":
+                    patch = data.get("context") if isinstance(data.get("context"), dict) else data
+                    engine.update_workspace_context(patch, source=client_kind)
 
         send_task = asyncio.create_task(_sender())
         recv_task = asyncio.create_task(_receiver())
@@ -444,3 +522,4 @@ async def serve_archive_ws(websocket: WebSocket) -> None:
         pass
     finally:
         engine.events.unsubscribe(loop, q, is_obsidian=is_obs)
+        engine.events.publish("seraph.disconnected", {"client": client_kind, "obsidian_connected": engine.events.obsidian_connected}, source=client_kind)
