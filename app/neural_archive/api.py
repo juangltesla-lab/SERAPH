@@ -184,9 +184,11 @@ async def archive_link_entities(
     engine: NeuralArchiveEngine = Depends(_require_local_auth),
 ) -> Any:
     try:
+        src = str(body.get("source_id") or body.get("source") or "")
+        dst = str(body.get("target_id") or body.get("target") or "")
         return engine.link_entities(
-            str(body.get("source_id") or ""),
-            str(body.get("target_id") or ""),
+            src,
+            dst,
             str(body.get("relation") or "related_to"),
             justification=str(body.get("justification") or ""),
             ai_proposed=bool(body.get("ai_proposed", False)),
@@ -317,6 +319,38 @@ async def archive_record_session(
         )
     except Exception as exc:
         return _handle_archive_exc(exc)
+
+
+@router.get("/api/archive/sessions/pending")
+async def archive_pending_sessions(engine: NeuralArchiveEngine = Depends(_require_local_auth)) -> dict[str, Any]:
+    return {"ok": True, "pending": engine.sessions.list_pending_confirmations()}
+
+
+@router.post("/api/archive/sessions/pending/{pending_id}/confirm")
+async def archive_confirm_pending_session(
+    pending_id: str,
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> Any:
+    try:
+        return engine.sessions.confirm_pending_session(pending_id)
+    except Exception as exc:
+        return _handle_archive_exc(exc)
+
+
+@router.post("/api/archive/embeddings/enable")
+async def archive_enable_embeddings(
+    body: dict[str, Any] | None = None,
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    payload = body or {}
+    return engine.enable_neural_embeddings(download=bool(payload.get("download", False)))
+
+
+@router.post("/api/archive/embeddings/unload")
+async def archive_unload_embeddings(
+    engine: NeuralArchiveEngine = Depends(_require_local_auth),
+) -> dict[str, Any]:
+    return engine.unload_neural_embeddings()
 
 
 @router.get("/api/archive/tasks")

@@ -226,12 +226,21 @@ class HybridArchiveRetriever:
         filters: dict[str, Any] | None = None,
         max_passages: int = 4,
         max_chars_per_passage: int = 650,
+        min_score: float = 0.0,
+        exclude_private_domains: bool = False,
     ) -> dict[str, Any]:
         """Recupera solo los fragmentos más relevantes y los encapsula como datos citados (anti-inyección)."""
-        res = self.search(query, filters=filters, limit=max_passages)
+        res = self.search(query, filters=filters, limit=max(max_passages * 2, max_passages))
+        private_domains = {"cognitive-memory", "seraph-memory", "academic"}
         passages: list[dict[str, Any]] = []
         frames: list[str] = []
-        for hit in res["results"][:max_passages]:
+        for hit in res["results"]:
+            if len(passages) >= max_passages:
+                break
+            if float(hit.get("hybrid_score") or 0.0) < float(min_score):
+                continue
+            if exclude_private_domains and str(hit.get("domain") or "").lower() in private_domains:
+                continue
             raw_text = hit.get("matched_passage") or hit.get("snippet") or ""
             san = sanitize_retrieved_passage(
                 raw_text,

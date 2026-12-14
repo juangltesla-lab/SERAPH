@@ -164,8 +164,54 @@ class NeuralArchiveEngine:
     def search(self, query: str, filters: dict[str, Any] | None = None, *, limit: int = 12) -> dict[str, Any]:
         return self.retriever.search(query, filters=filters, limit=limit)
 
-    def build_rag_context(self, query: str, filters: dict[str, Any] | None = None, *, max_passages: int = 4) -> dict[str, Any]:
-        return self.retriever.build_rag_context(query, filters=filters, max_passages=max_passages)
+    def build_rag_context(
+        self,
+        query: str,
+        filters: dict[str, Any] | None = None,
+        *,
+        max_passages: int = 4,
+        max_chars_per_passage: int = 650,
+        min_score: float = 0.0,
+        exclude_private_domains: bool = False,
+    ) -> dict[str, Any]:
+        return self.retriever.build_rag_context(
+            query,
+            filters=filters,
+            max_passages=max_passages,
+            max_chars_per_passage=max_chars_per_passage,
+            min_score=min_score,
+            exclude_private_domains=exclude_private_domains,
+        )
+
+    def unload_neural_embeddings(self) -> dict[str, Any]:
+        return self.embeddings.unload_neural()
+
+    def enable_neural_embeddings(self, *, download: bool = False) -> dict[str, Any]:
+        return self.embeddings.enable_neural(download=download)
+
+    def maybe_capture_conversation_turn(
+        self,
+        user_text: str,
+        assistant_text: str,
+        *,
+        conversation_id: str = "",
+        topic: str = "",
+        project: str = "",
+        concepts: list[str] | None = None,
+    ) -> dict[str, Any]:
+        res = self.sessions.maybe_capture_turn(
+            user_text,
+            assistant_text,
+            conversation_id=conversation_id,
+            topic=topic,
+            project=project,
+            concepts=concepts,
+        )
+        if res.get("ok"):
+            self.events.publish("session_recorded", {"session_id": res.get("session_id"), "rel_path": res.get("rel_path")})
+        elif res.get("status") == "confirmation_required":
+            self.events.publish("session_confirmation_requested", {"pending_id": res.get("pending_id")})
+        return res
 
     def read_note(self, note_id: str) -> dict[str, Any]:
         note = self.indexer.get_note(note_id)

@@ -236,8 +236,12 @@ class OnnxMultilingualE5Provider(BaseEmbeddingProvider):
         if not self.model_dir.is_dir():
             return None, None
         onnx_candidates = [
+            self.model_dir / "model_qint8_avx512_vnni.onnx",
+            self.model_dir / "onnx" / "model_qint8_avx512_vnni.onnx",
             self.model_dir / "model_quantized.onnx",
             self.model_dir / "onnx" / "model_quantized.onnx",
+            self.model_dir / "model_O4.onnx",
+            self.model_dir / "onnx" / "model_O4.onnx",
             self.model_dir / "model.onnx",
             self.model_dir / "onnx" / "model.onnx",
         ]
@@ -260,15 +264,51 @@ class OnnxMultilingualE5Provider(BaseEmbeddingProvider):
             onnx_p, tok_p = self._find_local_files()
             if (onnx_p is None or tok_p is None) and self.allow_download:
                 try:
-                    from huggingface_hub import hf_hub_download
+                    import urllib.request
 
                     self.model_dir.mkdir(parents=True, exist_ok=True)
-                    tok_dl = hf_hub_download(repo_id=self.repo_id, filename="tokenizer.json", local_dir=str(self.model_dir))
-                    try:
-                        onnx_dl = hf_hub_download(repo_id=self.repo_id, filename="onnx/model_quantized.onnx", local_dir=str(self.model_dir))
-                    except Exception:
-                        onnx_dl = hf_hub_download(repo_id=self.repo_id, filename="onnx/model.onnx", local_dir=str(self.model_dir))
-                    onnx_p, tok_p = Path(onnx_dl), Path(tok_dl)
+                    tok_target = self.model_dir / "tokenizer.json"
+                    if not tok_target.is_file():
+                        url_tok = f"https://huggingface.co/{self.repo_id}/resolve/main/tokenizer.json"
+                        tmp_tok = self.model_dir / "tokenizer.json.part"
+                        with urllib.request.urlopen(url_tok, timeout=45) as resp, open(tmp_tok, "wb") as fh:
+                            while True:
+                                buf = resp.read(65536)
+                                if not buf:
+                                    break
+                                fh.write(buf)
+                        os.replace(tmp_tok, tok_target)
+
+                    onnx_target = self.model_dir / "model_qint8_avx512_vnni.onnx"
+                    if not (onnx_p and onnx_p.is_file()):
+                        downloaded_onnx: Path | None = None
+                        for candidate_name in (
+                            "onnx/model_qint8_avx512_vnni.onnx",
+                            "onnx/model_quantized.onnx",
+                            "onnx/model_O4.onnx",
+                        ):
+                            try:
+                                dest_name = Path(candidate_name).name
+                                dest_f = self.model_dir / dest_name
+                                tmp_f = self.model_dir / f"{dest_name}.part"
+                                url_m = f"https://huggingface.co/{self.repo_id}/resolve/main/{candidate_name}"
+                                with urllib.request.urlopen(url_m, timeout=120) as resp, open(tmp_f, "wb") as fh:
+                                    while True:
+                                        buf = resp.read(131072)
+                                        if not buf:
+                                            break
+                                        fh.write(buf)
+                                os.replace(tmp_f, dest_f)
+                                downloaded_onnx = dest_f
+                                break
+                            except Exception:
+                                continue
+                        if downloaded_onnx is None:
+                            raise RuntimeError("No se pudo descargar un modelo ONNX cuantizado compatible")
+                        onnx_target = downloaded_onnx
+                    else:
+                        onnx_target = onnx_p
+                    onnx_p, tok_p = onnx_target, tok_target
                 except Exception as exc:
                     self._last_error = f"Descarga ONNX no completada: {exc}"
                     return False
@@ -306,33 +346,37 @@ class OnnxMultilingualE5Provider(BaseEmbeddingProvider):
         # Modelo preentrenado: no requiere ajuste al corpus
         pass
 
-    def _run_batch(self, prefixed_texts: list[str]) -> np.ndarray:
+    def _run_batch(self, prefixed_texts: list[str], *, batch_size: int = 16) -> np.ndarray:
         if not prefixed_texts:
             return np.zeros((0, self.dim), dtype=np.float32)
         if not self.ensure_loaded():
             raise RuntimeError(self._last_error or "ONNX provider unavailable")
 
-        encs = self._tokenizer.encode_batch(prefixed_texts)
-        input_ids = np.array([e.ids for e in encs], dtype=np.int64)
-        attention_mask = np.array([e.attention_mask for e in encs], dtype=np.int64)
         input_names = {inp.name for inp in self._session.get_inputs()}
-        feeds: dict[str, Any] = {
-            "input_ids": input_ids,
-            "attention_mask": attention_mask,
-        }
-        if "token_type_ids" in input_names:
-            feeds["token_type_ids"] = np.zeros_like(input_ids, dtype=np.int64)
+        chunks_out: list[np.ndarray] = []
+        for i in range(0, len(prefixed_texts), max(1, batch_size)):
+            batch = prefixed_texts[i : i + batch_size]
+            encs = self._tokenizer.encode_batch(batch)
+            input_ids = np.array([e.ids for e in encs], dtype=np.int64)
+            attention_mask = np.array([e.attention_mask for e in encs], dtype=np.int64)
+            feeds: dict[str, Any] = {
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+            }
+            if "token_type_ids" in input_names:
+                feeds["token_type_ids"] = np.zeros_like(input_ids, dtype=np.int64)
 
-        outputs = self._session.run(None, feeds)
-        token_emb = np.asarray(outputs[0], dtype=np.float32)  # (B, L, D)
-        mask = attention_mask[:, :, None].astype(np.float32)
-        summed = np.sum(token_emb * mask, axis=1)
-        counts = np.maximum(1e-9, np.sum(mask, axis=1))
-        pooled = summed / counts
-        norms = np.linalg.norm(pooled, axis=1, keepdims=True)
-        normed = pooled / np.maximum(norms, 1e-9)
-        self.dim = int(normed.shape[1])
-        return normed.astype(np.float32)
+            outputs = self._session.run(None, feeds)
+            token_emb = np.asarray(outputs[0], dtype=np.float32)  # (B, L, D)
+            mask = attention_mask[:, :, None].astype(np.float32)
+            summed = np.sum(token_emb * mask, axis=1)
+            counts = np.maximum(1e-9, np.sum(mask, axis=1))
+            pooled = summed / counts
+            norms = np.linalg.norm(pooled, axis=1, keepdims=True)
+            normed = pooled / np.maximum(norms, 1e-9)
+            self.dim = int(normed.shape[1])
+            chunks_out.append(normed.astype(np.float32))
+        return np.vstack(chunks_out) if len(chunks_out) > 1 else chunks_out[0]
 
     def encode_documents(self, texts: list[str]) -> np.ndarray:
         return self._run_batch([f"passage: {t}" for t in texts])
@@ -402,6 +446,8 @@ class EmbeddingManager:
         prefer_neural: bool = True,
         allow_onnx_download: bool = False,
         external_authorized: bool = False,
+        idle_unload_s: float = 45.0,
+        min_available_ram_mb: float = 650.0,
     ):
         self.indexer = indexer
         self.tfidf = TfidfSvdEmbeddingProvider(dim=128)
@@ -412,15 +458,46 @@ class EmbeddingManager:
         )
         self.external = ExternalEmbeddingProvider(authorized=external_authorized)
         self.prefer_neural = prefer_neural
+        self.idle_unload_s = max(0.0, float(idle_unload_s))
+        self.min_available_ram_mb = float(min_available_ram_mb)
+        self._unload_timer: threading.Timer | None = None
         self._lock = threading.RLock()
 
+    def _schedule_idle_unload(self) -> None:
+        if self.idle_unload_s <= 0:
+            return
+        with self._lock:
+            if self._unload_timer is not None:
+                self._unload_timer.cancel()
+            t = threading.Timer(self.idle_unload_s, self.unload_neural)
+            t.daemon = True
+            t.start()
+            self._unload_timer = t
+
     def active_provider(self, *, load_neural_if_available: bool = True) -> BaseEmbeddingProvider:
-        if self.prefer_neural and load_neural_if_available and (self.onnx.is_loaded or self.onnx.is_available_locally()):
-            if self.onnx.ensure_loaded():
+        if self.prefer_neural and self.onnx.is_loaded:
+            self._schedule_idle_unload()
+            return self.onnx
+        if self.prefer_neural and load_neural_if_available and self.onnx.is_available_locally():
+            enough_ram = True
+            try:
+                import psutil
+
+                avail_mb = psutil.virtual_memory().available / (1024 * 1024)
+                enough_ram = avail_mb >= self.min_available_ram_mb
+            except Exception:
+                enough_ram = True
+            if enough_ram and self.onnx.ensure_loaded():
+                self._schedule_idle_unload()
                 return self.onnx
         return self.tfidf
 
-    def sync_vectors_incremental(self, *, provider: BaseEmbeddingProvider | None = None) -> dict[str, Any]:
+    def sync_vectors_incremental(
+        self,
+        *,
+        provider: BaseEmbeddingProvider | None = None,
+        unload_after: bool = False,
+    ) -> dict[str, Any]:
         """Actualiza en SQLite SOLO los chunks nuevos o modificados (por `content_hash`)."""
         t0 = time.perf_counter()
         with self._lock:
@@ -473,6 +550,9 @@ class EmbeddingManager:
             finally:
                 conn.close()
 
+            if unload_after and prov is self.onnx:
+                self.onnx.unload()
+
             return {
                 "ok": True,
                 "model_id": prov.model_id,
@@ -483,6 +563,34 @@ class EmbeddingManager:
                 "stored_vectors": total_stored,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
+
+    def unload_neural(self) -> dict[str, Any]:
+        """Libera la sesión ONNX de memoria RAM conservando el índice y respaldo TF-IDF/SVD."""
+        with self._lock:
+            if self._unload_timer is not None:
+                self._unload_timer.cancel()
+                self._unload_timer = None
+            was_loaded = self.onnx.is_loaded
+            self.onnx.unload()
+            if was_loaded:
+                import gc
+
+                gc.collect()
+            return {"ok": True, "unloaded": was_loaded, "active_model": self.active_provider(load_neural_if_available=False).model_id}
+
+    def enable_neural(self, *, download: bool = False) -> dict[str, Any]:
+        """Activa y carga bajo demanda el modelo neuronal CPU (`intfloat/multilingual-e5-small`)."""
+        with self._lock:
+            prev_dl = self.onnx.allow_download
+            self.onnx.allow_download = bool(download) or prev_dl
+            try:
+                loaded = self.onnx.ensure_loaded()
+            finally:
+                self.onnx.allow_download = prev_dl
+            if loaded:
+                sync_res = self.sync_vectors_incremental(provider=self.onnx)
+                return {"ok": True, "loaded": True, "vector_sync": sync_res, "status": self.status()}
+            return {"ok": False, "loaded": False, "reason": self.onnx._last_error, "status": self.status()}
 
     def semantic_search(self, query: str, *, top_k: int = 15) -> list[dict[str, Any]]:
         """Búsqueda por similitud coseno sobre vectores incrementales almacenados en SQLite."""

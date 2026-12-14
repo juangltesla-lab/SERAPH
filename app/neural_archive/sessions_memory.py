@@ -199,3 +199,137 @@ class SessionMemoryManager:
             "title": meta["title"],
             "related_projects": related_projects,
         }
+
+    # ------------------------------------------------------------------
+    # Captura automática controlada desde turnos conversacionales (Sección 13)
+    # ------------------------------------------------------------------
+    _TRIVIAL_RE = re.compile(
+        r"^[\s¡¿]*(?:hola|buen[oa]s\s+(?:d[ií]as|tardes|noches)|ok(?:ey|ay)?|vale|listo|gracias|muchas\s+gracias|perfecto|entendido|claro|s[ií]|no|chao|hasta\s+luego|c[oó]mo\s+est[aá]s)[\s!?.]*$",
+        re.I,
+    )
+    _SUBSTANTIVE_HINT_RE = re.compile(
+        r"\b(campo\s*phi|campo\s*φ|hamiltonian[oa]|lagrangian[oa]|tensor|curvatura|ecuaci[oó]n|teorema|hip[oó]tesis|demostraci[oó]n|contradicci[oó]n|derivada|integral|diferencial|gravedad|relatividad|m[ée]trica|experimento|proyecto|investigaci[oó]n|competencia|simpy|sympy|numpy)\b|[=∇∂∫λΦφ]",
+        re.I,
+    )
+    _EQ_EXTRACT_RE = re.compile(r"\$\$(.+?)\$\$|`([^`\n]{3,90}=[^`\n]{1,90})`", re.S)
+
+    @property
+    def pending_path(self) -> Path:
+        return self.vault_io.state_dir / "pending_sessions.json"
+
+    def is_trivial_turn(self, user_text: str, assistant_text: str = "", *, concepts: list[str] | None = None) -> bool:
+        u = (user_text or "").strip()
+        if not u:
+            return True
+        if self._TRIVIAL_RE.fullmatch(u):
+            return True
+        if concepts:
+            return False
+        combined = f"{u}\n{assistant_text or ''}"
+        if self._SUBSTANTIVE_HINT_RE.search(combined):
+            return len(u) < 12
+        return len(u) < 60
+
+    def list_pending_confirmations(self) -> list[dict[str, Any]]:
+        if not self.pending_path.is_file():
+            return []
+        try:
+            data = json.loads(self.pending_path.read_text(encoding="utf-8"))
+            return list(data) if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def confirm_pending_session(self, pending_id: str) -> dict[str, Any]:
+        pending = self.list_pending_confirmations()
+        target = next((p for p in pending if p.get("pending_id") == pending_id), None)
+        if not target:
+            raise KeyError(f"Propuesta de sesión no encontrada: '{pending_id}'.")
+        res = self.record_session(target["session_data"], actor="seraph", confirmed=True)
+        rest = [p for p in pending if p.get("pending_id") != pending_id]
+        self.pending_path.write_text(json.dumps(rest, ensure_ascii=False, indent=2), encoding="utf-8")
+        return res
+
+    def maybe_capture_turn(
+        self,
+        user_text: str,
+        assistant_text: str,
+        *,
+        conversation_id: str = "",
+        topic: str = "",
+        project: str = "",
+        concepts: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Evalúa un turno de SERAPH y registra/encola sesión solo si es relevante y según política."""
+        policy = self.get_policy()
+        mode = policy["auto_record_mode"]
+        if mode == "off":
+            return {"ok": False, "status": "skipped_policy_off"}
+        if self.is_trivial_turn(user_text, assistant_text, concepts=concepts):
+            return {"ok": False, "status": "skipped_trivial"}
+
+        now_d = today_iso()
+        clean_concepts = [str(c).strip() for c in (concepts or []) if str(c).strip()][:8]
+        eq_matches = []
+        for m in self._EQ_EXTRACT_RE.finditer(assistant_text or ""):
+            eq = (m.group(1) or m.group(2) or "").strip()
+            if eq and eq not in eq_matches:
+                eq_matches.append(eq)
+            if len(eq_matches) >= 4:
+                break
+
+        inferred_project = project
+        if not inferred_project and re.search(r"\b(campo\s*phi|campo\s*φ|project[-_\s]?phi)\b", f"{user_text}\n{assistant_text}", re.I):
+            inferred_project = "project-phi"
+
+        session_topic = (topic or "").strip() or (user_text.strip()[:56].rstrip(" .?!") or "Sesión científica")
+        conv_tag = re.sub(r"[^a-z0-9]+", "", (conversation_id or "default").lower())[-6:] or "ses"
+        stable_id = f"study-{now_d.replace('-', '')}-{conv_tag}"
+
+        existing = self.indexer.get_note(stable_id)
+        if existing and existing.get("rel_path"):
+            norm_rel, prev_text, prev_rev = self.vault_io.read_text(existing["rel_path"])
+            append_block = (
+                f"\n\n### Actualización conversacional ({now_d})\n\n"
+                f"**Expresado por el usuario (`user_stated`):**\n- {user_text.strip()[:600]}\n\n"
+                f"**Síntesis generada por SERAPH (`seraph_generated`, sujeta a revisión):**\n- {(assistant_text or '').strip()[:700]}\n"
+            )
+            res = self.vault_io.write_text_atomic(
+                norm_rel,
+                prev_text.rstrip() + append_block + "\n",
+                expected_revision=prev_rev,
+                actor="seraph",
+                provenance="session:auto_append",
+                note_id=stable_id,
+                operation="append_session",
+            )
+            self.indexer.sync_incremental()
+            return {**res, "session_id": stable_id, "mode": mode, "appended": True}
+
+        session_data: dict[str, Any] = {
+            "id": stable_id,
+            "topic": session_topic,
+            "domain": "physics" if "phi" in inferred_project or re.search(r"f[ií]sica|gravedad|hamilton", f"{topic} {user_text}", re.I) else "cognitive-memory",
+            "project": inferred_project,
+            "summary": (assistant_text or "").strip()[:500],
+            "concepts": clean_concepts,
+            "equations": eq_matches,
+            "user_stated": [user_text.strip()[:600]],
+            "seraph_generated": [(assistant_text or "").strip()[:700]] if (assistant_text or "").strip() else [],
+            "verified_sources": [],
+            "provenance": "Captura automática controlada (sujeta a revisión del usuario)",
+        }
+
+        if mode == "manual_confirm":
+            pending = self.list_pending_confirmations()
+            pid = f"pend-{stable_id}"
+            pending = [p for p in pending if p.get("pending_id") != pid]
+            pending.append({"pending_id": pid, "created": now_d, "session_data": session_data})
+            self.pending_path.write_text(json.dumps(pending[-20:], ensure_ascii=False, indent=2), encoding="utf-8")
+            return {
+                "ok": False,
+                "status": "confirmation_required",
+                "pending_id": pid,
+                "message": f"Sesión «{session_topic}» pendiente de confirmación manual.",
+            }
+
+        return self.record_session(session_data, actor="seraph", confirmed=False, idempotency_key=f"auto-{stable_id}")
