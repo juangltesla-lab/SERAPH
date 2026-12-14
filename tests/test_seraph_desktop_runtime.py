@@ -196,6 +196,23 @@ class SeraphDesktopAndRuntimeTests(unittest.TestCase):
         self.assertTrue(out.is_file())
         self.assertGreater(out.stat().st_size, 100)
 
+    def test_08_configurable_ratio_and_maximize_restore_workspace(self) -> None:
+        mgr = WorkspaceLayoutManager(state_dir=self.state_dir, seraph_ratio=0.35)
+        r = mgr.set_split_ratio(0.42)
+        self.assertAlmostEqual(r, 0.42, places=3)
+        st1 = mgr.load_state()
+        self.assertAlmostEqual(st1["seraph_ratio"], 0.42, places=3)
+
+        with mock.patch.object(mgr, "find_target_windows", return_value={"seraph": [], "obsidian": []}):
+            mx = mgr.maximize_obsidian()
+            self.assertTrue(mx["ok"])
+            self.assertTrue(mgr.load_state().get("obsidian_maximized"))
+
+            rs = mgr.restore_workspace_layout()
+            self.assertTrue(rs["ok"])
+            self.assertFalse(mgr.load_state().get("obsidian_maximized"))
+            self.assertAlmostEqual(mgr.load_state()["seraph_ratio"], 0.42, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

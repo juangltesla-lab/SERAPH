@@ -201,7 +201,9 @@ class SeraphDesktopApp:
 
             menu = pystray.Menu(
                 pystray.MenuItem("Mostrar / Ocultar SERAPH", lambda _icon, _item: self.toggle_window(), default=True),
-                pystray.MenuItem("Abrir Neural Archive + Distribuir 35/65", lambda _icon, _item: self.arrange_workspace()),
+                pystray.MenuItem("Abrir Neural Archive + Distribuir Workspace", lambda _icon, _item: self.arrange_workspace()),
+                pystray.MenuItem("Maximizar Ophanim (Obsidian)", lambda _icon, _item: self.workspace.maximize_obsidian()),
+                pystray.MenuItem("Restaurar división Workspace", lambda _icon, _item: self.workspace.restore_workspace_layout()),
                 pystray.MenuItem("Alternar silencio / escucha", lambda _icon, _item: self.toggle_voice_or_silence()),
                 pystray.MenuItem("Reiniciar SERAPH Runtime", lambda _icon, _item: self.runtime.restart()),
                 pystray.MenuItem("Salir por completo (Detener SERAPH)", lambda _icon, _item: self.request_explicit_shutdown()),

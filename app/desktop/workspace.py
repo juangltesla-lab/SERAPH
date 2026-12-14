@@ -228,12 +228,61 @@ class WorkspaceLayoutManager:
             except Exception as exc:
                 return {"ok": False, "error": str(exc), "bounds": bounds, "placed": placed}
 
-        state = {
-            "seraph_ratio": ratio,
-            "last_work_area": list(work_area),
-            "last_bounds": {k: list(v) for k, v in bounds.items()},
-            "placed": placed,
-            "last_arranged_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        }
+        state = self.load_state()
+        state.update(
+            {
+                "seraph_ratio": ratio,
+                "obsidian_maximized": False,
+                "last_work_area": list(work_area),
+                "last_bounds": {k: list(v) for k, v in bounds.items()},
+                "placed": placed,
+                "last_arranged_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+        )
         self.save_state(state)
         return {"ok": True, "bounds": bounds, "placed": placed, "targets_found": {k: len(v) for k, v in targets.items()}}
+
+    def set_split_ratio(self, seraph_ratio: float) -> float:
+        """Persiste una proporción personalizada SERAPH / Neural Archive (0.25..0.55)."""
+        clamped = max(0.25, min(0.55, float(seraph_ratio)))
+        self.seraph_ratio = clamped
+        state = self.load_state()
+        state["seraph_ratio"] = clamped
+        self.save_state(state)
+        return clamped
+
+    def maximize_obsidian(self) -> dict[str, Any]:
+        """Maximiza temporalmente Obsidian Ophanim guardando el layout anterior para restaurarlo luego."""
+        state = self.load_state()
+        targets = self.find_target_windows()
+        maximized = False
+        if sys.platform == "win32" and targets.get("obsidian"):
+            try:
+                import ctypes
+
+                user32 = ctypes.windll.user32
+                hwnd = int(targets["obsidian"][0]["hwnd"])
+                # SW_MAXIMIZE = 3
+                user32.ShowWindow(hwnd, 3)
+                user32.SetForegroundWindow(hwnd)
+                maximized = True
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        state["obsidian_maximized"] = True
+        self.save_state(state)
+        return {"ok": True, "maximized": maximized, "saved_ratio": float(state.get("seraph_ratio") or self.seraph_ratio)}
+
+    def restore_workspace_layout(self) -> dict[str, Any]:
+        """Restaura el espacio de trabajo dividido anterior tras maximizar Ophanim."""
+        state = self.load_state()
+        saved_ratio = float(state.get("seraph_ratio") or self.seraph_ratio)
+        if sys.platform == "win32":
+            targets = self.find_target_windows()
+            if targets.get("obsidian"):
+                try:
+                    import ctypes
+
+                    ctypes.windll.user32.ShowWindow(int(targets["obsidian"][0]["hwnd"]), 9)
+                except Exception:
+                    pass
+        return self.apply_split_layout(seraph_ratio=saved_ratio, restore_minimized=True)
