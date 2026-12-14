@@ -1024,14 +1024,12 @@ async def discover_irsa_collections(http: httpx.AsyncClient, keyword: str = "sph
     try:
         resp = await http.post(
             IRSA_TAP_SYNC,
-            data={"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "json", "QUERY": adql},
-            timeout=14.0,
+            data={"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "votable", "QUERY": adql},
+            timeout=16.0,
         )
         if resp.status_code != 200:
             return {"ok": False, "error": f"IRSA TAP_SCHEMA devolvió HTTP {resp.status_code}."}
-        data = resp.json()
-        cols = [c.get("name", f"c{i}") for i, c in enumerate(data.get("metadata") or [])]
-        rows = [dict(zip(cols, r)) for r in (data.get("data") or [])]
+        _, rows = _parse_votable_rows(resp.text, max_rows=30)
         record("astro", "astro_query", (time.perf_counter() - t0) * 1000, "ok", f"irsa_discover:{kw} n={len(rows)}")
         return {
             "ok": True,
@@ -1048,6 +1046,36 @@ async def discover_irsa_collections(http: httpx.AsyncClient, keyword: str = "sph
         return {"ok": False, "error": f"No se pudo consultar IRSA TAP_SCHEMA: {str(exc)[:140]}"}
 
 
+_SPITZER_COLLECTIONS: tuple[str, ...] = ("spitzer_seip", "spitzer_sings", "spitzer_lvl", "spitzer_s4g", "spitzer_sha")
+_MISSION_FAMILIES: dict[str, tuple[str, ...]] = {
+    "spitzer": _SPITZER_COLLECTIONS,
+    "irac": _SPITZER_COLLECTIONS,
+    "mips": _SPITZER_COLLECTIONS,
+    "irs": ("spitzer_sings", "spitzer_seip", "spitzer_sha"),
+    "spherex": ("spherex_qr3", "spherex_dr1", "spherex_qr2"),
+    "spherex_qr3": ("spherex_qr3", "spherex_dr1", "spherex_qr2"),
+    "spherex_dr1": ("spherex_dr1", "spherex_qr3"),
+    "2mass": ("twomass",),
+    "twomass": ("twomass",),
+    "allwise": ("allwise",),
+    "wise": ("allwise", "neowise"),
+    "neowise": ("neowise", "allwise"),
+}
+
+
+def _canonical_mission_from_collection(col: str) -> str:
+    cl = str(col or "").strip().lower()
+    if cl.startswith("spitzer") or cl in {"irac", "mips", "irs"}:
+        return "spitzer"
+    if cl.startswith("spherex"):
+        return "spherex"
+    if "2mass" in cl or "twomass" in cl:
+        return "twomass"
+    if "wise" in cl:
+        return "allwise"
+    return cl or "irsa"
+
+
 async def query_irsa_observations(
     http: httpx.AsyncClient,
     *,
@@ -1059,22 +1087,31 @@ async def query_irsa_observations(
     max_records: int = 20,
     object_name: str = "",
     allow_cache: bool = True,
-    total_budget_s: float = 22.0,
+    total_budget_s: float = 28.0,
+    strict_mission: bool | None = None,
 ) -> dict[str, Any]:
-    """Consulta observaciones reales en NASA/IPAC IRSA vía SIA2 (cache-first, coalescing y presupuesto de tiempo acotado)."""
+    """Consulta observaciones reales en NASA/IPAC IRSA vía SIA2 con soporte Spitzer y rigor anti-sustitución (Sección 11)."""
     rad = max(0.01, min(1.5, float(radius_deg)))
     lim = max(1, min(50, int(max_records)))
-    col_low = (collection or "spherex_qr3").strip().lower()
-    collections_to_try = [collection]
-    if col_low in {"spherex", "auto", "spherex_qr3"}:
-        collections_to_try = ["spherex_qr3", "spherex_dr1", "spherex_qr2", "allwise", "twomass"]
-    elif col_low == "2mass":
-        collections_to_try = ["twomass", "allwise", "spherex_qr3"]
-    elif col_low == "spherex_dr1":
-        collections_to_try = ["spherex_dr1", "spherex_qr3", "allwise"]
+    col_raw = (collection or "auto").strip()
+    col_low = col_raw.lower()
+
+    # Si el usuario pidió una misión específica (p. ej. Spitzer, SPHEREx, 2MASS, AllWISE),
+    # JAMÁS sustituir silenciosamente por otra misión distinta.
+    is_strict = (col_low not in {"", "auto"}) if strict_mission is None else bool(strict_mission)
+    requested_mission = _canonical_mission_from_collection(col_low) if col_low not in {"", "auto"} else "auto"
+
+    if col_low in {"", "auto"}:
+        collections_to_try = ["spherex_qr3", "spherex_dr1", "allwise", "twomass"]
+    elif col_low in _MISSION_FAMILIES:
+        collections_to_try = list(_MISSION_FAMILIES[col_low])
+    elif col_low.startswith("spitzer"):
+        collections_to_try = [col_low] + [c for c in _SPITZER_COLLECTIONS if c != col_low]
+    else:
+        collections_to_try = [col_raw]
 
     cache_key = (
-        f"irsa_sia:{_CACHE_SCHEMA_VERSION}:ICRS:{col_low}:"
+        f"irsa_sia:{_CACHE_SCHEMA_VERSION}:ICRS:{col_low}:strict={int(is_strict)}:"
         f"{ra_deg:.4f}:{dec_deg:.4f}:{rad:.3f}:det={detector}:lim={lim}"
     )
     if allow_cache:
@@ -1084,15 +1121,17 @@ async def query_irsa_observations(
 
     async def _fetch_irsa() -> dict[str, Any]:
         t0 = time.perf_counter()
-        deadline = t0 + max(4.0, float(total_budget_s))
+        deadline = t0 + max(6.0, float(total_budget_s))
         last_err = ""
         had_service_error = False
+        tried_collections: list[str] = []
         for col in collections_to_try:
             rem = deadline - time.perf_counter()
             if rem <= 0.5:
                 last_err = f"{last_err}; presupuesto de {total_budget_s:.0f}s agotado".strip("; ")
                 had_service_error = True
                 break
+            tried_collections.append(col)
             params = {
                 "COLLECTION": col,
                 "POS": f"CIRCLE {ra_deg:.6f} {dec_deg:.6f} {rad:.4f}",
@@ -1100,7 +1139,7 @@ async def query_irsa_observations(
             }
             try:
                 _CACHE_STATS["network_calls"] += 1
-                resp = await http.get(IRSA_SIA_URL, params=params, timeout=min(14.0, rem), follow_redirects=True)
+                resp = await http.get(IRSA_SIA_URL, params=params, timeout=min(18.0, rem), follow_redirects=True)
                 if resp.status_code != 200:
                     last_err = f"{col}: HTTP {resp.status_code}"
                     had_service_error = True
@@ -1110,6 +1149,7 @@ async def query_irsa_observations(
                     last_err = f"{col}: sin cobertura en esta región"
                     continue
                 observations: list[dict[str, Any]] = []
+                product_types_summary: dict[str, int] = {}
                 for r in rows:
                     acc_url = str(r.get("access_url") or "")
                     det_val = None
@@ -1127,11 +1167,14 @@ async def query_irsa_observations(
                     if acc_url and "fits" in acc_url.lower():
                         sep = "&" if "?" in acc_url else "?"
                         cutout_url = f"{acc_url}{sep}center={ra_deg:.5f},{dec_deg:.5f}&size={min(0.2, max(0.05, rad)):.3f}deg"
+                    dp_type = str(r.get("dataproduct_type") or "image").strip().lower()
+                    product_types_summary[dp_type] = product_types_summary.get(dp_type, 0) + 1
                     observations.append({
                         "obs_id": str(r.get("obs_id") or r.get("obs_publisher_did") or ""),
                         "collection": str(r.get("obs_collection") or col),
                         "instrument": str(r.get("instrument_name") or r.get("facility_name") or col),
-                        "dataproduct_type": str(r.get("dataproduct_type") or "image"),
+                        "facility": str(r.get("facility_name") or ("Spitzer" if col.startswith("spitzer") else col)),
+                        "dataproduct_type": dp_type,
                         "calib_level": r.get("calib_level"),
                         "t_min_mjd": r.get("t_min"),
                         "t_max_mjd": r.get("t_max"),
@@ -1148,6 +1191,8 @@ async def query_irsa_observations(
                     last_err = f"{col}: sin registros para detector {detector}"
                     continue
                 is_spx = "spherex" in col.lower()
+                actual_mission = _canonical_mission_from_collection(col)
+                mission_label = "Spitzer" if actual_mission == "spitzer" else ("SPHEREx" if is_spx else col.upper())
                 detector_coverage: dict[str, dict[str, Any]] = {}
                 if is_spx:
                     for det_meta in SPHEREX_DETECTORS:
@@ -1164,7 +1209,13 @@ async def query_irsa_observations(
                     "ok": True,
                     "status": "found",
                     "collection": col,
-                    "requested_collection": collection,
+                    "mission": actual_mission,
+                    "mission_label": mission_label,
+                    "requested_mission": requested_mission,
+                    "requested_collection": col_raw,
+                    "substituted": False,
+                    "tried_collections": tried_collections,
+                    "product_types_summary": product_types_summary,
                     "count": len(observations),
                     "observations": observations[:lim],
                     "spherex_detectors": SPHEREX_DETECTORS if is_spx else [],
@@ -1183,7 +1234,7 @@ async def query_irsa_observations(
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                     "provenance": _make_provenance(
                         object_name=object_name,
-                        mission="SPHEREx" if is_spx else col.upper(),
+                        mission=mission_label,
                         instrument=observations[0].get("instrument", col),
                         dataset=col,
                         ra_deg=ra_deg,
@@ -1203,16 +1254,28 @@ async def query_irsa_observations(
                 last_err = f"{col}: {type(exc).__name__}: {str(exc)[:100]}"
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+        alternatives = [m for m in ("allwise", "twomass", "spherex_qr3") if _canonical_mission_from_collection(m) != requested_mission]
         if not had_service_error:
             empty_out = {
-                "ok": True,
+                "ok": False if is_strict else True,
                 "empty": True,
-                "status": "no_coverage",
-                "collection": collection,
+                "status": "mission_unavailable" if is_strict else "no_coverage",
+                "mission": requested_mission,
+                "requested_mission": requested_mission,
+                "collection": col_raw,
+                "substituted": False,
+                "tried_collections": tried_collections,
+                "available_alternatives": alternatives,
                 "count": 0,
                 "observations": [],
-                "error": f"Sin cobertura en IRSA SIA2 para ({ra_deg:.4f}, {dec_deg:.4f}): {last_err}",
-                "spherex_detectors": SPHEREX_DETECTORS,
+                "error": (
+                    f"No se encontraron observaciones directas de {requested_mission.upper()} en NASA/IPAC IRSA "
+                    f"para ({ra_deg:.4f}, {dec_deg:.4f}) tras consultar {', '.join(tried_collections)}. "
+                    f"No sustituí la misión por otro catálogo sin tu autorización; alternativas explícitas: {', '.join(alternatives)}."
+                    if is_strict
+                    else f"Sin cobertura en IRSA SIA2 para ({ra_deg:.4f}, {dec_deg:.4f}): {last_err}"
+                ),
+                "spherex_detectors": SPHEREX_DETECTORS if requested_mission == "spherex" else [],
                 "elapsed_ms": elapsed_ms,
                 "cached": False,
             }
@@ -1223,9 +1286,14 @@ async def query_irsa_observations(
         return {
             "ok": False,
             "status": "service_error",
-            "collection": collection,
-            "error": f"No se pudieron consultar observaciones en IRSA SIA2 para ({ra_deg:.4f}, {dec_deg:.4f}): {last_err}",
-            "spherex_detectors": SPHEREX_DETECTORS,
+            "mission": requested_mission,
+            "requested_mission": requested_mission,
+            "collection": col_raw,
+            "substituted": False,
+            "tried_collections": tried_collections,
+            "available_alternatives": alternatives,
+            "error": f"No se pudieron consultar observaciones de {requested_mission.upper()} en IRSA SIA2 para ({ra_deg:.4f}, {dec_deg:.4f}): {last_err}",
+            "spherex_detectors": SPHEREX_DETECTORS if requested_mission == "spherex" else [],
             "elapsed_ms": elapsed_ms,
         }
 

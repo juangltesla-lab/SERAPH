@@ -223,6 +223,7 @@ class ToolRegistry:
             r"spherex|irsa|fits|wcs|vizier|simbad|sesame|horizons|efemeride|vectores\s+de\s+estado|"
             r"aladin|atlas\s+celeste|mapa\s+del\s+cielo|infrarrojo|2mass|wise|paralaje|campo\s+de\s+vision|"
             r"webb|jwst|mast|nircam|miri|nirspec|niriss|hubble|hst|hlsp|phangs|ceers|jades|"
+            r"spitzer|irac|mips|irs|molinete|pinwheel|telescopio|"
             r"pilares|pillars|m16|m101|aguila|carina|stephan|smacs|tarantula|kronox|"
             r"pulsar|mira|coordenadas|donde\s+estoy|estoy\s+situado|flujo|medi(?:r)?|candidato|seleccion\w*|"
             r"senal\w*|region\w*|zona\w*|espectr\w*|grafic\w*|sed|exhaustiv\w*|"
@@ -1392,7 +1393,7 @@ class ToolRegistry:
             return (float(ra) if ra is not None else None, float(dec) if dec is not None else None, obj_name, resolved_obj)
 
         async def astro_resolve(args, ctx):
-            q = str(args.get("query") or args.get("object_name") or "").strip()
+            q = str(args.get("query") or args.get("object_name") or args.get("name") or args.get("target") or "").strip()
             if not q:
                 return {"ok": False, "summary": "Indica el nombre o designación del objeto astronómico a resolver."}
             res = await _with_http(ctx, lambda h: resolve_astronomical_object(h, q))
@@ -1427,19 +1428,29 @@ class ToolRegistry:
             ra, dec, obj_name, resolved = await _resolve_coords_if_needed(args, ctx)
             if ra is None or dec is None:
                 return {"ok": False, "summary": f"No pude determinar coordenadas ICRS para «{obj_name or 'el objeto'}» antes de consultar IRSA."}
-            col = str(args.get("collection") or "spherex_qr3").strip()
+            raw_mission = str(args.get("mission") or args.get("collection") or "").strip()
+            col = raw_mission or "auto"
+            strict_m = bool(args.get("strict_mission")) if "strict_mission" in args else bool(raw_mission and raw_mission.lower() != "auto")
             rad = float(args.get("radius_deg") or 0.15)
             det = int(args["detector"]) if args.get("detector") is not None else None
             res = await _with_http(
                 ctx,
-                lambda h: query_irsa_observations(h, ra_deg=ra, dec_deg=dec, radius_deg=rad, collection=col, detector=det, object_name=obj_name),
+                lambda h: query_irsa_observations(
+                    h, ra_deg=ra, dec_deg=dec, radius_deg=rad, collection=col, detector=det, object_name=obj_name, strict_mission=strict_m
+                ),
             )
             if not res.get("ok"):
-                return {"ok": False, "summary": res.get("error", "Sin observaciones disponibles en IRSA."), "data": res}
+                return {"ok": False, "summary": res.get("error", "Sin observaciones disponibles en IRSA para esa misión."), "data": res}
             if resolved:
                 res["resolved_object"] = resolved
+            mlabel = res.get("mission_label") or res.get("collection")
+            ptypes = res.get("product_types_summary") or {}
+            ptypes_txt = ", ".join(f"{k}: {v}" for k, v in ptypes.items()) if ptypes else "productos observacionales"
             return {
-                "summary": f"Encontré {res['count']} observaciones reales en NASA/IPAC IRSA ({res['collection']}) alrededor de {obj_name or f'{ra:.3f}, {dec:.3f}'}.",
+                "summary": (
+                    f"Encontré {res['count']} observaciones reales de {mlabel} en NASA/IPAC IRSA "
+                    f"(colección {res['collection']}; tipos: {ptypes_txt}) alrededor de {obj_name or f'{ra:.3f}, {dec:.3f}'}."
+                ),
                 "data": res,
                 "ui_events": [
                     {"action": "astro_view", "view": "irsa", "data": res, "open_lab": True},
@@ -3001,8 +3012,8 @@ class ToolRegistry:
             # Investigación astronómica real (Partes V-VI)
             ToolSpec("astro.resolve_object", "Resuelve un objeto astronómico (nebulosa, estrella, galaxia) vía CDS Sesame/SIMBAD con coordenadas ICRS reales y procedencia.", "reversible",
                      {"type": "object", "properties": {"query": {"type": "string"}, "open_aladin": {"type": "boolean"}, "fov_deg": {"type": "number"}}, "required": ["query"]}, astro_resolve, family="astronomy", timeout_s=22.0),
-            ToolSpec("astro.query_irsa", "Consulta observaciones reales en NASA/IPAC IRSA SIA2 (SPHEREx, 2MASS, AllWISE, NEOWISE) con URLs de recortes FITS y procedencia.", "reversible",
-                     {"type": "object", "properties": {"object_name": {"type": "string"}, "ra_deg": {"type": "number"}, "dec_deg": {"type": "number"}, "collection": {"type": "string"}, "radius_deg": {"type": "number"}, "detector": {"type": "integer"}}}, astro_query_irsa, family="astronomy", timeout_s=26.0),
+            ToolSpec("astro.query_irsa", "Consulta observaciones reales en NASA/IPAC IRSA SIA2 (Spitzer SEIP/SINGS/LVL, SPHEREx, 2MASS, AllWISE, NEOWISE) sin sustitución silenciosa de misión.", "reversible",
+                     {"type": "object", "properties": {"object_name": {"type": "string"}, "target": {"type": "string"}, "ra_deg": {"type": "number"}, "dec_deg": {"type": "number"}, "mission": {"type": "string"}, "collection": {"type": "string"}, "strict_mission": {"type": "boolean"}, "radius_deg": {"type": "number"}, "detector": {"type": "integer"}}}, astro_query_irsa, family="astronomy", timeout_s=32.0),
             ToolSpec("astro.discover_irsa", "Descubre tablas y colecciones reales disponibles en NASA/IPAC IRSA TAP_SCHEMA.", "reversible",
                      {"type": "object", "properties": {"keyword": {"type": "string"}}}, astro_discover_irsa, family="astronomy", timeout_s=20.0),
             ToolSpec("astro.inspect_fits", "Descarga y analiza un archivo o recorte FITS científico con Astropy (WCS, cabeceras, estadísticas y vista previa con escala visual separada).", "reversible",

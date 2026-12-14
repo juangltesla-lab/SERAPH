@@ -766,6 +766,11 @@ class Session:
             reading = item.get("spoken") if item_detailed else (item.get("brief") or item.get("spoken"))
             if not reading or item.get("warning"):
                 continue
+            # Separación oral/documental (Sección 14): jamás leer .md, rutas, IDs internos ni JSON en TTS
+            from .cognitive.oral_formatter import format_for_speech
+            reading = format_for_speech(reading, user_text=str(getattr(self, "_current_turn_text", "") or ""))
+            if not reading:
+                continue
             # Compuerta única USSE (autoriza canal SPEECH_CONTENT + SRE + normalización + 7 filtros)
             usse_res = usse.process(
                 reading,
@@ -3251,8 +3256,9 @@ class Session:
                     reply_txt = str(exec_out.get("reply") or "").strip()
                     await self.send("subtitle", text=reply_txt)
                     if speak and reply_txt and not self._audio_output_muted:
-                        # Evitar que los guiones bajos de nombres de archivo/rutas se lean como «sub»
-                        spoken_exec = re.sub(r"([A-Za-z0-9])_([A-Za-z0-9])", r"\1 \2", reply_txt)
+                        # Comunicación oral limpia (Sección 14): conservar rutas/.md/IDs en subtítulo/tarjeta, limpiarlos para voz
+                        from .cognitive.oral_formatter import format_for_speech
+                        spoken_exec = format_for_speech(reply_txt, user_text=text)
                         clean_reply, _ = validate_speech_text(spoken_exec)
                         t_tts0 = time.perf_counter()
                         await self._speak_serialized(clean_reply or spoken_exec, lang=self.active_language)
