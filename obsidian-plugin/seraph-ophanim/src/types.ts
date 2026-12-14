@@ -37,6 +37,8 @@ export interface ArchiveNode {
   project_state?: string;
   hypothesis_state?: string;
   epistemic_status: string;
+  epistemic_outcome?: string;
+  archived?: boolean;
   project?: string;
   weight?: number | null;
   validated: boolean;
@@ -451,12 +453,27 @@ export const INDEPENDENT_STATE_FILTERS: Array<[string, string]> = [
   ["blocked", "Bloqueado"],
 ];
 
+export const EPISTEMIC_OUTCOME_VISUALS: Record<
+  string,
+  { label: string; color: string; symbol: string }
+> = {
+  valid: { label: "Resultado válido", color: "#22C55E", symbol: "●" },
+  invalidated: { label: "Resultado invalidado", color: "#EF4444", symbol: "✕" },
+  "pending-review": { label: "Pendiente de revisión", color: "#F59E0B", symbol: "◔" },
+  "insufficient-justification": { label: "Justificación insuficiente", color: "#FB923C", symbol: "△" },
+  "preserved-independent-basis": { label: "Conservado por base independiente", color: "#10B981", symbol: "◆" },
+  reformulated: { label: "Resultado reformulado", color: "#38BDF8", symbol: "↻" },
+};
+
 export const RELATION_OPTIONS = [
   "requires",
   "depends_on",
+  "assumes",
   "derives_from",
   "supports",
+  "independently_supported_by",
   "contradicts",
+  "invalidated_by",
   "applies_to",
   "belongs_to",
   "references",

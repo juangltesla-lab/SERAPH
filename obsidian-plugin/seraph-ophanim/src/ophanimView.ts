@@ -8,6 +8,7 @@ import {
   CompetencyTreeData,
   DashboardSummary,
   DOMAIN_META,
+  EPISTEMIC_OUTCOME_VISUALS,
   GraphicsQuality,
   GraphSnapshot,
   INDEPENDENT_STATE_FILTERS,
@@ -528,6 +529,18 @@ export class OphanimView extends ItemView {
     } else if (msg.type === "project.updated" || msg.type === "index.updated") {
       this.pushActivity(msg.type, `Actualización: ${msg.type}`, eid);
       this.scheduleRefresh();
+    } else if (msg.type === "branch.expanded" || msg.type === "branch.restored") {
+      if (eid) this.scene3d?.triggerActivityPulse("create", [eid]);
+      this.pushActivity(msg.type, `${msg.type === "branch.expanded" ? "Rama expandida" : "Rama restaurada"}: ${eid}`, eid);
+      this.scheduleRefresh();
+    } else if (msg.type === "branch.archived" || msg.type === "epistemic.reviewed") {
+      if (eid) this.scene3d?.triggerActivityPulse("contradiction", [eid]);
+      this.pushActivity(msg.type, `${msg.type === "branch.archived" ? "Rama archivada (poda cognitiva)" : "Revisión epistemológica"}: ${eid}`, eid);
+      this.scheduleRefresh();
+    } else if (msg.type === "branch.reformulated" || msg.type === "transaction.applied" || msg.type === "transaction.rolled_back") {
+      if (eid) this.scene3d?.triggerActivityPulse("update", [eid]);
+      this.pushActivity(msg.type, `Transacción estructural (${msg.type}): ${eid}`, eid);
+      this.scheduleRefresh();
     }
   }
 
@@ -924,6 +937,13 @@ export class OphanimView extends ItemView {
       card.createDiv({ cls: "seraph-meta-line", text: `Estado de hipótesis: ${nd.hypothesis_state}` });
     }
     card.createDiv({ cls: "seraph-meta-line", text: `Estado epistémico: ${nd.epistemic_status}` });
+    if (nd.epistemic_outcome) {
+      const eov = EPISTEMIC_OUTCOME_VISUALS[nd.epistemic_outcome];
+      card.createDiv({
+        cls: "seraph-meta-line",
+        text: `Evaluación epistemológica: ${eov ? `${eov.symbol} ${eov.label}` : nd.epistemic_outcome}`,
+      });
+    }
     card.createDiv({ cls: "seraph-meta-line", text: `Validado: ${nd.validated ? "Sí (con evidencia)" : "No"} · Origen: ${nd.provenance || "no declarado"}` });
     if (nd.updated) card.createDiv({ cls: "seraph-meta-line", text: `Modificado: ${nd.updated}` });
     if (nd.evidence?.length) {

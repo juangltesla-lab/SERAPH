@@ -8,6 +8,7 @@ import {
   ArchiveViewMode,
   CompetencyTreeData,
   DOMAIN_META,
+  EPISTEMIC_OUTCOME_VISUALS,
   GraphSnapshot,
   MACRO_DOMAIN_LIST,
   MACRO_DOMAIN_META,
@@ -341,11 +342,21 @@ function buildOphanimNexus3D(
         n.entity_type === "research-project" ||
         n.entity_type === "project" ||
         n.entity_type === "knowledge-domain";
-      const isContra = n.entity_type === "contradiction";
-      const isVal = Boolean(n.validated) && (n.status === "validated" || n.status === "demonstrated-competency");
+      const isContra =
+        n.entity_type === "contradiction" ||
+        n.epistemic_outcome === "invalidated" ||
+        n.epistemic_outcome === "insufficient-justification";
+      const isVal =
+        (Boolean(n.validated) && (n.status === "validated" || n.status === "demonstrated-competency")) ||
+        n.epistemic_outcome === "preserved-independent-basis";
       const effStatus = (n.project_state || n.learning_state || n.status || "pending").toLowerCase();
       const stVis = STATUS_VISUALS[effStatus] ?? STATUS_VISUALS[(n.status || "").toLowerCase()] ?? STATUS_VISUALS.pending;
-      const nodeColor = isContra ? NEXUS_PALETTE.contradiction : DOMAIN_META[n.domain]?.color ?? meta.color;
+      const epVis = n.epistemic_outcome ? EPISTEMIC_OUTCOME_VISUALS[n.epistemic_outcome] : undefined;
+      const nodeColor = isContra
+        ? NEXUS_PALETTE.contradiction
+        : n.epistemic_outcome === "pending-review" || n.epistemic_outcome === "preserved-independent-basis" || n.epistemic_outcome === "reformulated"
+        ? epVis?.color ?? meta.color
+        : DOMAIN_META[n.domain]?.color ?? meta.color;
 
       let px: number;
       let py: number;

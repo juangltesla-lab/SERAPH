@@ -186,6 +186,8 @@ export class LocalVaultReader {
         project_state: typeof fm.project_state === "string" ? fm.project_state.trim().toLowerCase() : "",
         hypothesis_state: typeof fm.hypothesis_state === "string" ? fm.hypothesis_state.trim().toLowerCase() : "",
         epistemic_status: typeof fm.epistemic_status === "string" ? fm.epistemic_status.trim().toLowerCase() : "unclassified",
+        epistemic_outcome: typeof fm.epistemic_outcome === "string" ? fm.epistemic_outcome.trim().toLowerCase() : "",
+        archived: Boolean(fm.archived ?? false) || f.path.startsWith("13_System/Archived Branches/"),
         project: typeof fm.project === "string" ? fm.project : undefined,
         weight: typeof fm.weight === "number" ? fm.weight : null,
         validated: Boolean(fm.validated ?? false),
