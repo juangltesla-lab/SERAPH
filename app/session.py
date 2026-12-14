@@ -2918,12 +2918,37 @@ class Session:
         await self.emit_state("listo")
         await self.send("done")
 
-    def _persist_conversation_turn(self, first_text: str, assistant_text: str, topic: str = ""):
+    def _persist_conversation_turn(
+        self,
+        first_text: str,
+        assistant_text: str,
+        topic: str = "",
+        concepts: list[str] | None = None,
+    ):
         if not self.conversation_id:
             title = first_text.strip()[:72] or "Conversación"
             conv = self.profile.create_conversation(title, topic)
             self.conversation_id = conv["id"]
         self.profile.append_conversation_turn(self.conversation_id, first_text, assistant_text, topic=topic)
+        try:
+            conv_id = self.conversation_id or ""
+            def _bg_capture() -> None:
+                try:
+                    from .neural_archive.engine import get_neural_archive_engine
+                    eng = get_neural_archive_engine(start_watcher=False)
+                    eng.maybe_capture_conversation_turn(
+                        first_text,
+                        assistant_text,
+                        conversation_id=conv_id,
+                        topic=topic,
+                        concepts=concepts,
+                    )
+                except Exception:
+                    pass
+            loop = asyncio.get_running_loop()
+            loop.run_in_executor(None, _bg_capture)
+        except Exception:
+            pass
 
     async def respond(
         self,
@@ -4226,7 +4251,7 @@ class Session:
             concepts = [d.get("name", "") for d in structured.definitions if d.get("name")]
             self.orchestrator.memory.record_turn(text, full_clean_markdown, concepts=concepts)
             try:
-                self._persist_conversation_turn(text, full_clean_markdown, topic=plan.discipline)
+                self._persist_conversation_turn(text, full_clean_markdown, topic=plan.discipline, concepts=concepts)
             except Exception as exc:
                 record(self.turn, "persistencia_conv", 0, "error", str(exc)[:120])
 
