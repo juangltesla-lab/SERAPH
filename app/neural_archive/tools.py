@@ -1310,6 +1310,24 @@ def parse_archive_fast_command(text: str) -> dict[str, Any] | None:
             "requires_ack": False,
         }
 
+    # 7. Enrutamiento Desktop OS / Resource Governor / Digital Environment Map (solo perfil Desktop, nunca Droid)
+    try:
+        from app.system_agent import is_desktop_os_agent_enabled
+        if is_desktop_os_agent_enabled():
+            from app.system_agent.tools import parse_system_fast_command
+            sys_cmd = parse_system_fast_command(text)
+            if sys_cmd is not None:
+                return {
+                    "action": "archive_tool",
+                    "tool_name": sys_cmd["tool_name"],
+                    "tool_args": sys_cmd.get("tool_args", {}),
+                    "intent_class": "ACTION",
+                    "requires_ack": False,
+                    "system_dispatch": True,
+                }
+    except Exception:
+        pass
+
     return None
 
 
@@ -1346,9 +1364,18 @@ def _resolve_entity_flexible(eng: NeuralArchiveEngine, query: str) -> dict[str, 
 
 
 def execute_archive_fast_command(cmd: dict[str, Any], engine: NeuralArchiveEngine | None = None) -> dict[str, Any]:
-    """Ejecuta realmente la herramienta de Neural Archive y devuelve confirmación verificable."""
-    eng = engine or get_neural_archive_engine(start_watcher=True)
+    """Ejecuta realmente la herramienta de Neural Archive (o System Agent Desktop si aplica) con confirmación verificable."""
     tname = str(cmd.get("tool_name") or "")
+    if tname.startswith(("os.", "envmap.", "governor.", "permissions.")):
+        from app.system_agent import is_desktop_os_agent_enabled
+        if not is_desktop_os_agent_enabled():
+            return {"ok": False, "result": {}, "reply": "La capa de inteligencia de sistema Desktop está desactivada en este perfil."}
+        from app.system_agent.agent import get_system_agent
+        from app.system_agent.tools import execute_system_fast_command
+        ag = get_system_agent(archive_engine=engine)
+        return execute_system_fast_command(cmd, agent=ag)
+
+    eng = engine or get_neural_archive_engine(start_watcher=True)
     args = dict(cmd.get("tool_args") or {})
     try:
         if tname == "archive.open_view":

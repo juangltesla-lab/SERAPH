@@ -766,3 +766,13 @@ async def serve_archive_ws(websocket: WebSocket) -> None:
     finally:
         engine.events.unsubscribe(loop, q, is_obsidian=is_obs)
         engine.events.publish("seraph.disconnected", {"client": client_kind, "obsidian_connected": engine.events.obsidian_connected}, source=client_kind)
+
+
+# Montaje condicional de la capa Desktop OS (Secciones 28–32), estrictamente aislada del perfil Droid
+try:
+    from app.system_agent import is_desktop_os_agent_enabled as _desktop_os_enabled
+    if _desktop_os_enabled():
+        from app.system_agent.api import router as _system_agent_router
+        router.include_router(_system_agent_router)
+except Exception:
+    pass

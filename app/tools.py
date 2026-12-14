@@ -96,6 +96,10 @@ def _infer_family(name: str) -> str:
         "memory": "workspace",
         "personality": "workspace",
         "system": "system",
+        "os": "system",
+        "envmap": "system",
+        "governor": "system",
+        "permissions": "system",
         "settings": "settings",
         "camera": "perception",
         "gesture": "perception",
@@ -135,6 +139,7 @@ class ToolRegistry:
         from .cognitive.sci3d_tools import register_sci3d_tools
         from .cognitive.settings_controller import register_settings_tools
         from .neural_archive.tools import register_neural_archive_tools
+        from .system_agent import is_desktop_os_agent_enabled
         register_calculus_tools(self, ToolSpec)
         register_chronos_tools(self, ToolSpec)
         register_math_studio_tools(self, ToolSpec)
@@ -143,6 +148,9 @@ class ToolRegistry:
         register_sci3d_tools(self, ToolSpec)
         register_settings_tools(self, ToolSpec)
         register_neural_archive_tools(self, ToolSpec)
+        if is_desktop_os_agent_enabled():
+            from .system_agent.tools import register_system_agent_tools
+            register_system_agent_tools(self, ToolSpec)
 
     def register(self, spec: ToolSpec):
         if spec.name.startswith("astro.kronox_"):
@@ -183,7 +191,11 @@ class ToolRegistry:
             r"registra(?:r)?\s+(?:esta\s+|la\s+)?(?:deduccion|sesion|contradiccion|nota|evidencia)|"
             r"busca(?:r)?\s+(?:todas?\s+las?\s+)?notas?|notas?\s+relacionadas?|"
             r"donde\s+nos\s+quedamos|sesion\s+de\s+estudio|tareas?\s+pendientes?|"
-            r"knowledge\s+graph|grafo\s+(?:de\s+conocimiento|cognitivo))\b",
+            r"knowledge\s+graph|grafo\s+(?:de\s+conocimiento|cognitivo)|"
+            r"podar?|poda\s+cognitiva|archiva(?:r)?\s+la?\s+rama|restaura(?:r)?\s+la?\s+rama|"
+            r"reformula(?:r)?\s+(?:la\s+|el\s+)?(?:investigacion|proyecto|rama)|invalida(?:r)?|"
+            r"dependencias?\s+epistemologicas?|frontera\s+consistente|transaccion(?:es)?\s+cognitivas?|"
+            r"rollback|expande\s+(?:la\s+)?rama|divide\s+(?:esta\s+)?investigacion|fusiona\s+ramas?)\b",
             q,
         ):
             fams.add("archive")
@@ -333,7 +345,12 @@ class ToolRegistry:
         if re.search(
             r"\b(estado\s+(?:del\s+sistema|de\s+seraph|de\s+los\s+motores|tecnico|actual\s+del\s+sistema)|"
             r"diagnostico(?:\s+tecnico)?|modo\s+(?:local|gemini|automatico|cientifico|conferencia)|"
-            r"nucleo\s+local|papelera)\b",
+            r"nucleo\s+local|papelera|"
+            r"ventanas?|espacio\s+de\s+trabajo|workspace|aplicacion(?:es)?\s+(?:abiertas?|instaladas?)|"
+            r"archivos?\s+(?:autorizados?|duplicados?|locales?)|organiza(?:r)?\s+(?:la\s+)?carpeta|"
+            r"procesos?\s+(?:activos?|que\s+estan\s+consumiendo)|consumo\s+de\s+(?:ram|cpu|gpu|recursos)|"
+            r"telemetria\s+del\s+sistema|perfil\s+(?:operativo|rendimiento|reposo|academico|investigacion|ingenieria|cinematico)|"
+            r"libera(?:r)?\s+(?:los\s+)?recursos|mapa\s+digital|permisos?\s+de\s+sistema|auditoria\s+del\s+sistema)\b",
             q,
         ):
             fams.add("system")
