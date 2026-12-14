@@ -32,7 +32,7 @@ from .schema import (
 )
 from .vault_io import SafeVaultIO
 
-# Colores de estado (distintos de los colores de dominio científico)
+# Colores de estado (distintos de los colores de dominio científico · Secciones 9 y 25)
 STATUS_VISUAL_META: dict[str, dict[str, str]] = {
     "pending": {"label": "Pendiente", "badge_color": "#94A3B8", "symbol": "○"},
     "in-progress": {"label": "En desarrollo", "badge_color": "#38BDF8", "symbol": "◐"},
@@ -41,6 +41,15 @@ STATUS_VISUAL_META: dict[str, dict[str, str]] = {
     "blocked": {"label": "Bloqueado", "badge_color": "#EF4444", "symbol": "⊘"},
     "needs-reformulation": {"label": "Reformulación requerida", "badge_color": "#FB923C", "symbol": "↻"},
     "discarded": {"label": "Descartado", "badge_color": "#64748B", "symbol": "✕"},
+    "exploratory-interest": {"label": "Interés exploratorio", "badge_color": "#C084FC", "symbol": "◇"},
+    "pending-study": {"label": "Pendiente de estudio", "badge_color": "#94A3B8", "symbol": "○"},
+    "in-training": {"label": "En formación", "badge_color": "#38BDF8", "symbol": "◔"},
+    "in-application": {"label": "En aplicación", "badge_color": "#2DD4BF", "symbol": "◑"},
+    "active-research": {"label": "Investigación activa", "badge_color": "#FBBF24", "symbol": "◈"},
+    "demonstrated-competency": {"label": "Competencia demostrada", "badge_color": "#22C55E", "symbol": "●"},
+    "suspended": {"label": "Suspendido", "badge_color": "#FB923C", "symbol": "⏸"},
+    "completed": {"label": "Completado", "badge_color": "#10B981", "symbol": "✓"},
+    "proposal": {"label": "Propuesta pendiente", "badge_color": "#94A3B8", "symbol": "◌"},
 }
 
 
@@ -122,7 +131,11 @@ class ResearchTreeManager:
                     "rel_path": n["rel_path"],
                     "entity_type": n["entity_type"],
                     "domain": n["domain"],
+                    "macro_domain": n.get("macro_domain") or n["domain"],
+                    "secondary_domains": list(n.get("secondary_domains") or []),
                     "status": n["status"] or "active",
+                    "project_state": n.get("project_state") or n["status"] or "active",
+                    "hypothesis_state": n.get("hypothesis_state") or "",
                     "updated": n["updated"],
                     "progress": prog,
                     "contradictions_count": len(contras),

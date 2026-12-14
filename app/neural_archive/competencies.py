@@ -7,6 +7,7 @@ Regla epistemológica obligatoria (Sección 10):
 """
 from __future__ import annotations
 
+import unicodedata
 from typing import Any
 
 from .indexer import ArchiveIndexer
@@ -18,6 +19,12 @@ from .schema import (
     validate_note_metadata,
 )
 from .vault_io import SafeVaultIO
+
+
+def _fold(s: str) -> str:
+    return "".join(
+        c for c in unicodedata.normalize("NFD", str(s or "").strip().lower()) if not unicodedata.combining(c)
+    )
 
 
 class CompetencyTreeManager:
@@ -39,13 +46,14 @@ class CompetencyTreeManager:
             ev = meta.get("evidence") or []
             if isinstance(ev, str):
                 ev = [ev] if ev.strip() else []
-            st = str(c.get("status") or "pending").lower()
-            acquired = bool(c["validated"]) and st == "validated" and len(ev) > 0
+            st = str(c.get("status") or "pending-study").lower()
+            l_st = str(c.get("learning_state") or st).lower()
+            acquired = bool(c["validated"]) and st in {"validated", "demonstrated-competency"} and len(ev) > 0
             unmet = [
                 p for p in prereqs
                 if p in by_id and not (
                     bool(by_id[p]["validated"])
-                    and str(by_id[p].get("status") or "").lower() == "validated"
+                    and str(by_id[p].get("status") or "").lower() in {"validated", "demonstrated-competency"}
                     and len((by_id[p].get("metadata") or {}).get("evidence") or []) > 0
                 )
             ]
@@ -55,8 +63,11 @@ class CompetencyTreeManager:
                     "title": c["title"],
                     "rel_path": c["rel_path"],
                     "domain": c["domain"],
+                    "macro_domain": c.get("macro_domain") or c["domain"],
+                    "secondary_domains": list(c.get("secondary_domains") or []),
                     "track": str(meta.get("track") or ""),
                     "status": st,
+                    "learning_state": l_st,
                     "acquired": acquired,
                     "ready_to_study": (not acquired) and len(unmet) == 0,
                     "prerequisites": prereqs,
@@ -96,29 +107,64 @@ class CompetencyTreeManager:
         cycles = detect_dependency_cycles(dep_graph)
         acquired_n = sum(1 for n in nodes if n["acquired"])
         ready_next = [n for n in nodes if n["ready_to_study"]]
+        tracks_map: dict[str, dict[str, Any]] = {}
+        for n in nodes:
+            tk = n["track"] or "Sin ruta asignada"
+            entry = tracks_map.setdefault(tk, {"track": tk, "total": 0, "demonstrated": 0, "in_training": 0, "exploratory": 0})
+            entry["total"] += 1
+            if n["acquired"]:
+                entry["demonstrated"] += 1
+            elif n["learning_state"] in {"in-training", "in-application", "in-progress"}:
+                entry["in_training"] += 1
+            elif n["learning_state"] == "exploratory-interest":
+                entry["exploratory"] += 1
         return {
             "ok": True,
             "domain": domain or "all",
             "total_competencies": len(nodes),
             "acquired_competencies": acquired_n,
+            "tracks": list(tracks_map.values()),
             "nodes": nodes,
             "edges": edges,
             "recommended_next": [{"id": n["id"], "title": n["title"], "track": n["track"], "rel_path": n["rel_path"]} for n in ready_next[:6]],
             "has_cycles": len(cycles) > 0,
             "cycles": cycles,
-            "evidence_policy": "El dominio solo se acredita mediante evidencias verificables (ejercicios, demostraciones o evaluaciones revisadas).",
+            "evidence_policy": (
+                "El dominio solo se acredita mediante evidencias verificables (ejercicios, demostraciones o evaluaciones revisadas). "
+                "No existe un porcentaje global arbitrario de conocimiento."
+            ),
         }
 
-    def get_learning_dependencies(self, concept_or_id: str) -> dict[str, Any]:
+    def get_learning_dependencies(self, concept_or_id: str, *, domain_filter: str | None = None) -> dict[str, Any]:
         """Resuelve la cadena ordenada de prerrequisitos (orden topológico) para un concepto o competencia."""
         tree = self.get_competency_tree()
         nodes_by_id = {n["id"]: n for n in tree["nodes"]}
 
         target = nodes_by_id.get(concept_or_id)
         if target is None:
-            q = concept_or_id.strip().lower()
+            q = _fold(concept_or_id)
+            aliases = {
+                "qft": "comp-qft",
+                "teoria cuantica de campos": "comp-qft",
+                "campos cuanticos": "comp-qft",
+                "gravedad cuantica": "comp-quantum-gravity",
+                "mecanica cuantica": "comp-quantum-mechanics",
+                "relatividad general": "comp-general-relativity",
+                "relatividad especial": "comp-special-relativity",
+                "control": "comp-control-theory",
+                "teoria de control": "comp-control-theory",
+                "transformada de laplace": "comp-fourier-laplace",
+                "laplace": "comp-fourier-laplace",
+                "calculo tensorial": "comp-tensor-calculus",
+            }
+            if q in aliases and aliases[q] in nodes_by_id:
+                target = nodes_by_id[aliases[q]]
+        if target is None:
+            q = _fold(concept_or_id)
             for n in tree["nodes"]:
-                if q == n["title"].lower() or q in n["title"].lower() or q in n["id"].lower():
+                nt = _fold(n["title"])
+                ni = _fold(n["id"])
+                if q == nt or q in nt or nt in q or q in ni:
                     target = n
                     break
         if target is None:
@@ -128,7 +174,7 @@ class CompetencyTreeManager:
                 return {
                     "ok": False,
                     "error": f"No se encontró competencia ni concepto registrado para '{concept_or_id}'.",
-                    "available_competencies": [{"id": n["id"], "title": n["title"]} for n in tree["nodes"][:15]],
+                    "available_competencies": [{"id": n["id"], "title": n["title"]} for n in tree["nodes"][:20]],
                 }
             req_neighbors = [
                 nb for nb in self.indexer.get_neighbors(note["note_id"], hops=2)
@@ -139,6 +185,7 @@ class CompetencyTreeManager:
                 "target": {"id": note["note_id"], "title": note["title"], "rel_path": note["rel_path"]},
                 "ordered_route": req_neighbors,
                 "missing_prerequisites": req_neighbors,
+                "filtered_prerequisites": req_neighbors,
             }
 
         ordered: list[dict[str, Any]] = []
@@ -156,23 +203,49 @@ class CompetencyTreeManager:
             ordered.append(node)
 
         _visit(target["id"])
-        missing = [n for n in ordered[:-1] if not n["acquired"]]
+        prereqs_only = ordered[:-1]
+        missing = [n for n in prereqs_only if not n["acquired"]]
+        dom_f = str(domain_filter or "").strip().lower()
+        filtered_prereqs = [
+            n for n in prereqs_only
+            if not dom_f or n["domain"] == dom_f or dom_f in (n.get("secondary_domains") or [])
+        ]
+        math_prereqs = [
+            {"id": n["id"], "title": n["title"], "status": n["status"], "acquired": n["acquired"], "rel_path": n["rel_path"]}
+            for n in prereqs_only
+            if n["domain"] == "mathematics"
+        ]
         return {
             "ok": True,
             "target": target,
+            "domain_filter": dom_f or None,
             "ordered_route": [
                 {
                     "id": n["id"],
                     "title": n["title"],
+                    "domain": n["domain"],
                     "rel_path": n["rel_path"],
                     "status": n["status"],
+                    "learning_state": n["learning_state"],
                     "acquired": n["acquired"],
                     "evidence_count": len(n["evidence"]),
                 }
                 for n in ordered
             ],
+            "math_prerequisites": math_prereqs,
+            "filtered_prerequisites": [
+                {
+                    "id": n["id"],
+                    "title": n["title"],
+                    "domain": n["domain"],
+                    "status": n["status"],
+                    "acquired": n["acquired"],
+                    "rel_path": n["rel_path"],
+                }
+                for n in filtered_prereqs
+            ],
             "missing_prerequisites": [
-                {"id": n["id"], "title": n["title"], "status": n["status"], "rel_path": n["rel_path"]}
+                {"id": n["id"], "title": n["title"], "domain": n["domain"], "status": n["status"], "rel_path": n["rel_path"]}
                 for n in missing
             ],
             "ready_for_target": len(missing) == 0,

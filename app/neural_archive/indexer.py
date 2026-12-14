@@ -17,11 +17,14 @@ from typing import Any
 
 from .schema import (
     DOMAIN_COLORS,
+    MACRO_DOMAINS,
     extract_wikilinks,
     infer_domain_from_path,
+    normalize_domain_list,
     normalize_entity_type,
     normalize_relation_entry,
     parse_markdown_note,
+    resolve_macro_domain,
     slugify_id,
 )
 from .vault_io import SafeVaultIO, compute_content_revision
@@ -117,7 +120,13 @@ class ArchiveIndexer:
                     title TEXT NOT NULL,
                     entity_type TEXT NOT NULL,
                     domain TEXT NOT NULL,
+                    macro_domain TEXT NOT NULL DEFAULT 'library-memory',
+                    secondary_domains_json TEXT NOT NULL DEFAULT '[]',
+                    subregion TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT '',
+                    learning_state TEXT NOT NULL DEFAULT '',
+                    project_state TEXT NOT NULL DEFAULT '',
+                    hypothesis_state TEXT NOT NULL DEFAULT '',
                     epistemic_status TEXT NOT NULL DEFAULT 'unclassified',
                     project TEXT NOT NULL DEFAULT '',
                     weight REAL,
@@ -203,6 +212,27 @@ class ArchiveIndexer:
                 );
                 """
             )
+            # Migración segura de columnas nuevas en bases SQLite previas
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(notes)").fetchall()
+            }
+            migrations = (
+                ("macro_domain", "TEXT NOT NULL DEFAULT 'library-memory'"),
+                ("secondary_domains_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("subregion", "TEXT NOT NULL DEFAULT ''"),
+                ("learning_state", "TEXT NOT NULL DEFAULT ''"),
+                ("project_state", "TEXT NOT NULL DEFAULT ''"),
+                ("hypothesis_state", "TEXT NOT NULL DEFAULT ''"),
+            )
+            migrated = False
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE notes ADD COLUMN {col_name} {col_def}")
+                    migrated = True
+            if migrated:
+                # Forzar reindexación limpia de metadatos en el próximo sync
+                conn.execute("UPDATE notes SET mtime_ns = 0")
 
     def _derive_note_id(self, meta: dict[str, Any], rel_path: str) -> str:
         raw_id = str(meta.get("id") or "").strip()
@@ -234,7 +264,13 @@ class ArchiveIndexer:
 
         entity_type = normalize_entity_type(meta.get("type"), rel_path=rel_path)
         domain = str(meta.get("domain") or "").strip().lower() or infer_domain_from_path(rel_path)
+        macro_domain = resolve_macro_domain(domain)
+        sec_domains = normalize_domain_list(meta.get("secondary_domains"), primary=domain)
+        subregion = str(meta.get("subregion") or meta.get("discipline") or "").strip()
         status = str(meta.get("status") or "").strip().lower()
+        learning_state = str(meta.get("learning_state") or "").strip().lower()
+        project_state = str(meta.get("project_state") or "").strip().lower()
+        hypothesis_state = str(meta.get("hypothesis_state") or "").strip().lower()
         epistemic = str(meta.get("epistemic_status") or "unclassified").strip().lower()
         project = str(meta.get("project") or "").strip()
         weight_raw = meta.get("weight")
@@ -256,6 +292,8 @@ class ArchiveIndexer:
 
         tags_raw = meta.get("tags") or []
         tags_str = " ".join(str(t) for t in tags_raw) if isinstance(tags_raw, list) else str(tags_raw)
+        if sec_domains or subregion:
+            tags_str = " ".join(x for x in (tags_str, " ".join(sec_domains), subregion) if x).strip()
 
         # Eliminar registro previo por ruta o note_id para evitar duplicados al renombrar
         conn.execute("DELETE FROM notes WHERE rel_path = ? OR note_id = ?", (rel_path, note_id))
@@ -264,10 +302,11 @@ class ArchiveIndexer:
         conn.execute(
             """
             INSERT INTO notes (
-                note_id, rel_path, title, entity_type, domain, status, epistemic_status,
+                note_id, rel_path, title, entity_type, domain, macro_domain, secondary_domains_json,
+                subregion, status, learning_state, project_state, hypothesis_state, epistemic_status,
                 project, weight, validated, ai_generated, provenance, created_date, updated_date,
                 revision, mtime_ns, size_bytes, is_template, is_index_boiler, body_text, meta_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 note_id,
@@ -275,7 +314,13 @@ class ArchiveIndexer:
                 title,
                 entity_type,
                 domain,
+                macro_domain,
+                json.dumps(sec_domains, ensure_ascii=False),
+                subregion,
                 status,
+                learning_state,
+                project_state,
+                hypothesis_state,
                 epistemic,
                 project,
                 weight,
@@ -546,14 +591,33 @@ class ArchiveIndexer:
             meta = json.loads(row["meta_json"] or "{}")
         except json.JSONDecodeError:
             meta = {}
+        try:
+            sec_domains = json.loads(row["secondary_domains_json"] or "[]")
+            if not isinstance(sec_domains, list):
+                sec_domains = []
+        except (json.JSONDecodeError, KeyError, IndexError):
+            sec_domains = []
+        macro_dom = row["macro_domain"] if "macro_domain" in row.keys() and row["macro_domain"] else resolve_macro_domain(row["domain"])
+        sec_macros: list[str] = []
+        for sd in sec_domains:
+            md = resolve_macro_domain(str(sd))
+            if md != macro_dom and md not in sec_macros:
+                sec_macros.append(md)
         return {
             "note_id": nid,
             "rel_path": row["rel_path"],
             "title": row["title"],
             "entity_type": row["entity_type"],
             "domain": row["domain"],
-            "color": DOMAIN_COLORS.get(row["domain"], "#8B5CF6"),
+            "macro_domain": macro_dom,
+            "secondary_domains": sec_domains,
+            "secondary_macro_domains": sec_macros,
+            "subregion": row["subregion"] if "subregion" in row.keys() else "",
+            "color": DOMAIN_COLORS.get(row["domain"], DOMAIN_COLORS.get(macro_dom, "#8B5CF6")),
             "status": row["status"],
+            "learning_state": row["learning_state"] if "learning_state" in row.keys() else "",
+            "project_state": row["project_state"] if "project_state" in row.keys() else "",
+            "hypothesis_state": row["hypothesis_state"] if "hypothesis_state" in row.keys() else "",
             "epistemic_status": row["epistemic_status"],
             "project": row["project"],
             "weight": row["weight"],
@@ -578,6 +642,7 @@ class ArchiveIndexer:
         entity_type: str | None = None,
         project: str | None = None,
         status: str | None = None,
+        include_secondary_domains: bool = True,
         include_templates: bool = False,
         include_index_boiler: bool = True,
         limit: int = 500,
@@ -589,8 +654,15 @@ class ArchiveIndexer:
         if not include_index_boiler:
             clauses.append("is_index_boiler = 0")
         if domain:
-            clauses.append("LOWER(domain) = LOWER(?)")
-            params.append(domain)
+            d_clean = domain.strip().lower()
+            if include_secondary_domains:
+                clauses.append(
+                    "(LOWER(domain) = LOWER(?) OR LOWER(macro_domain) = LOWER(?) OR LOWER(secondary_domains_json) LIKE LOWER(?))"
+                )
+                params.extend([d_clean, d_clean, f'%"{d_clean}"%'])
+            else:
+                clauses.append("(LOWER(domain) = LOWER(?) OR LOWER(macro_domain) = LOWER(?))")
+                params.extend([d_clean, d_clean])
         if entity_type:
             clauses.append("LOWER(entity_type) = LOWER(?)")
             params.append(entity_type)
@@ -598,8 +670,11 @@ class ArchiveIndexer:
             clauses.append("LOWER(project) = LOWER(?)")
             params.append(project)
         if status:
-            clauses.append("LOWER(status) = LOWER(?)")
-            params.append(status)
+            s_clean = status.strip().lower()
+            clauses.append(
+                "(LOWER(status) = LOWER(?) OR LOWER(learning_state) = LOWER(?) OR LOWER(project_state) = LOWER(?) OR LOWER(hypothesis_state) = LOWER(?))"
+            )
+            params.extend([s_clean, s_clean, s_clean, s_clean])
         sql = f"SELECT * FROM notes WHERE {' AND '.join(clauses)} ORDER BY updated_date DESC, title ASC LIMIT ?"
         params.append(max(1, min(2000, int(limit))))
         with self._lock, self._connect() as conn:
@@ -626,8 +701,11 @@ class ArchiveIndexer:
         if not include_templates:
             clauses.append("n.is_template = 0")
         if domain:
-            clauses.append("LOWER(n.domain) = LOWER(?)")
-            params.append(domain)
+            d_clean = domain.strip().lower()
+            clauses.append(
+                "(LOWER(n.domain) = LOWER(?) OR LOWER(n.macro_domain) = LOWER(?) OR LOWER(n.secondary_domains_json) LIKE LOWER(?))"
+            )
+            params.extend([d_clean, d_clean, f'%"{d_clean}"%'])
         if entity_type:
             clauses.append("LOWER(n.entity_type) = LOWER(?)")
             params.append(entity_type)
@@ -635,8 +713,11 @@ class ArchiveIndexer:
             clauses.append("LOWER(n.project) = LOWER(?)")
             params.append(project)
         if status:
-            clauses.append("LOWER(n.status) = LOWER(?)")
-            params.append(status)
+            s_clean = status.strip().lower()
+            clauses.append(
+                "(LOWER(n.status) = LOWER(?) OR LOWER(n.learning_state) = LOWER(?) OR LOWER(n.project_state) = LOWER(?) OR LOWER(n.hypothesis_state) = LOWER(?))"
+            )
+            params.extend([s_clean, s_clean, s_clean, s_clean])
         sql = f"""
             SELECT n.note_id, n.rel_path, n.title, n.entity_type, n.domain, n.status,
                    n.epistemic_status, n.project, n.validated, n.provenance, n.updated_date,
@@ -699,8 +780,15 @@ class ArchiveIndexer:
                 "title": n["title"],
                 "entity_type": n["entity_type"],
                 "domain": n["domain"],
+                "macro_domain": n["macro_domain"],
+                "secondary_domains": n["secondary_domains"],
+                "secondary_macro_domains": n["secondary_macro_domains"],
+                "subregion": n["subregion"],
                 "color": n["color"],
                 "status": n["status"],
+                "learning_state": n["learning_state"],
+                "project_state": n["project_state"],
+                "hypothesis_state": n["hypothesis_state"],
                 "epistemic_status": n["epistemic_status"],
                 "project": n["project"],
                 "weight": n["weight"],
@@ -710,6 +798,25 @@ class ArchiveIndexer:
                 "degree": len(n["outgoing_relations"]) + len(n["incoming_relations"]),
             }
             for n in notes
+        ]
+        # Conteo por macro-dominio (sin nodos ficticios; los vacíos se marcan explícitamente pending_development)
+        macro_primary_counts: dict[str, int] = {md["id"]: 0 for md in MACRO_DOMAINS}
+        macro_secondary_counts: dict[str, int] = {md["id"]: 0 for md in MACRO_DOMAINS}
+        for n in notes:
+            md = n["macro_domain"]
+            if md in macro_primary_counts:
+                macro_primary_counts[md] += 1
+            for smd in n["secondary_macro_domains"]:
+                if smd in macro_secondary_counts:
+                    macro_secondary_counts[smd] += 1
+        macro_summary = [
+            {
+                **md,
+                "primary_count": macro_primary_counts[md["id"]],
+                "secondary_links": macro_secondary_counts[md["id"]],
+                "pending_development": macro_primary_counts[md["id"]] == 0,
+            }
+            for md in MACRO_DOMAINS
         ]
         edges: list[dict[str, Any]] = []
         seen_edge: set[tuple[str, str, str]] = set()
@@ -743,6 +850,7 @@ class ArchiveIndexer:
             "node_count": len(nodes),
             "edge_count": len(edges),
             "domain_colors": DOMAIN_COLORS,
+            "macro_domains": macro_summary,
         }
 
     def list_tasks(self, *, only_pending: bool = True, project: str | None = None, limit: int = 100) -> list[dict[str, Any]]:

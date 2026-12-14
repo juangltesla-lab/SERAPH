@@ -87,7 +87,74 @@ MILESTONE_STATUSES: tuple[str, ...] = (
     "discarded",
 )
 
-ALL_STATUSES: tuple[str, ...] = MILESTONE_STATUSES + ("exploratory", "active", "closed", "draft")
+# 10 estados independientes de evolución y seguimiento (Sección 25)
+LIFECYCLE_STATES: tuple[str, ...] = (
+    "exploratory-interest",
+    "pending-study",
+    "in-training",
+    "in-application",
+    "active-research",
+    "demonstrated-competency",
+    "blocked",
+    "suspended",
+    "completed",
+    "discarded",
+)
+
+LIFECYCLE_STATE_META: dict[str, dict[str, str]] = {
+    "exploratory-interest": {"label": "Interés exploratorio", "color": "#C084FC", "symbol": "◇"},
+    "pending-study": {"label": "Pendiente de estudio", "color": "#94A3B8", "symbol": "○"},
+    "in-training": {"label": "En formación", "color": "#38BDF8", "symbol": "◔"},
+    "in-application": {"label": "En aplicación", "color": "#2DD4BF", "symbol": "◑"},
+    "active-research": {"label": "Investigación activa", "color": "#FBBF24", "symbol": "◈"},
+    "demonstrated-competency": {"label": "Competencia demostrada", "color": "#22C55E", "symbol": "●"},
+    "blocked": {"label": "Bloqueado", "color": "#EF4444", "symbol": "⊘"},
+    "suspended": {"label": "Suspendido", "color": "#FB923C", "symbol": "⏸"},
+    "completed": {"label": "Completado", "color": "#10B981", "symbol": "✓"},
+    "discarded": {"label": "Descartado", "color": "#64748B", "symbol": "✕"},
+}
+
+LEARNING_STATES: tuple[str, ...] = (
+    "exploratory-interest",
+    "pending-study",
+    "in-training",
+    "in-application",
+    "demonstrated-competency",
+    "suspended",
+    "discarded",
+)
+
+PROJECT_STATES: tuple[str, ...] = (
+    "proposal",
+    "pending",
+    "in-progress",
+    "in-application",
+    "active-research",
+    "blocked",
+    "suspended",
+    "completed",
+    "discarded",
+)
+
+HYPOTHESIS_STATES: tuple[str, ...] = (
+    "unformulated",
+    "exploratory",
+    "formulated",
+    "under-review",
+    "needs-reformulation",
+    "corroborated",
+    "refuted",
+    "suspended",
+    "discarded",
+)
+
+ALL_STATUSES: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        MILESTONE_STATUSES
+        + LIFECYCLE_STATES
+        + ("exploratory", "active", "closed", "draft", "proposal")
+    )
+)
 
 EPISTEMIC_STATUSES: tuple[str, ...] = (
     "established",
@@ -97,25 +164,81 @@ EPISTEMIC_STATUSES: tuple[str, ...] = (
     "unclassified",
 )
 
-# Paleta oficial Ophanim (Sección 4)
+# 12 grandes dominios cognitivos interdisciplinarios (Sección 24)
+MACRO_DOMAINS: tuple[dict[str, Any], ...] = (
+    {"id": "physics", "label": "Física fundamental", "color": "#38BDF8", "ring_index": 0, "angle_deg": -90, "elevation": 0.24},
+    {"id": "mathematics", "label": "Matemáticas", "color": "#A78BFA", "ring_index": 0, "angle_deg": 0, "elevation": -0.22},
+    {"id": "astronomy", "label": "Astronomía y ciencias espaciales", "color": "#60A5FA", "ring_index": 0, "angle_deg": 90, "elevation": 0.28},
+    {"id": "research-projects", "label": "Investigación y proyectos", "color": "#FBBF24", "ring_index": 0, "angle_deg": 180, "elevation": -0.20},
+    {"id": "engineering", "label": "Ingeniería", "color": "#2DD4BF", "ring_index": 1, "angle_deg": -45, "elevation": 0.34},
+    {"id": "electronics", "label": "Electrónica y sistemas embebidos", "color": "#34D399", "ring_index": 1, "angle_deg": 45, "elevation": -0.32},
+    {"id": "computing", "label": "Computación", "color": "#22D3EE", "ring_index": 1, "angle_deg": 135, "elevation": 0.30},
+    {"id": "ai", "label": "Inteligencia artificial", "color": "#C084FC", "ring_index": 1, "angle_deg": -135, "elevation": -0.28},
+    {"id": "photonics", "label": "Fotónica y tecnologías ópticas", "color": "#F59E0B", "ring_index": 2, "angle_deg": -22, "elevation": 0.20},
+    {"id": "emerging-tech", "label": "Neurociencia y tecnologías emergentes", "color": "#FB7185", "ring_index": 2, "angle_deg": 68, "elevation": -0.24},
+    {"id": "academic", "label": "Formación académica", "color": "#F472B6", "ring_index": 2, "angle_deg": 158, "elevation": 0.22},
+    {"id": "library-memory", "label": "Biblioteca y memoria científica", "color": "#94A3B8", "ring_index": 2, "angle_deg": -112, "elevation": -0.18},
+)
+
+MACRO_DOMAIN_IDS: tuple[str, ...] = tuple(d["id"] for d in MACRO_DOMAINS)
+
+DOMAIN_TO_MACRO_DOMAIN: dict[str, str] = {
+    "physics": "physics",
+    "mathematics": "mathematics",
+    "astronomy": "astronomy",
+    "engineering": "engineering",
+    "electronics": "electronics",
+    "computing": "computing",
+    "ai": "ai",
+    "photonics": "photonics",
+    "emerging-tech": "emerging-tech",
+    "neuroscience": "emerging-tech",
+    "research": "research-projects",
+    "projects": "research-projects",
+    "research-projects": "research-projects",
+    "academic": "academic",
+    "library": "library-memory",
+    "cognitive-memory": "library-memory",
+    "seraph-memory": "library-memory",
+    "library-memory": "library-memory",
+    "system": "library-memory",
+    "seraph": "library-memory",
+}
+
+# Paleta oficial Ophanim ampliada a los 12 macro-dominios (Sección 4 + 24)
 DOMAIN_COLORS: dict[str, str] = {
     "seraph": "#8B5CF6",
-    "physics": "#60A5FA",
+    "physics": "#38BDF8",
     "mathematics": "#A78BFA",
+    "astronomy": "#60A5FA",
     "engineering": "#2DD4BF",
+    "electronics": "#34D399",
+    "computing": "#22D3EE",
+    "ai": "#C084FC",
+    "photonics": "#F59E0B",
+    "emerging-tech": "#FB7185",
     "research": "#FBBF24",
     "projects": "#818CF8",
+    "research-projects": "#FBBF24",
     "academic": "#F472B6",
     "library": "#94A3B8",
+    "library-memory": "#94A3B8",
     "cognitive-memory": "#E9D5FF",
     "seraph-memory": "#E9D5FF",
     "system": "#8B5CF6",
 }
 
+# Prefijos ordenados de más específico a más general
 FOLDER_TO_DOMAIN: tuple[tuple[str, str], ...] = (
+    ("02_Physics/Astronomy & Astrophysics", "astronomy"),
+    ("02_Physics/Optics & Photonics", "photonics"),
     ("02_Physics", "physics"),
     ("03_Mathematics", "mathematics"),
+    ("04_Engineering/Electronics & Embedded", "electronics"),
+    ("04_Engineering/Computing", "computing"),
+    ("04_Engineering/AI & ML", "ai"),
     ("04_Engineering", "engineering"),
+    ("05_Research/Emerging & Neuroscience", "emerging-tech"),
     ("05_Research", "research"),
     ("06_Projects", "projects"),
     ("07_Academic", "academic"),
@@ -132,11 +255,19 @@ FOLDER_TO_DOMAIN: tuple[tuple[str, str], ...] = (
 DOMAIN_TO_DEFAULT_FOLDER: dict[str, str] = {
     "physics": "02_Physics",
     "mathematics": "03_Mathematics",
+    "astronomy": "02_Physics/Astronomy & Astrophysics",
+    "photonics": "02_Physics/Optics & Photonics",
     "engineering": "04_Engineering",
+    "electronics": "04_Engineering/Electronics & Embedded",
+    "computing": "04_Engineering/Computing",
+    "ai": "04_Engineering/AI & ML",
+    "emerging-tech": "05_Research/Emerging & Neuroscience",
     "research": "05_Research",
     "projects": "06_Projects",
+    "research-projects": "05_Research",
     "academic": "07_Academic",
     "library": "08_Library",
+    "library-memory": "08_Library",
     "cognitive-memory": "09_Cognitive Memory",
     "seraph-memory": "10_SERAPH Memory",
     "system": "01_Inbox",
@@ -164,6 +295,28 @@ def infer_domain_from_path(rel_path: str) -> str:
         if norm == prefix or norm.startswith(prefix + "/"):
             return domain
     return "system"
+
+
+def resolve_macro_domain(domain: str) -> str:
+    key = str(domain or "").strip().lower().replace("_", "-").replace(" ", "-")
+    return DOMAIN_TO_MACRO_DOMAIN.get(key, "library-memory")
+
+
+def normalize_domain_list(raw: Any, *, primary: str = "") -> list[str]:
+    """Normaliza `secondary_domains` preservando orden, sin duplicados y sin repetir el dominio primario."""
+    if raw is None:
+        return []
+    items = [raw] if isinstance(raw, str) else list(raw) if isinstance(raw, (list, tuple, set)) else []
+    prim = str(primary or "").strip().lower()
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        d = str(item or "").strip().lower().replace("_", "-").replace(" ", "-")
+        if not d or d == prim or d in seen:
+            continue
+        seen.add(d)
+        out.append(d)
+    return out
 
 
 def normalize_entity_type(raw: Any, *, rel_path: str = "") -> str:
@@ -311,6 +464,18 @@ def validate_note_metadata(meta: dict[str, Any], *, rel_path: str = "", strict_v
     if ep and ep not in EPISTEMIC_STATUSES:
         errors.append(f"epistemic_status no válido: '{ep}'. Permitidos: {', '.join(EPISTEMIC_STATUSES)}.")
 
+    l_st = str(meta.get("learning_state") or "").strip().lower()
+    if l_st and l_st not in LEARNING_STATES:
+        errors.append(f"learning_state no válido: '{l_st}'. Permitidos: {', '.join(LEARNING_STATES)}.")
+
+    p_st = str(meta.get("project_state") or "").strip().lower()
+    if p_st and p_st not in PROJECT_STATES:
+        errors.append(f"project_state no válido: '{p_st}'. Permitidos: {', '.join(PROJECT_STATES)}.")
+
+    h_st = str(meta.get("hypothesis_state") or "").strip().lower()
+    if h_st and h_st not in HYPOTHESIS_STATES:
+        errors.append(f"hypothesis_state no válido: '{h_st}'. Permitidos: {', '.join(HYPOTHESIS_STATES)}.")
+
     weight = meta.get("weight")
     if weight is not None:
         try:
@@ -320,20 +485,25 @@ def validate_note_metadata(meta: dict[str, Any], *, rel_path: str = "", strict_v
         except (TypeError, ValueError):
             errors.append(f"El peso (`weight`) no es numérico: '{weight}'.")
 
-    # Regla crítica de integridad científica (Propiedades y validación + Sección 9 y 10):
-    # Un hito o competencia solo puede marcarse validated=true / status=validated si tiene evidencias reales.
+    # Regla crítica de integridad científica (Propiedades y validación + Sección 9, 10 y 25):
+    # Un hito o competencia solo puede marcarse validated=true / status=validated /
+    # demonstrated-competency si tiene evidencias verificables reales en `evidence`.
     entity_type = normalize_entity_type(meta.get("type"), rel_path=rel_path)
     validated_flag = bool(meta.get("validated", False))
     evidence = meta.get("evidence") or []
     if isinstance(evidence, str):
         evidence = [evidence] if evidence.strip() else []
-    if strict_validation_gate and entity_type in {"milestone", "competency"}:
-        if (validated_flag or status == "validated") and len(evidence) == 0:
+    if strict_validation_gate and (
+        entity_type in {"milestone", "competency"}
+        or status == "demonstrated-competency"
+        or l_st == "demonstrated-competency"
+    ):
+        if (validated_flag or status in {"validated", "demonstrated-competency"} or l_st == "demonstrated-competency") and len(evidence) == 0:
             errors.append(
-                f"No se puede validar '{meta.get('id') or rel_path}' sin evidencias documentales verificables en `evidence`."
+                f"No se puede validar o acreditar dominio en '{meta.get('id') or rel_path}' sin evidencias documentales verificables en `evidence`."
             )
-        if validated_flag and status and status != "validated":
-            errors.append("Inconsistencia: `validated: true` requiere `status: validated`.")
+        if validated_flag and status and status not in {"validated", "demonstrated-competency"}:
+            errors.append("Inconsistencia: `validated: true` requiere `status: validated` o `demonstrated-competency`.")
 
     # Validar relaciones explícitas
     raw_rels = meta.get("relations")
