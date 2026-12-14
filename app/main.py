@@ -188,15 +188,16 @@ def same_origin(headers):
 @app.middleware("http")
 async def local_browser(request: Request, call_next):
     origin = request.headers.get("origin")
-    is_archive_obsidian = (
-        request.url.path.startswith("/api/archive/")
-        and origin in {"app://obsidian.md", "capacitor://localhost"}
+    is_archive_obsidian = request.url.path.startswith("/api/archive/") and (
+        origin is None
+        or origin in {"app://obsidian.md", "app://obsidian.md/", "capacitor://localhost", "null", ""}
+        or str(origin).startswith("app://obsidian.md")
     )
     if is_archive_obsidian and request.method == "OPTIONS":
         return Response(
             status_code=204,
             headers={
-                "Access-Control-Allow-Origin": origin,
+                "Access-Control-Allow-Origin": origin if origin and origin != "null" else "app://obsidian.md",
                 "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
                 "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Seraph-Archive-Token",
                 "Access-Control-Max-Age": "600",
@@ -208,8 +209,8 @@ async def local_browser(request: Request, call_next):
     if not size.isdigit() or int(size) > 16_000_000:
         return JSONResponse({"detail": "Solicitud demasiado grande (límite 16 MB)."}, status_code=413)
     response = await call_next(request)
-    if is_archive_obsidian:
-        response.headers["Access-Control-Allow-Origin"] = origin
+    if is_archive_obsidian and origin:
+        response.headers["Access-Control-Allow-Origin"] = origin if origin != "null" else "app://obsidian.md"
         response.headers["Vary"] = "Origin"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
