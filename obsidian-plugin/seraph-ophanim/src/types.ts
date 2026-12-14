@@ -27,8 +27,15 @@ export interface ArchiveNode {
   title: string;
   entity_type: string;
   domain: string;
+  macro_domain?: string;
+  secondary_domains?: string[];
+  secondary_macro_domains?: string[];
+  subregion?: string;
   color: string;
   status: string;
+  learning_state?: string;
+  project_state?: string;
+  hypothesis_state?: string;
   epistemic_status: string;
   project?: string;
   weight?: number | null;
@@ -157,6 +164,33 @@ export interface ProjectListItem {
   open_questions_count: number;
 }
 
+export interface MacroDomainOverviewItem {
+  id: string;
+  label: string;
+  color: string;
+  ring_index: number;
+  primary_documents: number;
+  interdisciplinary_links: number;
+  active_research: number;
+  tech_projects: number;
+  experiments_recorded: number;
+  open_problems: number;
+  demonstrated_competencies: number;
+  total_competencies: number;
+  pending_development: boolean;
+}
+
+export interface FocusGuidanceSummary {
+  ok: boolean;
+  active_research: Array<{ project_id: string; title: string; status: string }>;
+  active_projects: Array<{ project_id: string; title: string; status: string }>;
+  suspended_items: Array<{ note_id: string; title: string; rel_path: string; domain: string; status: string }>;
+  exploratory_count: number;
+  high_leverage_prerequisites: Array<{ id: string; title: string; domain: string; unlocks_count: number; ready_to_study: boolean }>;
+  dispersion_risk: boolean;
+  recommendation: string;
+}
+
 export interface DashboardSummary {
   ok: boolean;
   vault_name: string;
@@ -166,6 +200,8 @@ export interface DashboardSummary {
   event_seq?: number;
   active_research: ProjectListItem[];
   active_projects: ProjectListItem[];
+  macro_domains?: MacroDomainOverviewItem[];
+  focus_guidance?: FocusGuidanceSummary;
   priority_tasks: Array<{
     task_key: string;
     note_id: string;
@@ -283,16 +319,23 @@ export const DEFAULT_SETTINGS: OphanimPluginSettings = {
   showLabels: true,
 };
 
-/** Paleta cromática oficial Sección 8 (Cognitive Nexus) */
+/** Paleta cromática oficial Sección 8 + 12 Macro-Dominios Sección 24 */
 export const NEXUS_PALETTE = {
   deepBackground: "#05060D",
   surface: "#0C1020",
   seraphCore: "#E9D5FF",
   primaryEnergy: "#A855F7",
   secondaryFilaments: "#6366F1",
+  interdisciplinaryFilament: "#22D3EE",
   physics: "#38BDF8",
   mathematics: "#A78BFA",
+  astronomy: "#60A5FA",
   engineering: "#2DD4BF",
+  electronics: "#34D399",
+  computing: "#22D3EE",
+  ai: "#C084FC",
+  photonics: "#F59E0B",
+  emergingTech: "#FB7185",
   research: "#FBBF24",
   projects: "#818CF8",
   academic: "#F472B6",
@@ -301,20 +344,75 @@ export const NEXUS_PALETTE = {
   contradiction: "#EF4444",
 } as const;
 
+export interface DomainVisualSpec {
+  id: string;
+  label: string;
+  shortLabel: string;
+  color: string;
+  angleDeg: number;
+  ringIndex: number;
+  elevation: number;
+}
+
+/** 12 grandes dominios cognitivos interdisciplinarios (Sección 24 · 4 estaciones por anillo orbital) */
+export const MACRO_DOMAIN_LIST: DomainVisualSpec[] = [
+  { id: "physics", label: "Física fundamental", shortLabel: "Física", color: NEXUS_PALETTE.physics, angleDeg: -90, ringIndex: 0, elevation: 0.24 },
+  { id: "mathematics", label: "Matemáticas", shortLabel: "Matemáticas", color: NEXUS_PALETTE.mathematics, angleDeg: 0, ringIndex: 0, elevation: -0.22 },
+  { id: "astronomy", label: "Astronomía y ciencias espaciales", shortLabel: "Astronomía", color: NEXUS_PALETTE.astronomy, angleDeg: 90, ringIndex: 0, elevation: 0.28 },
+  { id: "research-projects", label: "Investigación y proyectos", shortLabel: "Inv. y Proyectos", color: NEXUS_PALETTE.research, angleDeg: 180, ringIndex: 0, elevation: -0.20 },
+  { id: "engineering", label: "Ingeniería", shortLabel: "Ingeniería", color: NEXUS_PALETTE.engineering, angleDeg: -45, ringIndex: 1, elevation: 0.34 },
+  { id: "electronics", label: "Electrónica y sistemas embebidos", shortLabel: "Electrónica", color: NEXUS_PALETTE.electronics, angleDeg: 45, ringIndex: 1, elevation: -0.32 },
+  { id: "computing", label: "Computación", shortLabel: "Computación", color: NEXUS_PALETTE.computing, angleDeg: 135, ringIndex: 1, elevation: 0.30 },
+  { id: "ai", label: "Inteligencia artificial", shortLabel: "IA y ML", color: NEXUS_PALETTE.ai, angleDeg: -135, ringIndex: 1, elevation: -0.28 },
+  { id: "photonics", label: "Fotónica y tecnologías ópticas", shortLabel: "Fotónica", color: NEXUS_PALETTE.photonics, angleDeg: -22, ringIndex: 2, elevation: 0.20 },
+  { id: "emerging-tech", label: "Neurociencia y tecnologías emergentes", shortLabel: "Emergentes", color: NEXUS_PALETTE.emergingTech, angleDeg: 68, ringIndex: 2, elevation: -0.24 },
+  { id: "academic", label: "Formación académica", shortLabel: "Formación", color: NEXUS_PALETTE.academic, angleDeg: 158, ringIndex: 2, elevation: 0.22 },
+  { id: "library-memory", label: "Biblioteca y memoria científica", shortLabel: "Biblioteca/Mem", color: NEXUS_PALETTE.library, angleDeg: -112, ringIndex: 2, elevation: -0.18 },
+];
+
+export const MACRO_DOMAIN_META: Record<string, DomainVisualSpec> = Object.fromEntries(
+  MACRO_DOMAIN_LIST.map((d) => [d.id, d])
+);
+
+const DOMAIN_TO_MACRO_MAP: Record<string, string> = {
+  physics: "physics",
+  mathematics: "mathematics",
+  astronomy: "astronomy",
+  engineering: "engineering",
+  electronics: "electronics",
+  computing: "computing",
+  ai: "ai",
+  photonics: "photonics",
+  "emerging-tech": "emerging-tech",
+  neuroscience: "emerging-tech",
+  research: "research-projects",
+  projects: "research-projects",
+  "research-projects": "research-projects",
+  academic: "academic",
+  library: "library-memory",
+  "cognitive-memory": "library-memory",
+  "seraph-memory": "library-memory",
+  "library-memory": "library-memory",
+  system: "library-memory",
+  seraph: "library-memory",
+};
+
+export function resolveMacroDomain(domain: string | undefined | null): string {
+  const k = String(domain || "").trim().toLowerCase().replace(/_/g, "-").replace(/ /g, "-");
+  return DOMAIN_TO_MACRO_MAP[k] ?? "library-memory";
+}
+
 export const DOMAIN_META: Record<
   string,
   { label: string; color: string; angleDeg: number; ringIndex: number; elevation: number }
 > = {
-  physics: { label: "Física", color: NEXUS_PALETTE.physics, angleDeg: -90, ringIndex: 0, elevation: 0.25 },
-  mathematics: { label: "Matemáticas", color: NEXUS_PALETTE.mathematics, angleDeg: -45, ringIndex: 0, elevation: -0.22 },
-  engineering: { label: "Ingeniería", color: NEXUS_PALETTE.engineering, angleDeg: 0, ringIndex: 1, elevation: 0.35 },
-  research: { label: "Investigación", color: NEXUS_PALETTE.research, angleDeg: 45, ringIndex: 0, elevation: 0.45 },
-  projects: { label: "Proyectos", color: NEXUS_PALETTE.projects, angleDeg: 95, ringIndex: 1, elevation: -0.35 },
-  academic: { label: "Formación", color: NEXUS_PALETTE.academic, angleDeg: 140, ringIndex: 2, elevation: 0.2 },
-  library: { label: "Biblioteca", color: NEXUS_PALETTE.library, angleDeg: 185, ringIndex: 2, elevation: -0.25 },
-  "cognitive-memory": { label: "Memoria Cognitiva", color: NEXUS_PALETTE.seraphCore, angleDeg: -135, ringIndex: 1, elevation: 0.12 },
-  "seraph-memory": { label: "Memoria SERAPH", color: NEXUS_PALETTE.seraphCore, angleDeg: -155, ringIndex: 1, elevation: -0.15 },
-  system: { label: "Núcleo SERAPH", color: NEXUS_PALETTE.primaryEnergy, angleDeg: -170, ringIndex: 0, elevation: 0 },
+  ...Object.fromEntries(MACRO_DOMAIN_LIST.map((d) => [d.id, d])),
+  research: { ...MACRO_DOMAIN_META["research-projects"], label: "Investigación", color: NEXUS_PALETTE.research },
+  projects: { ...MACRO_DOMAIN_META["research-projects"], label: "Proyectos", color: NEXUS_PALETTE.projects },
+  library: { ...MACRO_DOMAIN_META["library-memory"], label: "Biblioteca", color: NEXUS_PALETTE.library },
+  "cognitive-memory": { ...MACRO_DOMAIN_META["library-memory"], label: "Memoria Cognitiva", color: NEXUS_PALETTE.seraphCore },
+  "seraph-memory": { ...MACRO_DOMAIN_META["library-memory"], label: "Memoria SERAPH", color: NEXUS_PALETTE.seraphCore },
+  system: { ...MACRO_DOMAIN_META["library-memory"], label: "Núcleo SERAPH", color: NEXUS_PALETTE.primaryEnergy },
 };
 
 export const STATUS_VISUALS: Record<
@@ -328,7 +426,30 @@ export const STATUS_VISUALS: Record<
   blocked: { label: "Bloqueado", color: "#EF4444", symbol: "⊘" },
   "needs-reformulation": { label: "Reformulación requerida", color: "#FB923C", symbol: "↻" },
   discarded: { label: "Descartado", color: "#64748B", symbol: "✕" },
+  // 10 estados independientes Sección 25
+  "exploratory-interest": { label: "Interés exploratorio", color: "#C084FC", symbol: "◇" },
+  "pending-study": { label: "Pendiente de estudio", color: "#94A3B8", symbol: "○" },
+  "in-training": { label: "En formación", color: "#38BDF8", symbol: "◔" },
+  "in-application": { label: "En aplicación", color: "#2DD4BF", symbol: "◑" },
+  "active-research": { label: "Investigación activa", color: "#FBBF24", symbol: "◈" },
+  "demonstrated-competency": { label: "Competencia demostrada", color: "#22C55E", symbol: "●" },
+  suspended: { label: "Suspendido", color: "#FB923C", symbol: "⏸" },
+  completed: { label: "Completado", color: "#10B981", symbol: "✓" },
+  proposal: { label: "Propuesta pendiente", color: "#94A3B8", symbol: "◌" },
 };
+
+export const INDEPENDENT_STATE_FILTERS: Array<[string, string]> = [
+  ["all", "Todos"],
+  ["active-research", "Inv. activa"],
+  ["in-training", "En formación"],
+  ["in-application", "En aplicación"],
+  ["exploratory-interest", "Exploratorio"],
+  ["pending-study", "Pendiente estudio"],
+  ["demonstrated-competency", "Demostrada"],
+  ["suspended", "Suspendido"],
+  ["completed", "Completado"],
+  ["blocked", "Bloqueado"],
+];
 
 export const RELATION_OPTIONS = [
   "requires",

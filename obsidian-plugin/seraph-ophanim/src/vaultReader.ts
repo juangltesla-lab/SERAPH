@@ -14,14 +14,21 @@ import {
   ProgressSummary,
   ResearchTreeData,
   ResearchTreeNode,
+  resolveMacroDomain,
   STATUS_VISUALS,
   TimelineItem,
 } from "./types";
 
 const FOLDER_TO_DOMAIN: Array<[string, string]> = [
+  ["02_Physics/Astronomy & Astrophysics/", "astronomy"],
+  ["02_Physics/Optics & Photonics/", "photonics"],
   ["02_Physics/", "physics"],
   ["03_Mathematics/", "mathematics"],
+  ["04_Engineering/Electronics & Embedded/", "electronics"],
+  ["04_Engineering/Computing/", "computing"],
+  ["04_Engineering/AI & ML/", "ai"],
   ["04_Engineering/", "engineering"],
+  ["05_Research/Emerging & Neuroscience/", "emerging-tech"],
   ["05_Research/", "research"],
   ["06_Projects/", "projects"],
   ["07_Academic/", "academic"],
@@ -155,14 +162,29 @@ export class LocalVaultReader {
         }))
         .filter((r) => Boolean(r.target));
 
+      const macroDomain = resolveMacroDomain(domain);
+      const secDomainsRaw = Array.isArray(fm.secondary_domains)
+        ? fm.secondary_domains.map((x) => String(x).trim().toLowerCase()).filter((x) => Boolean(x) && x !== domain)
+        : [];
+      const secMacroDomains = Array.from(
+        new Set(secDomainsRaw.map((d) => resolveMacroDomain(d)).filter((m) => m !== macroDomain))
+      );
+
       const node: ArchiveNode = {
         id: nid,
         rel_path: f.path,
         title: typeof fm.title === "string" && fm.title.trim() ? fm.title.trim() : f.basename,
         entity_type: entityType,
         domain,
-        color: DOMAIN_META[domain]?.color ?? "#8B5CF6",
+        macro_domain: macroDomain,
+        secondary_domains: secDomainsRaw,
+        secondary_macro_domains: secMacroDomains,
+        subregion: typeof fm.subregion === "string" ? fm.subregion : "",
+        color: DOMAIN_META[domain]?.color ?? DOMAIN_META[macroDomain]?.color ?? "#8B5CF6",
         status: typeof fm.status === "string" ? fm.status.trim().toLowerCase() : "",
+        learning_state: typeof fm.learning_state === "string" ? fm.learning_state.trim().toLowerCase() : "",
+        project_state: typeof fm.project_state === "string" ? fm.project_state.trim().toLowerCase() : "",
+        hypothesis_state: typeof fm.hypothesis_state === "string" ? fm.hypothesis_state.trim().toLowerCase() : "",
         epistemic_status: typeof fm.epistemic_status === "string" ? fm.epistemic_status.trim().toLowerCase() : "unclassified",
         project: typeof fm.project === "string" ? fm.project : undefined,
         weight: typeof fm.weight === "number" ? fm.weight : null,

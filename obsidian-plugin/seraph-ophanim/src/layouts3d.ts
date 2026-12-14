@@ -9,8 +9,11 @@ import {
   CompetencyTreeData,
   DOMAIN_META,
   GraphSnapshot,
+  MACRO_DOMAIN_LIST,
+  MACRO_DOMAIN_META,
   NEXUS_PALETTE,
   ResearchTreeData,
+  resolveMacroDomain,
   STATUS_VISUALS,
   TimelineItem,
 } from "./types";
@@ -53,6 +56,7 @@ export interface DendriteFilament {
   to: [number, number, number];
   color: string;
   opacity: number;
+  crossDomain?: boolean;
 }
 
 export interface ClusterAnchor {
@@ -63,6 +67,7 @@ export interface ClusterAnchor {
   y: number;
   z: number;
   count: number;
+  pendingDevelopment?: boolean;
 }
 
 export interface Layout3DResult {
@@ -105,13 +110,38 @@ function relationColor(relation: string, aiProposed: boolean): string {
 function selectGraphSubset(
   snap: GraphSnapshot,
   domainFilter: string,
+  stateFilter: string,
   selectedId: string | null,
   neighborsOnly: boolean,
   maxNodes: number
 ): { nodes: ArchiveNode[]; total: number; truncated: boolean } {
   let pool = snap.nodes;
   if (domainFilter && domainFilter !== "all") {
-    pool = pool.filter((n) => n.domain === domainFilter);
+    const df = domainFilter.toLowerCase();
+    const dfMacro = resolveMacroDomain(df);
+    pool = pool.filter((n) => {
+      const mDom = n.macro_domain || resolveMacroDomain(n.domain);
+      const sec = n.secondary_domains ?? [];
+      const secM = n.secondary_macro_domains ?? sec.map((s) => resolveMacroDomain(s));
+      return (
+        n.domain === df ||
+        mDom === df ||
+        mDom === dfMacro ||
+        sec.includes(df) ||
+        secM.includes(df) ||
+        secM.includes(dfMacro)
+      );
+    });
+  }
+  if (stateFilter && stateFilter !== "all") {
+    const sf = stateFilter.toLowerCase();
+    pool = pool.filter(
+      (n) =>
+        (n.status || "").toLowerCase() === sf ||
+        (n.learning_state || "").toLowerCase() === sf ||
+        (n.project_state || "").toLowerCase() === sf ||
+        (n.hypothesis_state || "").toLowerCase() === sf
+    );
   }
   if (neighborsOnly && selectedId) {
     const allow = new Set<string>([selectedId]);
@@ -142,11 +172,12 @@ function selectGraphSubset(
   return { nodes: ranked.slice(0, maxNodes), total, truncated: true };
 }
 
-/** Posición de estación orbital sobre los 3 anillos del Ophanim para cada dominio */
+/** Posición de estación orbital sobre los 3 anillos del Ophanim para cada uno de los 12 macro-dominios */
 export function domainOrbitalStation(domain: string): [number, number, number] {
-  const meta = DOMAIN_META[domain] ?? DOMAIN_META.system;
-  const ringRadii = [10.6, 13.8, 16.8];
-  const r = ringRadii[meta.ringIndex] ?? 13.8;
+  const macroId = MACRO_DOMAIN_META[domain] ? domain : resolveMacroDomain(domain);
+  const meta = MACRO_DOMAIN_META[macroId] ?? MACRO_DOMAIN_META["library-memory"];
+  const ringRadii = [11.0, 14.4, 17.8];
+  const r = ringRadii[meta.ringIndex] ?? 14.4;
   const az = (meta.angleDeg * Math.PI) / 180;
   const el = meta.elevation;
   return [
@@ -163,11 +194,12 @@ export function computeLayout3D(params: {
   competencies: CompetencyTreeData | null;
   timeline: TimelineItem[];
   domainFilter: string;
+  stateFilter?: string;
   selectedId: string | null;
   neighborsOnly: boolean;
   maxNodes: number;
 }): Layout3DResult {
-  const { mode, graph, research, competencies, timeline, domainFilter, selectedId, neighborsOnly, maxNodes } = params;
+  const { mode, graph, research, competencies, timeline, domainFilter, stateFilter = "all", selectedId, neighborsOnly, maxNodes } = params;
 
   if (mode === "research-tree") {
     return buildResearchTree3D(research);
@@ -186,6 +218,7 @@ export function computeLayout3D(params: {
   const { nodes: subset, total, truncated } = selectGraphSubset(
     graph,
     domainFilter,
+    stateFilter,
     selectedId,
     neighborsOnly,
     maxNodes
@@ -212,46 +245,46 @@ export function computeLayout3D(params: {
   if (mode === "knowledge-universe") {
     return buildKnowledgeUniverse3D(subset, edges, total, truncated);
   }
-  return buildOphanimNexus3D(subset, edges, total, truncated);
+  return buildOphanimNexus3D(subset, edges, total, truncated, domainFilter === "all" && stateFilter === "all");
 }
 
 /**
  * MODO 1 — OPHANIM COGNITIVE NEXUS
- * Ojo central (0,0,0) -> Anillos orbitales -> Estaciones de dominio -> Dendritas neuronales -> Cúmulos de proyecto/conocimiento
+ * Ojo central (0,0,0) -> 3 Anillos orbitales -> 12 Macro-Dominios -> Dendritas neuronales -> Filamentos interdisciplinarios
  */
 function buildOphanimNexus3D(
   subset: ArchiveNode[],
   edges: Edge3DRecord[],
   totalBeforeCap: number,
-  truncated: boolean
+  truncated: boolean,
+  includeEmptyAnchors = true
 ): Layout3DResult {
   const nodes: Node3DRecord[] = [];
   const dendrites: DendriteFilament[] = [];
   const clusters: ClusterAnchor[] = [];
 
-  // Agrupar primero por dominio y sub-agrupar proyectos/investigaciones como cúmulos espaciales
+  // Agrupar por los 12 macro-dominios cognitivos (Sección 24)
   const byDomain = new Map<string, ArchiveNode[]>();
   for (const n of subset) {
-    const dom = DOMAIN_META[n.domain] ? n.domain : "system";
+    const dom = n.macro_domain && MACRO_DOMAIN_META[n.macro_domain] ? n.macro_domain : resolveMacroDomain(n.domain);
     const arr = byDomain.get(dom) ?? [];
     arr.push(n);
     byDomain.set(dom, arr);
   }
 
   const spreadScale = subset.length > 500 ? 1.55 : subset.length > 150 ? 1.25 : 1.0;
+  let crossFilamentCount = 0;
 
   for (const [dom, list] of byDomain.entries()) {
-    const meta = DOMAIN_META[dom] ?? DOMAIN_META.system;
+    const meta = MACRO_DOMAIN_META[dom] ?? MACRO_DOMAIN_META["library-memory"];
     const station = domainOrbitalStation(dom);
     const sx = station[0];
     const sy = station[1];
     const sz = station[2];
     const sLen = Math.hypot(sx, sy, sz) || 1;
-    // Dirección radial saliente desde el ojo central pasando por la estación del anillo
     const rx = sx / sLen;
     const ry = sy / sLen;
     const rz = sz / sLen;
-    // Base ortonormal local (tangent U, bitangent V) para expandir dendritas en 3D
     const ux = -rz;
     const uy = 0;
     const uz = rx;
@@ -263,23 +296,22 @@ function buildOphanimNexus3D(
     const by = rz * tx - rx * tz;
     const bz = rx * ty - ry * tx;
 
-    // Centro del cúmulo de dominio (dendrita primaria saliendo del anillo)
-    const trunkDist = (8.5 + Math.min(8, Math.sqrt(list.length) * 1.15)) * spreadScale;
+    const trunkDist = (8.2 + Math.min(8, Math.sqrt(list.length) * 1.15)) * spreadScale;
     const cx = sx + rx * trunkDist;
     const cy = sy + ry * trunkDist * 0.85;
     const cz = sz + rz * trunkDist;
 
     clusters.push({
       key: dom,
-      label: meta.label,
+      label: meta.shortLabel,
       color: meta.color,
       x: cx,
       y: cy,
       z: cz,
       count: list.length,
+      pendingDevelopment: false,
     });
 
-    // Filamento dendrítico primario desde la estación orbital al núcleo del cúmulo
     dendrites.push({
       from: [sx, sy, sz],
       via: [
@@ -292,13 +324,12 @@ function buildOphanimNexus3D(
       opacity: 0.52,
     });
 
-    // Ordenar para que hubs/proyectos ocupen el núcleo del cúmulo y hojas formen ramificaciones dendríticas
     const sorted = [...list].sort((a, b) => {
       const wA =
-        (a.entity_type === "research-project" || a.entity_type === "project" ? 50 : 0) +
+        (a.entity_type === "research-project" || a.entity_type === "project" || a.entity_type === "knowledge-domain" ? 50 : 0) +
         (a.degree || 0) * 3;
       const wB =
-        (b.entity_type === "research-project" || b.entity_type === "project" ? 50 : 0) +
+        (b.entity_type === "research-project" || b.entity_type === "project" || b.entity_type === "knowledge-domain" ? 50 : 0) +
         (b.degree || 0) * 3;
       return wB - wA || a.id.localeCompare(b.id);
     });
@@ -306,22 +337,25 @@ function buildOphanimNexus3D(
     const goldenAngle = 2.399963229728653;
     const nCount = sorted.length;
     sorted.forEach((n, idx) => {
-      const isProjectHub = n.entity_type === "research-project" || n.entity_type === "project";
+      const isProjectHub =
+        n.entity_type === "research-project" ||
+        n.entity_type === "project" ||
+        n.entity_type === "knowledge-domain";
       const isContra = n.entity_type === "contradiction";
-      const isVal = Boolean(n.validated) && n.status === "validated";
-      const stVis = STATUS_VISUALS[(n.status || "").toLowerCase()] ?? STATUS_VISUALS.pending;
+      const isVal = Boolean(n.validated) && (n.status === "validated" || n.status === "demonstrated-competency");
+      const effStatus = (n.project_state || n.learning_state || n.status || "pending").toLowerCase();
+      const stVis = STATUS_VISUALS[effStatus] ?? STATUS_VISUALS[(n.status || "").toLowerCase()] ?? STATUS_VISUALS.pending;
+      const nodeColor = isContra ? NEXUS_PALETTE.contradiction : DOMAIN_META[n.domain]?.color ?? meta.color;
 
       let px: number;
       let py: number;
       let pz: number;
 
       if (idx === 0 && (isProjectHub || nCount > 2)) {
-        // Núcleo principal del cúmulo
         px = cx;
         py = cy;
         pz = cz;
       } else {
-        // Distribución orgánica en ramas dendríticas helicoidales 3D (espiral de Fibonacci + proyección radial)
         const frac = (idx + 0.6) / Math.max(1, nCount);
         const branchDepth = (2.6 + Math.pow(frac, 0.72) * (6.8 + Math.min(12, Math.sqrt(nCount) * 1.4))) * spreadScale;
         const theta = idx * goldenAngle + unitRand(n.id, 1) * 0.25;
@@ -333,7 +367,6 @@ function buildOphanimNexus3D(
         py = cy + ry * radialLift + ty * ox + by * oy;
         pz = cz + rz * radialLift + tz * ox + bz * oy;
 
-        // Ramificación dendrítica del núcleo hacia los nodos principales (limitar en grafos masivos para nitidez)
         if (idx < 28 || isProjectHub || isContra) {
           dendrites.push({
             from: [cx, cy, cz],
@@ -343,9 +376,32 @@ function buildOphanimNexus3D(
               (cz + pz) * 0.5 + tz * ((idx % 2 === 0 ? -1 : 1) * 0.8),
             ],
             to: [px, py, pz],
-            color: isContra ? NEXUS_PALETTE.contradiction : meta.color,
+            color: isContra ? NEXUS_PALETTE.contradiction : nodeColor,
             opacity: nCount > 200 ? 0.2 : 0.34,
           });
+        }
+      }
+
+      // Filamentos interdisciplinarios curvos hacia estaciones orbitales de dominios secundarios (sin duplicar notas)
+      const secMacros =
+        n.secondary_macro_domains ??
+        Array.from(new Set((n.secondary_domains ?? []).map((sd) => resolveMacroDomain(sd)).filter((m) => m !== dom)));
+      if (secMacros.length > 0 && crossFilamentCount < 140) {
+        for (const sm of secMacros.slice(0, 3)) {
+          if (sm === dom) continue;
+          const [tx2, ty2, tz2] = domainOrbitalStation(sm);
+          const midX = (px + tx2) * 0.5;
+          const midY = (py + ty2) * 0.5 + 3.2;
+          const midZ = (pz + tz2) * 0.5;
+          dendrites.push({
+            from: [px, py, pz],
+            via: [midX * 0.72, midY, midZ * 0.72],
+            to: [tx2, ty2, tz2],
+            color: MACRO_DOMAIN_META[sm]?.color ?? NEXUS_PALETTE.interdisciplinaryFilament,
+            opacity: 0.24,
+            crossDomain: true,
+          });
+          crossFilamentCount++;
         }
       }
 
@@ -366,8 +422,8 @@ function buildOphanimNexus3D(
         rel_path: n.rel_path,
         domain: dom,
         entity_type: n.entity_type,
-        status: n.status || "pending",
-        color: isContra ? NEXUS_PALETTE.contradiction : meta.color,
+        status: effStatus,
+        color: nodeColor,
         statusColor: stVis.color,
         statusSymbol: stVis.symbol,
         x: px,
@@ -378,10 +434,32 @@ function buildOphanimNexus3D(
         isHub: isProjectHub || (n.degree || 0) >= 5,
         isContradiction: isContra,
         isValidated: isVal,
-        sublabel: `${meta.label} · ${n.entity_type}`,
+        sublabel: `${meta.shortLabel} · ${stVis.label}`,
         raw: n,
       });
     });
+  }
+
+  // Dominios vacíos aparecen únicamente como anclajes estructurales "Pendiente de desarrollo" (cero nodos ficticios)
+  if (includeEmptyAnchors) {
+    for (const md of MACRO_DOMAIN_LIST) {
+      if (byDomain.has(md.id)) continue;
+      const [sx, sy, sz] = domainOrbitalStation(md.id);
+      const sLen = Math.hypot(sx, sy, sz) || 1;
+      const cx = sx + (sx / sLen) * 5.2;
+      const cy = sy + (sy / sLen) * 4.4;
+      const cz = sz + (sz / sLen) * 5.2;
+      clusters.push({
+        key: md.id,
+        label: `${md.shortLabel} · Pendiente de desarrollo`,
+        color: md.color,
+        x: cx,
+        y: cy,
+        z: cz,
+        count: 0,
+        pendingDevelopment: true,
+      });
+    }
   }
 
   return { nodes, edges, dendrites, clusters, totalBeforeCap, truncated };

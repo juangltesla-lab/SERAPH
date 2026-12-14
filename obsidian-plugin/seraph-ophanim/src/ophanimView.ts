@@ -10,11 +10,14 @@ import {
   DOMAIN_META,
   GraphicsQuality,
   GraphSnapshot,
+  INDEPENDENT_STATE_FILTERS,
   InspectorMode,
+  MACRO_DOMAIN_LIST,
   normalizeViewMode,
   OphanimPluginSettings,
   RELATION_OPTIONS,
   ResearchTreeData,
+  resolveMacroDomain,
   STATUS_VISUALS,
   TimelineItem,
 } from "./types";
@@ -38,6 +41,7 @@ export class OphanimView extends ItemView {
   private isFullscreen = false;
 
   private domainFilter = "all";
+  private stateFilter = "all";
   private selectedId: string | null = null;
 
   private dashboardData: DashboardSummary | null = null;
@@ -144,11 +148,10 @@ export class OphanimView extends ItemView {
       }
     });
 
-    this.domainSelectEl = rightGrp.createEl("select", { cls: "seraph-mini-select", title: "Filtrar dominio" });
-    this.domainSelectEl.createEl("option", { value: "all", text: "Dominios" });
-    for (const [dom, meta] of Object.entries(DOMAIN_META)) {
-      if (dom === "seraph-memory") continue;
-      this.domainSelectEl.createEl("option", { value: dom, text: meta.label });
+    this.domainSelectEl = rightGrp.createEl("select", { cls: "seraph-mini-select", title: "Filtrar macro-dominio (12 regiones)" });
+    this.domainSelectEl.createEl("option", { value: "all", text: "12 Dominios" });
+    for (const md of MACRO_DOMAIN_LIST) {
+      this.domainSelectEl.createEl("option", { value: md.id, text: md.shortLabel });
     }
     this.domainSelectEl.addEventListener("change", () => {
       this.domainFilter = this.domainSelectEl.value;
@@ -586,8 +589,12 @@ export class OphanimView extends ItemView {
     const nodesN = dash?.graph_stats.substantive_nodes ?? this.graphData?.node_count ?? 0;
     const edgesN = dash?.graph_stats.relations ?? this.graphData?.edge_count ?? 0;
     const resN = dash?.active_research.length ?? 0;
-    const valMs = this.researchData?.progress.validated_milestones ?? 0;
-    const totMs = this.researchData?.progress.total_milestones ?? 0;
+    const primaryRes =
+      this.researchData && this.researchData.progress.total_milestones > 0
+        ? this.researchData.progress
+        : dash?.active_research.find((r) => r.progress.total_milestones > 0)?.progress ?? this.researchData?.progress;
+    const valMs = primaryRes?.validated_milestones ?? 0;
+    const totMs = primaryRes?.total_milestones ?? 0;
     const ctrN = dash?.contradictions.length ?? 0;
     const fpsTxt = this.lastPerf ? ` · ${this.lastPerf.fps} FPS` : "";
     const syncLabel = this.seraphConnected ? "Live" : "Local";
@@ -712,6 +719,66 @@ export class OphanimView extends ItemView {
 
     if (!dash) return;
 
+    // Filtro rápido por los 10 estados independientes (Sección 25)
+    const stCard = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
+    stCard.createDiv({ cls: "seraph-card-h", text: "Filtro por estado independiente" });
+    const chipRow = stCard.createDiv({ cls: "seraph-badge-row" });
+    for (const [stKey, stLabel] of INDEPENDENT_STATE_FILTERS) {
+      const chip = chipRow.createEl("button", {
+        cls: `seraph-state-chip ${this.stateFilter === stKey ? "active" : ""}`,
+        text: stLabel,
+      });
+      chip.addEventListener("click", () => {
+        this.stateFilter = stKey;
+        this.scene3d?.setStateFilter(stKey);
+        this.renderInspector();
+      });
+    }
+
+    // Guía anti-dispersión y enfoque (Sección 25 — sin porcentaje global de conocimiento)
+    if (dash.focus_guidance) {
+      const fg = dash.focus_guidance;
+      const fgCard = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
+      fgCard.createDiv({ cls: "seraph-card-h", text: "Priorización y enfoque" });
+      fgCard.createDiv({ cls: "seraph-meta-line", text: fg.recommendation });
+      if (fg.high_leverage_prerequisites?.length) {
+        fgCard.createDiv({
+          cls: "seraph-muted-xs",
+          text: `Prerrequisitos clave: ${fg.high_leverage_prerequisites.slice(0, 3).map((b) => b.title).join(" · ")}`,
+        });
+      }
+      if (fg.suspended_items?.length) {
+        fgCard.createDiv({
+          cls: "seraph-muted-xs",
+          text: `Suspendidos (${fg.suspended_items.length}): ${fg.suspended_items.slice(0, 3).map((s) => s.title).join(", ")}`,
+        });
+      }
+    }
+
+    // Mapa de los 12 macro-dominios cognitivos (Sección 24)
+    if (dash.macro_domains?.length) {
+      const domCard = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
+      domCard.createDiv({ cls: "seraph-card-h", text: "12 Macro-Dominios Cognitivos" });
+      for (const md of dash.macro_domains) {
+        const row = domCard.createDiv({ cls: "seraph-list-item" });
+        const dot = row.createSpan({ text: md.pending_development ? "◌" : "●" });
+        dot.style.color = md.color;
+        row.createSpan({ cls: "seraph-item-title", text: md.label });
+        row.createSpan({
+          cls: "seraph-badge",
+          text: md.pending_development
+            ? "Pendiente"
+            : `${md.primary_documents}${md.interdisciplinary_links ? ` +${md.interdisciplinary_links}↔` : ""}`,
+        });
+        row.addEventListener("click", () => {
+          this.domainFilter = md.id;
+          if (this.domainSelectEl) this.domainSelectEl.value = md.id;
+          this.scene3d?.setDomainFilter(md.id);
+          this.pushWorkspaceContext();
+        });
+      }
+    }
+
     // Investigaciones activas
     const resCard = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
     resCard.createDiv({ cls: "seraph-card-h", text: `Investigaciones activas (${dash.active_research.length})` });
@@ -780,8 +847,9 @@ export class OphanimView extends ItemView {
     }
 
     const card = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
-    const meta = DOMAIN_META[nd.domain] ?? DOMAIN_META.system;
-    const vis = STATUS_VISUALS[(nd.status || "").toLowerCase()] ?? STATUS_VISUALS.pending;
+    const meta = DOMAIN_META[nd.domain] ?? DOMAIN_META[resolveMacroDomain(nd.domain)] ?? DOMAIN_META.system;
+    const effStatus = (nd.project_state || nd.learning_state || nd.status || "pending").toLowerCase();
+    const vis = STATUS_VISUALS[effStatus] ?? STATUS_VISUALS[(nd.status || "").toLowerCase()] ?? STATUS_VISUALS.pending;
 
     card.createDiv({ cls: "seraph-card-h", text: nd.title });
     const badges = card.createDiv({ cls: "seraph-badge-row" });
@@ -792,8 +860,29 @@ export class OphanimView extends ItemView {
     const sB = badges.createSpan({ cls: "seraph-badge", text: `${vis.symbol} ${vis.label}` });
     sB.style.color = vis.color;
 
+    if (nd.secondary_domains?.length) {
+      const secRow = card.createDiv({ cls: "seraph-badge-row" });
+      secRow.createSpan({ cls: "seraph-muted-xs", text: "Transversal:" });
+      for (const sd of nd.secondary_domains) {
+        const sm = DOMAIN_META[sd] ?? DOMAIN_META[resolveMacroDomain(sd)];
+        const b = secRow.createSpan({ cls: "seraph-badge", text: sm?.label ?? sd });
+        if (sm?.color) b.style.borderColor = `${sm.color}88`;
+      }
+    }
+
     card.createDiv({ cls: "seraph-meta-line", text: `ID: ${nd.id}` });
     card.createDiv({ cls: "seraph-meta-line", text: `Ruta: ${nd.rel_path}` });
+    if (nd.learning_state) {
+      const lv = STATUS_VISUALS[nd.learning_state]?.label ?? nd.learning_state;
+      card.createDiv({ cls: "seraph-meta-line", text: `Estado de aprendizaje: ${lv}` });
+    }
+    if (nd.project_state) {
+      const pv = STATUS_VISUALS[nd.project_state]?.label ?? nd.project_state;
+      card.createDiv({ cls: "seraph-meta-line", text: `Estado de proyecto: ${pv}` });
+    }
+    if (nd.hypothesis_state) {
+      card.createDiv({ cls: "seraph-meta-line", text: `Estado de hipótesis: ${nd.hypothesis_state}` });
+    }
     card.createDiv({ cls: "seraph-meta-line", text: `Estado epistémico: ${nd.epistemic_status}` });
     card.createDiv({ cls: "seraph-meta-line", text: `Validado: ${nd.validated ? "Sí (con evidencia)" : "No"} · Origen: ${nd.provenance || "no declarado"}` });
     if (nd.updated) card.createDiv({ cls: "seraph-meta-line", text: `Modificado: ${nd.updated}` });
@@ -892,9 +981,8 @@ export class OphanimView extends ItemView {
       nType.createEl("option", { value: t, text: t });
     }
     const nDom = noteCard.createEl("select", { cls: "seraph-select full" });
-    for (const [dom, meta] of Object.entries(DOMAIN_META)) {
-      if (dom === "seraph-memory") continue;
-      nDom.createEl("option", { value: dom, text: meta.label });
+    for (const md of MACRO_DOMAIN_LIST) {
+      nDom.createEl("option", { value: md.id, text: md.label });
     }
     const nBody = noteCard.createEl("textarea", { cls: "seraph-textarea", placeholder: "Contenido o formulación…" });
     const nBtn = noteCard.createEl("button", { cls: "seraph-btn primary full", text: "Crear entidad" });
@@ -920,11 +1008,19 @@ export class OphanimView extends ItemView {
       const folderMap: Record<string, string> = {
         physics: "02_Physics",
         mathematics: "03_Mathematics",
+        astronomy: "02_Physics/Astronomy & Astrophysics",
+        photonics: "02_Physics/Optics & Photonics",
         engineering: "04_Engineering",
+        electronics: "04_Engineering/Electronics & Embedded",
+        computing: "04_Engineering/Computing",
+        ai: "04_Engineering/AI & ML",
+        "emerging-tech": "05_Research/Emerging & Neuroscience",
         research: "05_Research",
+        "research-projects": "05_Research",
         projects: "06_Projects",
         academic: "07_Academic",
         library: "08_Library",
+        "library-memory": "08_Library",
         "cognitive-memory": "09_Cognitive Memory",
         system: "01_Inbox",
       };
@@ -968,6 +1064,33 @@ export class OphanimView extends ItemView {
         new Notice("Relación semántica creada.");
         rDst.value = "";
         rJust.value = "";
+        await this.refreshData();
+      }
+    });
+
+    const rlCard = this.inspectorBodyEl.createDiv({ cls: "seraph-card" });
+    rlCard.createDiv({ cls: "seraph-card-h", text: "Abrir nueva línea de investigación" });
+    const rlTopic = rlCard.createEl("input", { cls: "seraph-input", placeholder: "Ej. Gravedad cuántica" });
+    const rlState = rlCard.createEl("select", { cls: "seraph-select full" });
+    rlState.createEl("option", { value: "exploratory-interest", text: "Interés exploratorio" });
+    rlState.createEl("option", { value: "active-research", text: "Investigación activa" });
+    rlState.createEl("option", { value: "pending-study", text: "Pendiente de estudio" });
+    const rlBtn = rlCard.createEl("button", { cls: "seraph-btn primary full", text: "Crear línea en Neural Archive" });
+    rlBtn.addEventListener("click", async () => {
+      const topic = rlTopic.value.trim();
+      if (!topic) return;
+      if (!this.seraphConnected) {
+        new Notice("Conecta SERAPH Runtime para crear líneas con sincronización completa.");
+        return;
+      }
+      const res = await this.deps.client.createResearchLine({
+        topic,
+        domain: "research",
+        status: rlState.value,
+      });
+      if (res?.ok) {
+        new Notice(`Línea abierta: ${String(res.title || topic)}`);
+        rlTopic.value = "";
         await this.refreshData();
       }
     });

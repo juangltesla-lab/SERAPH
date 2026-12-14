@@ -23,12 +23,13 @@ import {
   ArchiveNode,
   ArchiveViewMode,
   CompetencyTreeData,
-  DOMAIN_META,
   GraphicsQuality,
   GraphSnapshot,
+  MACRO_DOMAIN_LIST,
   NEXUS_PALETTE,
   OphanimGestureBridge,
   ResearchTreeData,
+  resolveMacroDomain,
   TimelineItem,
 } from "./types";
 
@@ -189,6 +190,7 @@ export class Ophanim3DScene {
   private reducedMotion = false;
   private showLabels = true;
   private domainFilter = "all";
+  private stateFilter = "all";
   private maxNodes = 1500;
   private neighborsOnly = false;
   private selectedId: string | null = null;
@@ -352,9 +354,9 @@ export class Ophanim3DScene {
 
   private buildOphanimRings(): void {
     const configs = [
-      { r: 10.6, tube: 0.085, color: NEXUS_PALETTE.primaryEnergy, rx: 0.42, ry: 0.25, rz: 0.15, eyes: 12 },
-      { r: 13.8, tube: 0.075, color: NEXUS_PALETTE.secondaryFilaments, rx: -0.58, ry: 0.65, rz: -0.22, eyes: 16 },
-      { r: 16.8, tube: 0.06, color: NEXUS_PALETTE.research, rx: 0.92, ry: -0.35, rz: 0.48, eyes: 18 },
+      { r: 11.0, tube: 0.085, color: NEXUS_PALETTE.primaryEnergy, rx: 0.42, ry: 0.25, rz: 0.15, eyes: 12 },
+      { r: 14.4, tube: 0.075, color: NEXUS_PALETTE.secondaryFilaments, rx: -0.58, ry: 0.65, rz: -0.22, eyes: 16 },
+      { r: 17.8, tube: 0.06, color: NEXUS_PALETTE.research, rx: 0.92, ry: -0.35, rz: 0.48, eyes: 18 },
     ];
 
     const miniEyeGeo = new THREE.SphereGeometry(0.19, 10, 8);
@@ -414,15 +416,14 @@ export class Ophanim3DScene {
       this.ringsGroup.add(holder);
     }
 
-    // Estaciones de dominio fijas (anclaje estable de dendritas reales)
+    // 12 estaciones orbitales de macro-dominios cognitivos (4 por anillo, anclaje estable)
     const stGeo = new THREE.OctahedronGeometry(0.36, 0);
-    for (const [dom, meta] of Object.entries(DOMAIN_META)) {
-      if (dom === "seraph-memory") continue;
-      const [sx, sy, sz] = domainOrbitalStation(dom);
+    for (const md of MACRO_DOMAIN_LIST) {
+      const [sx, sy, sz] = domainOrbitalStation(md.id);
       const stMat = new THREE.MeshBasicMaterial({
-        color: new THREE.Color(meta.color),
+        color: new THREE.Color(md.color),
         transparent: true,
-        opacity: 0.7,
+        opacity: 0.72,
         blending: THREE.AdditiveBlending,
       });
       const stMesh = new THREE.Mesh(stGeo, stMat);
@@ -643,6 +644,14 @@ export class Ophanim3DScene {
     }
   }
 
+  setStateFilter(state: string): void {
+    const next = state || "all";
+    if (this.stateFilter !== next) {
+      this.stateFilter = next;
+      this.rebuildSceneGeometry(false);
+    }
+  }
+
   setMaxNodes(n: number): void {
     this.maxNodes = Math.max(80, Math.min(12000, Math.round(n)));
     this.rebuildSceneGeometry(false);
@@ -798,7 +807,8 @@ export class Ophanim3DScene {
   }
 
   focusDomain(domain: string): boolean {
-    const anchor = this.layout.clusters.find((c) => c.key === domain);
+    const macro = resolveMacroDomain(domain);
+    const anchor = this.layout.clusters.find((c) => c.key === domain || c.key === macro);
     if (!anchor) return false;
     const target = new THREE.Vector3(anchor.x, anchor.y, anchor.z);
     const offset = target.clone().normalize().multiplyScalar(22);
@@ -907,6 +917,7 @@ export class Ophanim3DScene {
       competencies: this.competencyData,
       timeline: this.timelineData,
       domainFilter: this.domainFilter,
+      stateFilter: this.stateFilter,
       selectedId: this.selectedId,
       neighborsOnly: this.neighborsOnly,
       maxNodes: this.maxNodes,
@@ -1046,6 +1057,23 @@ export class Ophanim3DScene {
       });
       this.dendriteLines = new THREE.LineSegments(dGeo, dMat);
       this.knowledgeGroup.add(this.dendriteLines);
+    }
+
+    // Anclajes estructurales huecos para dominios vacíos ("Pendiente de desarrollo", cero nodos documentales falsos)
+    const emptyAnchors = this.layout.clusters.filter((c) => c.pendingDevelopment);
+    if (emptyAnchors.length > 0 && this.mode === "ophanim") {
+      const wireGeo = new THREE.OctahedronGeometry(1.15, 0);
+      for (const ea of emptyAnchors) {
+        const wireMat = new THREE.MeshBasicMaterial({
+          color: new THREE.Color(ea.color),
+          wireframe: true,
+          transparent: true,
+          opacity: 0.42,
+        });
+        const mesh = new THREE.Mesh(wireGeo, wireMat);
+        mesh.position.set(ea.x, ea.y, ea.z);
+        this.knowledgeGroup.add(mesh);
+      }
     }
 
     // Filamentos semánticos curvos Bézier 3D

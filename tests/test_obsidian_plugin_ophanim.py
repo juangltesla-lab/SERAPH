@@ -109,6 +109,41 @@ class ObsidianPluginOphanimTests(unittest.TestCase):
         self.assertIn("vaultReader.getResearchTree(", view_src)
         self.assertIn("vaultReader.getCompetencyTree()", view_src)
 
+        # Secciones 24 y 25: 12 macro-dominios, filamentos transversales, anclajes vacíos y 10 estados independientes
+        for md in (
+            "physics",
+            "mathematics",
+            "astronomy",
+            "research-projects",
+            "engineering",
+            "electronics",
+            "computing",
+            "ai",
+            "photonics",
+            "emerging-tech",
+            "academic",
+            "library-memory",
+        ):
+            self.assertIn(f'"{md}"', types_src, f"Falta macro-dominio {md} en types.ts")
+        for st in (
+            "exploratory-interest",
+            "pending-study",
+            "in-training",
+            "in-application",
+            "active-research",
+            "demonstrated-competency",
+            "blocked",
+            "suspended",
+            "completed",
+            "discarded",
+        ):
+            self.assertIn(st, types_src, f"Falta estado independiente {st} en types.ts")
+        self.assertIn("crossDomain", layouts_src)
+        self.assertIn("pendingDevelopment", layouts_src)
+        self.assertIn("secondary_domains", reader_src)
+        self.assertIn("setStateFilter", scene_src)
+        self.assertIn("12 Macro-Dominios Cognitivos", view_src)
+
 
 if __name__ == "__main__":
     unittest.main()

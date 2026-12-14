@@ -352,6 +352,10 @@ export class SeraphArchiveClient {
     return this.reqJson("POST", "/api/archive/notes", payload);
   }
 
+  async createResearchLine(payload: Record<string, unknown>): Promise<Record<string, unknown> | null> {
+    return this.reqJson("POST", "/api/archive/research-lines", payload);
+  }
+
   async createMilestone(projectId: string, payload: Record<string, unknown>): Promise<Record<string, unknown> | null> {
     return this.reqJson("POST", `/api/archive/projects/${encodeURIComponent(projectId)}/milestones`, payload);
   }
