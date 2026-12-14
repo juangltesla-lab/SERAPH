@@ -392,8 +392,21 @@ export class SeraphArchiveClient {
     return this.reqJson<CompetencyTreeData>("GET", `/api/archive/competencies${q}`);
   }
 
-  async getTimeline(): Promise<{ ok: boolean; items: TimelineItem[] } | null> {
-    return this.reqJson("GET", "/api/archive/timeline?limit=160");
+  async getTimeline(filter?: Record<string, string> | null): Promise<{
+    ok: boolean;
+    items: TimelineItem[];
+    filter?: Record<string, string>;
+    filter_applied?: boolean;
+    initial_state_only?: boolean;
+  } | null> {
+    const params = new URLSearchParams({ limit: "160" });
+    if (filter) {
+      for (const k of ["project_id", "note_id", "domain", "entity_type", "relation", "date_from", "date_to", "status"]) {
+        const v = String(filter[k] || "").trim();
+        if (v) params.set(k, v);
+      }
+    }
+    return this.reqJson("GET", `/api/archive/timeline?${params.toString()}`);
   }
 
   async getRecentEvents(sinceSeq = 0, limit = 60): Promise<{ ok: boolean; events: ArchiveEventEnvelope[] } | null> {

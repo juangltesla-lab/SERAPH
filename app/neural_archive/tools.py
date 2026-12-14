@@ -243,6 +243,33 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
             msg = "Obsidian no está conectado; no puedo comprobar el documento activo en vivo."
         return _wrap(res, msg)
 
+    async def h_get_timeline(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        eng = _eng(ctx)
+        res = eng.get_timeline(
+            limit=int(args.get("limit") or 80),
+            project_id=args.get("project_id"),
+            note_id=args.get("note_id"),
+            domain=args.get("domain"),
+            entity_type=args.get("entity_type"),
+            relation=args.get("relation"),
+            date_from=args.get("date_from"),
+            date_to=args.get("date_to"),
+            status=args.get("status"),
+        )
+        flt = res.get("filter") or {}
+        cnt = int(res.get("count") or 0)
+        if flt:
+            scope = flt.get("project_id") or flt.get("note_id") or flt.get("domain") or "filtro activo"
+            if cnt == 0:
+                msg = f"No hay eventos registrados todavía para el filtro {scope}."
+            elif res.get("initial_state_only"):
+                msg = f"La cronología filtrada tiene {cnt} registro(s) iniciales reales (creación reciente, sin hitos históricos todavía)."
+            else:
+                msg = f"Cronología filtrada recuperada con {cnt} registros reales."
+        else:
+            msg = f"Cronología general recuperada con {cnt} registros."
+        return _wrap(res, msg)
+
     async def h_create_research_line(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         res = _eng(ctx).create_research_line(
             str(args.get("topic") or ""),
@@ -1059,6 +1086,27 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
             },
             handler=h_get_active_note,
         ),
+        ToolSpec(
+            name="archive.get_timeline",
+            family="archive",
+            permission="reversible",
+            description="Obtiene la cronología real de Neural Archive con filtrado contextual por project_id, note_id, domain, entity_type, relation, status o rango de fechas.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "note_id": {"type": "string"},
+                    "domain": {"type": "string"},
+                    "entity_type": {"type": "string"},
+                    "relation": {"type": "string"},
+                    "status": {"type": "string"},
+                    "date_from": {"type": "string"},
+                    "date_to": {"type": "string"},
+                    "limit": {"type": "integer"},
+                },
+            },
+            handler=h_get_timeline,
+        ),
     ]
     for spec in tools:
         registry.register(spec)
@@ -1587,7 +1635,7 @@ def _wake_workspace(eng: NeuralArchiveEngine) -> None:
 
 
 def _confirmed_view(eng: NeuralArchiveEngine, result: dict[str, Any], timeout: float = 3.0) -> bool:
-    """Exigir un contexto nuevo de Ophanim posterior a la solicitud."""
+    """Exigir un contexto nuevo de Ophanim posterior a la solicitud (incluyendo verificación real de timeline_filter)."""
     mode = {"graph": "neural-brain", "dashboard": "ophanim"}.get(result["view_id"], result["view_id"])
     deadline = time.monotonic() + timeout
     while True:
@@ -1599,6 +1647,9 @@ def _confirmed_view(eng: NeuralArchiveEngine, result: dict[str, Any], timeout: f
                     and eng.events.obsidian_connected):
                 if "scene" in payload:
                     result["scene"] = payload["scene"]
+                if "timeline_filter" in payload:
+                    result["filter"] = payload["timeline_filter"]
+                    result["filter_applied"] = bool(payload["timeline_filter"])
                 return True
         if time.monotonic() >= deadline:
             return False

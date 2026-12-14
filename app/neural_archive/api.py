@@ -103,9 +103,27 @@ def archive_graph(
 @router.get("/api/archive/timeline")
 def archive_timeline(
     limit: int = Query(default=80, ge=1, le=300),
+    project_id: str | None = Query(default=None),
+    note_id: str | None = Query(default=None),
+    domain: str | None = Query(default=None),
+    entity_type: str | None = Query(default=None),
+    relation: str | None = Query(default=None),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    status: str | None = Query(default=None),
     engine: NeuralArchiveEngine = Depends(_require_local_auth),
 ) -> dict[str, Any]:
-    return engine.get_timeline(limit=limit)
+    return engine.get_timeline(
+        limit=limit,
+        project_id=project_id,
+        note_id=note_id,
+        domain=domain,
+        entity_type=entity_type,
+        relation=relation,
+        date_from=date_from,
+        date_to=date_to,
+        status=status,
+    )
 
 
 @router.post("/api/archive/sync")

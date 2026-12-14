@@ -315,7 +315,8 @@ class NeuralArchiveEngine:
             raise ValueError("Toda nota nueva requiere un título (`title`).")
 
         entity_type = normalize_entity_type(data.get("type") or data.get("entity_type") or "concept")
-        domain = str(data.get("domain") or "").strip().lower()
+        from .schema import normalize_domain_id
+        domain = normalize_domain_id(data.get("domain") or "")
         rel_path = str(data.get("rel_path") or data.get("path") or "").strip().replace("\\", "/")
 
         if not rel_path:
@@ -335,12 +336,54 @@ class NeuralArchiveEngine:
         raw_rels = data.get("relations") or []
         norm_rels = [r for r in (normalize_relation_entry(x) for x in raw_rels) if r is not None]
 
+        # Resolución canónica del campo `project`: evitar slugs inventados no indexados (Sección 6)
+        raw_proj = str(data.get("project") or "").strip()
+        resolved_project: str | None = raw_proj or None
+        if raw_proj:
+            direct_proj = self.indexer.get_note(raw_proj)
+            if direct_proj is not None:
+                resolved_project = direct_proj["note_id"]
+            else:
+                # Buscar coincidencia canónica entre los proyectos/investigaciones reales indexados (sin sensibilidad a tildes)
+                import unicodedata as _ud
+                def _fold_toks(s: str) -> str:
+                    return "".join(c for c in _ud.normalize("NFD", str(s or "").lower()) if not _ud.combining(c))
+                cand_tokens = {t for t in re.split(r"[^a-z0-9]+", _fold_toks(raw_proj)) if len(t) >= 3}
+                best_pid = ""
+                best_score = 0
+                for pr in self.indexer.list_notes(include_archived=False, include_templates=False, include_index_boiler=False, limit=400):
+                    if pr.get("entity_type") not in {"research-project", "project"}:
+                        continue
+                    hay = _fold_toks(f"{pr.get('note_id','')} {pr.get('title','')}")
+                    score = sum(1 for tok in cand_tokens if tok in hay)
+                    if score > best_score:
+                        best_score = score
+                        best_pid = pr["note_id"]
+                if best_pid and best_score >= max(1, min(2, len(cand_tokens))):
+                    resolved_project = best_pid
+            # Garantizar relación explícita `belongs_to` hacia el proyecto canónico si existe en índice
+            if resolved_project and self.indexer.get_note(resolved_project) is not None and resolved_project != note_id:
+                already_linked = any(
+                    r.get("target") == resolved_project and r.get("relation") == "belongs_to"
+                    for r in norm_rels
+                )
+                if not already_linked:
+                    norm_rels.append(
+                        {
+                            "target": resolved_project,
+                            "relation": "belongs_to",
+                            "justification": f"Vinculado canónicamente al proyecto {resolved_project}.",
+                            "ai_proposed": False,
+                            "verified": True,
+                        }
+                    )
+
         meta: dict[str, Any] = {
             "title": title,
             "id": note_id,
             "type": entity_type,
             "domain": domain,
-            "project": data.get("project") or None,
+            "project": resolved_project,
             "status": str(data.get("status") or "pending").strip().lower(),
             "epistemic_status": str(data.get("epistemic_status") or "unclassified").strip().lower(),
             "ai_generated": bool(data.get("ai_generated", actor == "seraph")),
@@ -386,10 +429,26 @@ class NeuralArchiveEngine:
         )
         self.sync_incremental()
         nd = self._node_delta(note_id)
+        _, disk_path = self.vault_io.resolve_safe_path(res["rel_path"])
+        indexed_rec = self.indexer.get_note(note_id)
+        file_exists_on_disk = bool(disk_path.is_file())
+        indexed_ok = indexed_rec is not None
         self.events.publish("note.created", {"note_id": note_id, "rel_path": res["rel_path"], "title": title, "node": nd}, entity_id=note_id, source=actor, revision=res["revision"])
         self.events.publish("entity.created", {"note_id": note_id, "entity_type": entity_type, "domain": domain, "node": nd}, entity_id=note_id, source=actor, revision=res["revision"])
         self.events.publish("graph.updated", {"incremental": True, "added_nodes": [nd] if nd else [], "updated_nodes": [], "removed_ids": []}, entity_id=note_id, source=actor, revision=res["revision"])
-        return {**res, "note_id": note_id, "title": title, "domain": domain, "entity_type": entity_type}
+        return {
+            **res,
+            "note_id": note_id,
+            "title": title,
+            "domain": domain,
+            "secondary_domains": meta.get("secondary_domains") or [],
+            "project": resolved_project,
+            "entity_type": entity_type,
+            "file_exists_on_disk": file_exists_on_disk,
+            "indexed": indexed_ok,
+            "relations_indexed": len(norm_rels),
+            "graph_updated": bool(nd is not None),
+        }
 
     def update_note(
         self,
@@ -612,11 +671,12 @@ class NeuralArchiveEngine:
         actor: str = "seraph",
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Abre dinámicamente una nueva línea de investigación científica sin inventar resultados (Sección 26)."""
+        """Abre dinámicamente una nueva línea de investigación científica sin inventar resultados (Sección 26 y V2 Sec. 6)."""
+        from .schema import normalize_domain_id
         clean_topic = str(topic or "").strip()
         if not clean_topic:
             raise ValueError("Se requiere el nombre o tema de la línea de investigación (`topic`).")
-        dom_clean = str(domain or "research").strip().lower()
+        dom_clean = normalize_domain_id(domain or "research", default="research")
         sec_doms = normalize_domain_list(secondary_domains or [], primary=dom_clean)
         if dom_clean != "research" and "research" not in sec_doms:
             sec_doms.append("research")
@@ -1582,27 +1642,147 @@ class NeuralArchiveEngine:
             "session_policy": self.sessions.get_policy(),
         }
 
-    def get_timeline(self, *, limit: int = 80) -> dict[str, Any]:
-        notes = self.indexer.list_notes(include_templates=False, include_index_boiler=False, limit=limit)
-        items = [
-            {
-                "id": n["note_id"],
-                "title": n["title"],
-                "rel_path": n["rel_path"],
-                "domain": n["domain"],
-                "color": n["color"],
-                "entity_type": n["entity_type"],
-                "status": n["status"],
-                "project": n["project"],
-                "date": n["updated"] or n["created"] or "",
-                "created": n["created"],
-                "updated": n["updated"],
-            }
-            for n in notes
-            if n["updated"] or n["created"]
-        ]
+    def get_timeline(
+        self,
+        *,
+        limit: int = 80,
+        project_id: str | None = None,
+        note_id: str | None = None,
+        domain: str | None = None,
+        entity_type: str | None = None,
+        relation: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        """Devuelve la línea de tiempo real de la bóveda con filtrado contextual verificable (Sección 7).
+
+        JAMÁS inventa hitos ni fechas retrospectivas: si una investigación acaba de crearse,
+        devuelve únicamente sus registros reales y marca `initial_state_only=True`.
+        """
+        from .schema import normalize_domain_id, resolve_macro_domain
+
+        all_notes = self.indexer.list_notes(include_templates=False, include_index_boiler=False, limit=1500)
+        total_unfiltered = len(all_notes)
+        pid = str(project_id or "").strip()
+        nid = str(note_id or "").strip()
+        dom = normalize_domain_id(domain or "")
+        etype = str(entity_type or "").strip().lower()
+        rel_filter = str(relation or "").strip().lower()
+        st_filter = str(status or "").strip().lower()
+        d_from = str(date_from or "").strip()
+        d_to = str(date_to or "").strip()
+
+        applied_filter: dict[str, str] = {}
+        if pid:
+            applied_filter["project_id"] = pid
+        if nid:
+            applied_filter["note_id"] = nid
+        if dom:
+            applied_filter["domain"] = dom
+        if etype:
+            applied_filter["entity_type"] = etype
+        if rel_filter:
+            applied_filter["relation"] = rel_filter
+        if st_filter:
+            applied_filter["status"] = st_filter
+        if d_from:
+            applied_filter["date_from"] = d_from
+        if d_to:
+            applied_filter["date_to"] = d_to
+
+        # Si hay filtro por proyecto o nota, calcular vecindad real en el grafo indexado
+        allowed_ids: set[str] | None = None
+        if pid or nid:
+            anchor_id = pid or nid
+            allowed_ids = {anchor_id}
+            # Coincidencia por propiedad `project`
+            for n in all_notes:
+                if pid and str(n.get("project") or "").strip() == pid:
+                    allowed_ids.add(n["note_id"])
+            # Coincidencia por aristas reales del grafo (belongs_to, derives_from, supports, etc.)
+            try:
+                graph = self.indexer.get_graph_snapshot(include_templates=False, include_index_boiler=False, include_archived=True, max_nodes=1500)
+                for edge in graph.get("edges") or []:
+                    src = str(edge.get("source") or "")
+                    dst = str(edge.get("target") or "")
+                    erel = str(edge.get("relation") or "").lower()
+                    if rel_filter and erel != rel_filter:
+                        continue
+                    if src == anchor_id and dst:
+                        allowed_ids.add(dst)
+                    elif dst == anchor_id and src:
+                        allowed_ids.add(src)
+            except Exception:
+                pass
+
+        items: list[dict[str, Any]] = []
+        for n in all_notes:
+            dt = str(n.get("updated") or n.get("created") or "").strip()
+            if not dt:
+                continue
+            if allowed_ids is not None and n["note_id"] not in allowed_ids:
+                continue
+            if dom:
+                ndom = normalize_domain_id(n.get("domain") or "")
+                nmacro = resolve_macro_domain(ndom)
+                nsec = [normalize_domain_id(x) for x in (n.get("secondary_domains") or [])]
+                if dom not in {ndom, nmacro} and dom not in nsec:
+                    continue
+            if etype and str(n.get("entity_type") or "").lower() != etype:
+                continue
+            if st_filter and str(n.get("status") or "").lower() != st_filter:
+                continue
+            if d_from and dt < d_from:
+                continue
+            if d_to and dt > d_to:
+                continue
+
+            nt = str(n.get("entity_type") or "").lower()
+            created_v = str(n.get("created") or "")
+            updated_v = str(n.get("updated") or "")
+            if nt == "research-project":
+                ev_kind = "project-created"
+            elif nt in {"study-session", "milestone", "evidence", "experiment", "contradiction"}:
+                ev_kind = nt
+            elif updated_v and created_v and updated_v != created_v:
+                ev_kind = "updated"
+            else:
+                ev_kind = "created"
+
+            items.append(
+                {
+                    "id": n["note_id"],
+                    "title": n["title"],
+                    "rel_path": n["rel_path"],
+                    "domain": n["domain"],
+                    "secondary_domains": list(n.get("secondary_domains") or []),
+                    "color": n["color"],
+                    "entity_type": n["entity_type"],
+                    "event_kind": ev_kind,
+                    "status": n["status"],
+                    "project": n["project"],
+                    "date": dt,
+                    "created": created_v,
+                    "updated": updated_v,
+                }
+            )
+
         items.sort(key=lambda x: (x["date"], x["title"]), reverse=True)
-        return {"ok": True, "count": len(items), "items": items}
+        sliced = items[: max(1, int(limit))]
+        unique_dates = {it["date"] for it in sliced if it.get("date")}
+        initial_state_only = bool(applied_filter and len(sliced) <= 2 and len(unique_dates) <= 1)
+        return {
+            "ok": True,
+            "count": len(sliced),
+            "total_matched": len(items),
+            "total_unfiltered": total_unfiltered,
+            "filter": applied_filter,
+            "filter_applied": bool(applied_filter),
+            "initial_state_only": initial_state_only,
+            "events": sliced,
+            "items": sliced,
+        }
 
     def get_startup_brief(self) -> dict[str, Any]:
         """Resumen factual de inicio de jornada para SERAPH Desktop (Sección 18.3 / 18.5)."""

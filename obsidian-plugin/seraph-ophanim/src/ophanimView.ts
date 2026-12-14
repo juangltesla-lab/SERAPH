@@ -50,6 +50,7 @@ export class OphanimView extends ItemView {
   private researchData: ResearchTreeData | null = null;
   private competencyData: CompetencyTreeData | null = null;
   private timelineData: TimelineItem[] = [];
+  private timelineFilter: Record<string, string> | null = null;
 
   private seraphConnected = false;
   private connectionText = "Modo local Obsidian";
@@ -380,6 +381,33 @@ export class OphanimView extends ItemView {
     this.pushWorkspaceContext({view_seq: viewSeq});
   }
 
+  private async applyFilteredTimelineAndActivate(viewSeq?: number): Promise<void> {
+    if (this.seraphConnected) {
+      try {
+        const tl = await this.deps.client.getTimeline(this.timelineFilter);
+        if (tl && Array.isArray(tl.items)) {
+          this.timelineData = tl.items;
+          this.scene3d?.setData({ timeline: this.timelineData });
+        }
+      } catch {
+        // fallback a timeline local ya cargado
+      }
+    } else if (this.timelineFilter) {
+      const localAll = this.deps.vaultReader.getTimeline();
+      const pid = this.timelineFilter.project_id || "";
+      const nid = this.timelineFilter.note_id || "";
+      const dom = this.timelineFilter.domain || "";
+      this.timelineData = localAll.filter((it) => {
+        if (pid && it.id !== pid && it.project !== pid) return false;
+        if (nid && it.id !== nid) return false;
+        if (dom && it.domain !== dom) return false;
+        return true;
+      });
+      this.scene3d?.setData({ timeline: this.timelineData });
+    }
+    await this.setMode("timeline", viewSeq);
+  }
+
   private setInspectorOpen(open: boolean): void {
     this.inspectorOpen = open;
     this.inspectorDrawerEl?.toggleClass("collapsed", !open);
@@ -424,6 +452,8 @@ export class OphanimView extends ItemView {
       selected_title: sel?.title || "",
       selected_rel_path: sel?.rel_path || "",
       domain_filter: this.domainFilter,
+      timeline_filter: this.mode === "timeline" ? this.timelineFilter : null,
+      timeline_count: this.mode === "timeline" ? this.timelineData.length : undefined,
       project_id: this.deps.getSettings().selectedProjectId || "project-phi",
       quality: this.deps.getSettings().graphicsQuality || "balanced",
       client: "obsidian",
@@ -487,7 +517,24 @@ export class OphanimView extends ItemView {
           if (this.domainSelectEl) this.domainSelectEl.value = ctx.domain;
           this.scene3d?.setDomainFilter(ctx.domain);
         }
-        void this.setMode(normalizeViewMode(vid), msg.seq);
+        const normMode = normalizeViewMode(vid);
+        if (normMode === "timeline") {
+          const rawFlt = (ctx.filter as Record<string, unknown>) || {};
+          const cleanFlt: Record<string, string> = {};
+          for (const k of ["project_id", "note_id", "domain", "entity_type", "relation", "date_from", "date_to", "status", "title"]) {
+            const v = String(rawFlt[k] ?? ctx[k] ?? "").trim();
+            if (v) cleanFlt[k] = v;
+          }
+          this.timelineFilter = Object.keys(cleanFlt).length > 0 ? cleanFlt : null;
+          void this.applyFilteredTimelineAndActivate(msg.seq);
+        } else {
+          this.timelineFilter = null;
+          void this.setMode(normMode, msg.seq);
+          if (typeof ctx.focus_id === "string" && ctx.focus_id) {
+            this.selectedId = ctx.focus_id;
+            this.scene3d?.focusNode(ctx.focus_id);
+          }
+        }
       }
       this.pushActivity("open_view", `SERAPH abrió vista ${vid}`);
       return;
@@ -651,7 +698,7 @@ export class OphanimView extends ItemView {
           this.deps.client.getDashboard(),
           this.deps.client.getResearchTree(projectId),
           this.deps.client.getCompetencies(),
-          this.deps.client.getTimeline(),
+          this.deps.client.getTimeline(this.timelineFilter),
           this.activityLog.length ? null : this.deps.client.getRecentEvents(0, 25),
         ]);
         dash = d;
@@ -729,9 +776,16 @@ export class OphanimView extends ItemView {
     const ctrN = dash?.contradictions.length ?? 0;
     const fpsTxt = this.lastPerf ? ` · ${this.lastPerf.fps} FPS` : "";
     const syncLabel = this.seraphConnected ? "Live" : "Local";
-    this.hudPillEl.setText(
-      `${nodesN} entidades · ${edgesN} enlaces · ${syncLabel}${fpsTxt}`
-    );
+    if (this.mode === "timeline" && this.timelineFilter) {
+      const scope = this.timelineFilter.title || this.timelineFilter.project_id || this.timelineFilter.domain || "Filtro activo";
+      this.hudPillEl.setText(
+        `Cronología filtrada: ${scope.slice(0, 36)} · ${this.timelineData.length} eventos · ${syncLabel}${fpsTxt}`
+      );
+    } else {
+      this.hudPillEl.setText(
+        `${nodesN} entidades · ${edgesN} enlaces · ${syncLabel}${fpsTxt}`
+      );
+    }
     this.hudPillEl.title = `${resN} investigaciones · ${valMs}/${totMs} hitos · ${ctrN} contradicciones`;
     this.hudPillEl.toggleClass("local", !this.seraphConnected);
   }

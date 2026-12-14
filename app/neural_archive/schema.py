@@ -321,8 +321,70 @@ def infer_domain_from_path(rel_path: str) -> str:
     return "system"
 
 
+DOMAIN_ALIASES: dict[str, str] = {
+    "fotonica": "photonics",
+    "fotónica": "photonics",
+    "optica": "photonics",
+    "óptica": "photonics",
+    "optica y fotonica": "photonics",
+    "óptica y fotónica": "photonics",
+    "fotonica y tecnologias opticas": "photonics",
+    "metasuperficies": "photonics",
+    "fisica": "physics",
+    "física": "physics",
+    "fisica fundamental": "physics",
+    "matematicas": "mathematics",
+    "matemáticas": "mathematics",
+    "matematica": "mathematics",
+    "astronomia": "astronomy",
+    "astronomía": "astronomy",
+    "astrofisica": "astronomy",
+    "astrofísica": "astronomy",
+    "ingenieria": "engineering",
+    "ingeniería": "engineering",
+    "electronica": "electronics",
+    "electrónica": "electronics",
+    "computacion": "computing",
+    "computación": "computing",
+    "inteligencia artificial": "ai",
+    "ia": "ai",
+    "neurociencia": "emerging-tech",
+    "tecnologias emergentes": "emerging-tech",
+    "investigacion": "research",
+    "investigación": "research",
+    "proyectos": "projects",
+    "academico": "academic",
+    "académico": "academic",
+    "formacion": "academic",
+    "formación": "academic",
+    "biblioteca": "library",
+    "memoria": "cognitive-memory",
+}
+
+
+def normalize_domain_id(raw: Any, *, default: str = "") -> str:
+    """Normaliza dominios en español/inglés hacia su identificador canónico sin perder el dominio pedido."""
+    import unicodedata
+    s = str(raw or "").strip()
+    if not s:
+        return default
+    low = s.lower().strip()
+    if low in DOMAIN_TO_MACRO_DOMAIN:
+        return low
+    if low in DOMAIN_ALIASES:
+        return DOMAIN_ALIASES[low]
+    folded = "".join(c for c in unicodedata.normalize("NFD", low) if not unicodedata.combining(c))
+    folded_space = re.sub(r"[_\-]+", " ", folded).strip()
+    if folded_space in DOMAIN_ALIASES:
+        return DOMAIN_ALIASES[folded_space]
+    dashed = folded_space.replace(" ", "-")
+    if dashed in DOMAIN_TO_MACRO_DOMAIN:
+        return dashed
+    return dashed or default
+
+
 def resolve_macro_domain(domain: str) -> str:
-    key = str(domain or "").strip().lower().replace("_", "-").replace(" ", "-")
+    key = normalize_domain_id(domain)
     return DOMAIN_TO_MACRO_DOMAIN.get(key, "library-memory")
 
 
@@ -331,11 +393,11 @@ def normalize_domain_list(raw: Any, *, primary: str = "") -> list[str]:
     if raw is None:
         return []
     items = [raw] if isinstance(raw, str) else list(raw) if isinstance(raw, (list, tuple, set)) else []
-    prim = str(primary or "").strip().lower()
+    prim = normalize_domain_id(primary)
     seen: set[str] = set()
     out: list[str] = []
     for item in items:
-        d = str(item or "").strip().lower().replace("_", "-").replace(" ", "-")
+        d = normalize_domain_id(item)
         if not d or d == prim or d in seen:
             continue
         seen.add(d)

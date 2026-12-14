@@ -4251,7 +4251,8 @@ class Session:
                 # ANTES de producir tarjetas, texto definitivo o audio TTS.
                 _arch_eng = None
                 try:
-                    from .neural_archive import archive_engine as _arch_eng
+                    from .neural_archive import get_neural_archive_engine
+                    _arch_eng = get_neural_archive_engine()
                 except Exception:
                     _arch_eng = None
                 exec_audit = verify_executive_claims(
