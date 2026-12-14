@@ -70,7 +70,7 @@
   color: #fecaca;
 }
 
-/* Barra superior flotante ultracompacta */
+/* Barra superior flotante ultracompacta (siempre 1 sola fila incluso en paneles estrechos) */
 .seraph-topbar {
   position: absolute;
   top: 10px;
@@ -80,14 +80,20 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  gap: 8px;
   padding: 5px 10px;
   border-radius: 10px;
-  background: rgba(12, 16, 32, 0.8);
+  background: rgba(12, 16, 32, 0.82);
   border: 1px solid rgba(168, 85, 247, 0.28);
   backdrop-filter: blur(10px);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.seraph-topbar::-webkit-scrollbar {
+  display: none;
 }
 
 .seraph-top-left,
@@ -96,7 +102,8 @@
   display: flex;
   align-items: center;
   gap: 5px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
 }
 
 .seraph-brand-chip {
