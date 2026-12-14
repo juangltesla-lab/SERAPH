@@ -99,6 +99,38 @@ async def sys_control_window(body: dict[str, Any], agent: SeraphSystemAgent = De
         return _handle_sys_exc(exc)
 
 
+@router.get("/api/system/windows/active")
+async def sys_active_window(agent: SeraphSystemAgent = Depends(_require_system_auth)) -> Any:
+    try:
+        return agent.apps.get_active_window()
+    except Exception as exc:
+        return _handle_sys_exc(exc)
+
+
+@router.post("/api/system/windows/side-by-side")
+async def sys_side_by_side(body: dict[str, Any], agent: SeraphSystemAgent = Depends(_require_system_auth)) -> Any:
+    try:
+        return agent.apps.arrange_side_by_side(
+            body.get("left_target") or "",
+            body.get("right_target") or "",
+            ratio=float(body.get("ratio") or 0.5),
+            origin=str(body.get("origin") or "user"),
+        )
+    except Exception as exc:
+        return _handle_sys_exc(exc)
+
+
+@router.post("/api/system/documents/open")
+async def sys_open_document(body: dict[str, Any], agent: SeraphSystemAgent = Depends(_require_system_auth)) -> Any:
+    try:
+        return agent.apps.open_document(
+            str(body.get("path") or ""),
+            origin=str(body.get("origin") or "user"),
+        )
+    except Exception as exc:
+        return _handle_sys_exc(exc)
+
+
 @router.get("/api/system/workspaces")
 async def sys_list_workspaces(agent: SeraphSystemAgent = Depends(_require_system_auth)) -> Any:
     try:

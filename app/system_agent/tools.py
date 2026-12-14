@@ -68,12 +68,43 @@ def register_system_agent_tools(registry: Any, ToolSpec: Any) -> None:
 
     async def h_launch_app(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         res = _agent(ctx).apps.launch_app(str(args.get("app_name") or ""), args=args.get("args"), cwd=args.get("cwd"))
-        msg = f"Aplicación {res.get('app')} iniciada (PID {res.get('pid')})." if res.get("ok") else str(res.get("error"))
+        if res.get("ok") and res.get("window_verified"):
+            msg = f"Aplicación «{res.get('window_title') or res.get('app')}» abierta y verificada en Windows."
+        elif res.get("ok"):
+            msg = f"Aplicación {res.get('app')} iniciada (PID {res.get('pid')})."
+        else:
+            msg = str(res.get("error") or f"No pude verificar la apertura de {args.get('app_name')}.")
         return _wrap(res, msg)
 
     async def h_control_win(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         res = _agent(ctx).apps.control_window(args.get("target") or "", str(args.get("action") or "focus"), bounds=args.get("bounds"))
-        msg = f"Ventana «{res.get('title')}»: acción {res.get('action')} aplicada." if res.get("ok") else str(res.get("error"))
+        if res.get("ok") and res.get("verified"):
+            msg = f"Ventana «{res.get('title')}»: {res.get('action')} verificado (estado: {res.get('window_state')})."
+        else:
+            msg = str(res.get("error") or f"No pude confirmar {args.get('action')} en la ventana.")
+        return _wrap(res, msg)
+
+    async def h_open_doc(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _agent(ctx).apps.open_document(str(args.get("path") or ""))
+        return _wrap(res, f"Documento real abierto en Windows: {res.get('opened')}.")
+
+    async def h_active_win(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _agent(ctx).apps.get_active_window()
+        msg = f"Ventana activa: «{res.get('title')}» ({res.get('process')})." if res.get("ok") else str(res.get("error"))
+        return _wrap(res, msg)
+
+    async def h_side_by_side(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        res = _agent(ctx).apps.arrange_side_by_side(
+            args.get("left_target") or "",
+            args.get("right_target") or "",
+            ratio=float(args.get("ratio") or 0.5),
+        )
+        if res.get("ok"):
+            lt = (res.get("left") or {}).get("title") or args.get("left_target")
+            rt = (res.get("right") or {}).get("title") or args.get("right_target")
+            msg = f"Ventanas ubicadas lado a lado y verificadas: «{lt}» a la izquierda y «{rt}» a la derecha."
+        else:
+            msg = str(res.get("error") or "No pude posicionar ambas ventanas lado a lado.")
         return _wrap(res, msg)
 
     async def h_save_ws(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -140,8 +171,11 @@ def register_system_agent_tools(registry: Any, ToolSpec: Any) -> None:
         ToolSpec("os.find_duplicates", "Detecta archivos duplicados por SHA-256 en ubicaciones autorizadas.", "reversible", {"type": "object", "properties": {"root": {"type": "string"}}}, h_dups, family="system"),
         ToolSpec("os.list_windows", "Lista ventanas visibles en Windows con sus coordenadas y procesos.", "reversible", {"type": "object", "properties": {}}, h_list_windows, family="system"),
         ToolSpec("os.list_running_apps", "Lista procesos en ejecución ordenados por consumo de RAM.", "reversible", {"type": "object", "properties": {"limit": {"type": "integer"}}}, h_list_procs, family="system"),
-        ToolSpec("os.launch_app", "Abre una aplicación instalada realmente en Windows (VS Code, Obsidian, Python, MATLAB si está instalado, etc.).", "reversible", {"type": "object", "properties": {"app_name": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}, "cwd": {"type": "string"}}, "required": ["app_name"]}, h_launch_app, family="system"),
-        ToolSpec("os.control_window", "Organiza ventanas Win32 (focus, restore, minimize, maximize, move_resize, request_close vía WM_CLOSE).", "reversible", {"type": "object", "properties": {"target": {"type": "string"}, "action": {"type": "string"}, "bounds": {"type": "object"}}, "required": ["target", "action"]}, h_control_win, family="system"),
+        ToolSpec("os.launch_app", "Abre una aplicación instalada realmente en Windows (Bloc de notas/notepad, VS Code, Obsidian, MATLAB si está instalado, etc.) y verifica la ventana.", "reversible", {"type": "object", "properties": {"app_name": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}, "cwd": {"type": "string"}}, "required": ["app_name"]}, h_launch_app, family="system"),
+        ToolSpec("os.control_window", "Organiza y verifica ventanas Win32 (focus, restore, minimize, maximize, move_resize, request_close vía WM_CLOSE).", "reversible", {"type": "object", "properties": {"target": {"type": "string"}, "action": {"type": "string"}, "bounds": {"type": "object"}}, "required": ["target", "action"]}, h_control_win, family="system"),
+        ToolSpec("os.open_document", "Abre un documento real dentro de ubicaciones autorizadas usando su aplicación asociada en Windows.", "reversible", {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}, h_open_doc, family="system"),
+        ToolSpec("os.get_active_window", "Identifica la ventana y aplicación actualmente activas en primer plano en Windows.", "reversible", {"type": "object", "properties": {}}, h_active_win, family="system"),
+        ToolSpec("os.arrange_side_by_side", "Coloca dos ventanas reales de Windows lado a lado en el escritorio y verifica sus coordenadas finales.", "reversible", {"type": "object", "properties": {"left_target": {"type": "string"}, "right_target": {"type": "string"}, "ratio": {"type": "number"}}, "required": ["left_target", "right_target"]}, h_side_by_side, family="system"),
         ToolSpec("os.save_workspace", "Guarda el estado actual de ventanas y contexto de Neural Archive como espacio de trabajo nombrado.", "reversible", {"type": "object", "properties": {"name": {"type": "string"}, "archive_project": {"type": "string"}}, "required": ["name"]}, h_save_ws, family="system"),
         ToolSpec("os.restore_workspace", "Restaura un espacio de trabajo previamente guardado.", "reversible", {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}, h_restore_ws, family="system"),
         ToolSpec("os.run_python_script", "Ejecuta un script Python ubicado en rutas autorizadas con captura verificable.", "admin", {"type": "object", "properties": {"script_path": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}, "explicit_approval": {"type": "boolean"}}, "required": ["script_path"]}, h_run_py, family="system"),

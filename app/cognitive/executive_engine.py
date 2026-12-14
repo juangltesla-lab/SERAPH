@@ -39,8 +39,8 @@ def _fold(text: str) -> str:
         if not unicodedata.combining(c)
     )
     clean = re.sub(r"^[¿¡\s]+", "", clean)
-    clean = re.sub(r"^(?:(?:hola|oye|ok|okay|okey|bueno|vale|ey|hey)\s+)*serap?h\s*[,.:;!¡¿?]*\s*", "", clean, flags=re.I)
-    clean = re.sub(r"^(?:(?:ok|okay|okey|bueno|vale|dale|listo|oye|mira|a\s+ver)\s*[,.:;!]?\s*)+", "", clean, flags=re.I)
+    clean = re.sub(r"^(?:(?:hola|oye|okay|okey|ok|bueno|vale|ey|hey)\b\s*)*serap?h\b\s*[,.:;!¡¿?]*\s*", "", clean, flags=re.I)
+    clean = re.sub(r"^(?:(?:okay|okey|ok|bueno|vale|dale|listo|oye|mira|a\s+ver)\b\s*[,.:;!]?\s*)+", "", clean, flags=re.I)
     return re.sub(r"[¿?¡!.,;]+$", "", clean).strip().lower()
 
 
@@ -703,8 +703,8 @@ _WINDOW_SIDE_BY_SIDE_RE = re.compile(
 
 _DEICTIC_OPEN_RE = re.compile(
     r"^(?:(?:pero|y|si|dale|por\s+favor|porfa|ahora|mejor|ya)\s+)*"
-    r"(?:abre(?:lo|la|los|las|me(?:lo|la|los|las)?)?|abri(?:lo|la|los|las)|abrir(?:lo|la|los|las)?|"
-    r"muestra(?:me)?(?:lo|la|los|las)|trae(?:lo|la)|hazlo(?:\s+ahora)?)"
+    r"(?:abre(?:me(?:los|las|lo|la)?|los|las|lo|la)?|abri(?:los|las|lo|la)|abrir(?:los|las|lo|la)?|"
+    r"muestra(?:me)?(?:los|las|lo|la)|trae(?:los|las|lo|la)|hazlo(?:\s+ahora)?)"
     r"(?:\s+(?:de\s+verdad|por\s+favor|porfa|ahora|en\s+obsidian|ya|abrilo|abrelo|abrelas))*$",
     re.I,
 )

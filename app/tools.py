@@ -189,7 +189,8 @@ class ToolRegistry:
             r"arbol\s+(?:de\s+)?(?:investigacion|competencias|trabajo|phi|fi)|"
             r"prerrequisitos?|competencias?|hitos?|contradiccion(?:es)?|"
             r"registra(?:r)?\s+(?:esta\s+|la\s+)?(?:deduccion|sesion|contradiccion|nota|evidencia)|"
-            r"busca(?:r)?\s+(?:todas?\s+las?\s+)?notas?|notas?\s+relacionadas?|"
+            r"(?:que|cuales?|busca(?:r)?|lista(?:r)?|abre|abrir|muestra(?:me)?|lee(?:r)?)\s+(?:todas?\s+las?\s+|las?\s+|mis\s+|la\s+|el\s+)?(?:notas?|apuntes?|documentos?)|"
+            r"notas?\s+(?:tenemos|tengo|hay|relacionadas?|activas?)|\.md\b|"
             r"donde\s+nos\s+quedamos|sesion\s+de\s+estudio|tareas?\s+pendientes?|"
             r"knowledge\s+graph|grafo\s+(?:de\s+conocimiento|cognitivo)|"
             r"podar?|poda\s+cognitiva|archiva(?:r)?\s+la?\s+rama|restaura(?:r)?\s+la?\s+rama|"
@@ -347,6 +348,8 @@ class ToolRegistry:
             r"diagnostico(?:\s+tecnico)?|modo\s+(?:local|gemini|automatico|cientifico|conferencia)|"
             r"nucleo\s+local|papelera|"
             r"ventanas?|espacio\s+de\s+trabajo|workspace|aplicacion(?:es)?\s+(?:abiertas?|instaladas?)|"
+            r"bloc\s+de\s+notas|notepad|vs\s*code|vscode|visual\s+studio\s+code|matlab|arduino|powershell|"
+            r"minimiza\w*|maximiza\w*|vuelve\s+a\s+traer\w*|al\s+lado\s+de|junto\s+a|"
             r"archivos?\s+(?:autorizados?|duplicados?|locales?)|organiza(?:r)?\s+(?:la\s+)?carpeta|"
             r"procesos?\s+(?:activos?|que\s+estan\s+consumiendo)|consumo\s+de\s+(?:ram|cpu|gpu|recursos)|"
             r"telemetria\s+del\s+sistema|perfil\s+(?:operativo|rendimiento|reposo|academico|investigacion|ingenieria|cinematico)|"
@@ -354,6 +357,26 @@ class ToolRegistry:
             q,
         ):
             fams.add("system")
+
+        # Descubrimiento dinámico contextual (Sección 8): heredar herramientas relevantes desde el estado operativo activo
+        exec_st = getattr(session, "executive", None) if session is not None else None
+        if exec_st is not None:
+            from .cognitive.executive_engine import is_executive_or_contextual_request
+            if is_executive_or_contextual_request(text, exec_st):
+                if (
+                    exec_st._recent_domain == "archive"
+                    or exec_st.last_search_results
+                    or exec_st.active_document
+                    or (isinstance(exec_st.pending_choice, dict) and exec_st.pending_choice.get("kind") == "note")
+                ):
+                    fams.add("archive")
+                if (
+                    exec_st._recent_domain == "windows"
+                    or exec_st.active_window
+                    or exec_st.active_app
+                    or (isinstance(exec_st.pending_choice, dict) and exec_st.pending_choice.get("kind") == "file")
+                ):
+                    fams.add("system")
         return fams
 
     def declarations_for_query(self, text: str, session: Any = None) -> list[dict[str, Any]] | None:

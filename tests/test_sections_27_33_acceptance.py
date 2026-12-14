@@ -705,8 +705,8 @@ class TestSections27to33Acceptance(unittest.TestCase):
         all_tools = {t["name"]: t for t in tool_registry.list_tools()}
         archive_tools = [n for n in all_tools if n.startswith("archive.")]
         sys_tools = [n for n in all_tools if n.startswith(("os.", "envmap.", "governor.", "permissions."))]
-        self.assertEqual(len(archive_tools), 41)
-        self.assertEqual(len(sys_tools), 20)
+        self.assertEqual(len(archive_tools), 44)
+        self.assertEqual(len(sys_tools), 23)
 
         # Verificar fast-command routing para voz (Secciones 27.4, 28.6 y 30.4)
         with tempfile.TemporaryDirectory() as td:
