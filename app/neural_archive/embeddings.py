@@ -462,6 +462,120 @@ class EmbeddingManager:
         self.min_available_ram_mb = float(min_available_ram_mb)
         self._unload_timer: threading.Timer | None = None
         self._lock = threading.RLock()
+        # Caché caliente en memoria para búsqueda vectorial O(1) sin re-sincronizar ni leer SQLite en cada turno (V3 · Sec. 11)
+        self._hot_sig: str = ""
+        self._hot_model_id: str = ""
+        self._hot_matrix: np.ndarray | None = None
+        self._hot_meta: list[dict[str, Any]] = []
+        self._last_sync_sig: str = ""
+        self._last_sync_model: str = ""
+
+    def _corpus_fingerprint(self, model_id: str) -> tuple[str, int, int]:
+        """Huella ligera (< 1 ms) del estado actual de chunks y vectores en SQLite."""
+        conn = sqlite3.connect(str(self.indexer.db_path), timeout=5.0)
+        try:
+            row_c = conn.execute("SELECT COUNT(*), COALESCE(SUM(length(text)), 0) FROM chunks").fetchone()
+            n_chunks = int(row_c[0] or 0) if row_c else 0
+            sum_len = int(row_c[1] or 0) if row_c else 0
+            row_v = conn.execute("SELECT COUNT(*) FROM note_vectors WHERE model_id = ?", (model_id,)).fetchone()
+            n_vecs = int(row_v[0] or 0) if row_v else 0
+            row_n = conn.execute("SELECT COUNT(*), COALESCE(MAX(updated_date), '') FROM notes WHERE is_template = 0").fetchone()
+            n_notes = int(row_n[0] or 0) if row_n else 0
+            max_upd = str(row_n[1] or "") if row_n else ""
+            return f"{n_notes}:{max_upd}:{n_chunks}:{sum_len}:{n_vecs}", n_chunks, n_vecs
+        finally:
+            conn.close()
+
+    def invalidate_hot_cache(self) -> None:
+        with self._lock:
+            self._hot_sig = ""
+            self._hot_model_id = ""
+            self._hot_matrix = None
+            self._hot_meta = []
+
+    def warmup_hot_cache(self) -> dict[str, Any]:
+        """Precarga matriz vectorial normalizada en RAM para consultas interactivas < 10 ms."""
+        t0 = time.perf_counter()
+        with self._lock:
+            prov = self.active_provider(load_neural_if_available=False)
+            self._ensure_hot_matrix_locked(prov, allow_sync=True)
+            return {
+                "ok": True,
+                "model_id": prov.model_id,
+                "vectors_cached": len(self._hot_meta),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+    def _ensure_hot_matrix_locked(self, prov: BaseEmbeddingProvider, *, allow_sync: bool = True) -> None:
+        sig, n_chunks, n_vecs = self._corpus_fingerprint(prov.model_id)
+        if allow_sync and (n_vecs < n_chunks or sig != self._last_sync_sig or prov.model_id != self._last_sync_model):
+            self.sync_vectors_incremental(provider=prov)
+            sig, n_chunks, n_vecs = self._corpus_fingerprint(prov.model_id)
+            self._last_sync_sig = sig
+            self._last_sync_model = prov.model_id
+        if self._hot_matrix is not None and self._hot_sig == sig and self._hot_model_id == prov.model_id:
+            if not prov.is_loaded and prov is self.tfidf:
+                chunks = self.indexer.get_all_chunks()
+                prov.fit_corpus_if_needed([c["text"] for c in chunks])
+            return
+        if not prov.is_loaded and prov is self.tfidf:
+            chunks = self.indexer.get_all_chunks()
+            prov.fit_corpus_if_needed([c["text"] for c in chunks])
+
+        conn = sqlite3.connect(str(self.indexer.db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                """
+                SELECT v.chunk_id, v.note_id, v.dim, v.vector_blob, c.heading, c.text,
+                       n.rel_path, n.title, n.domain, n.entity_type, n.status,
+                       n.epistemic_status, n.project, n.validated, n.provenance, n.updated_date, n.revision
+                FROM note_vectors v
+                JOIN chunks c ON c.chunk_id = v.chunk_id
+                JOIN notes n ON n.note_id = v.note_id
+                WHERE v.model_id = ? AND n.is_template = 0
+                """,
+                (prov.model_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        vecs: list[np.ndarray] = []
+        metas: list[dict[str, Any]] = []
+        target_dim = int(prov.dim)
+        for r in rows:
+            vec = np.frombuffer(r["vector_blob"], dtype=np.float32)
+            if vec.shape[0] != target_dim:
+                continue
+            vecs.append(vec)
+            metas.append({
+                "note_id": r["note_id"],
+                "rel_path": r["rel_path"],
+                "title": r["title"],
+                "entity_type": r["entity_type"],
+                "domain": r["domain"],
+                "status": r["status"],
+                "epistemic_status": r["epistemic_status"],
+                "project": r["project"],
+                "validated": bool(r["validated"]),
+                "provenance": r["provenance"],
+                "updated": r["updated_date"],
+                "revision": r["revision"],
+                "matched_heading": r["heading"],
+                "matched_passage": r["text"],
+                "model_id": prov.model_id,
+            })
+
+        if vecs:
+            mat = np.vstack(vecs).astype(np.float32, copy=False)
+            norms = np.linalg.norm(mat, axis=1, keepdims=True)
+            mat = np.where(norms > 1e-9, mat / np.maximum(norms, 1e-9), 0.0)
+            self._hot_matrix = mat
+        else:
+            self._hot_matrix = np.zeros((0, target_dim), dtype=np.float32)
+        self._hot_meta = metas
+        self._hot_sig = sig
+        self._hot_model_id = prov.model_id
 
     def _schedule_idle_unload(self) -> None:
         if self.idle_unload_s <= 0:
@@ -550,6 +664,11 @@ class EmbeddingManager:
             finally:
                 conn.close()
 
+            if recomputed > 0:
+                self._hot_sig = ""
+                self._hot_matrix = None
+                self._hot_meta = []
+
             if unload_after and prov is self.onnx:
                 self.onnx.unload()
 
@@ -592,64 +711,35 @@ class EmbeddingManager:
                 return {"ok": True, "loaded": True, "vector_sync": sync_res, "status": self.status()}
             return {"ok": False, "loaded": False, "reason": self.onnx._last_error, "status": self.status()}
 
-    def semantic_search(self, query: str, *, top_k: int = 15) -> list[dict[str, Any]]:
-        """Búsqueda por similitud coseno sobre vectores incrementales almacenados en SQLite."""
+    def semantic_search(self, query: str, *, top_k: int = 15, fast_interactive: bool = False) -> list[dict[str, Any]]:
+        """Búsqueda vectorizada por similitud coseno usando caché caliente en RAM (< 10 ms en caliente · V3 Sec. 11)."""
         q = (query or "").strip()
         if not q:
             return []
         with self._lock:
-            prov = self.active_provider()
-            self.sync_vectors_incremental(provider=prov)
+            # En consultas interactivas de chat no bloquear cargando ONNX desde cero si TF-IDF/SVD ya está caliente
+            prov = self.active_provider(load_neural_if_available=not fast_interactive)
+            self._ensure_hot_matrix_locked(prov, allow_sync=True)
+            if self._hot_matrix is None or self._hot_matrix.shape[0] == 0:
+                return []
             q_vec = prov.encode_query(q).astype(np.float32)
             q_norm = float(np.linalg.norm(q_vec))
             if q_norm <= 1e-9:
                 return []
             q_vec = q_vec / q_norm
+            if q_vec.shape[0] != self._hot_matrix.shape[1]:
+                return []
 
-            conn = sqlite3.connect(str(self.indexer.db_path), timeout=15.0)
-            conn.row_factory = sqlite3.Row
-            try:
-                rows = conn.execute(
-                    """
-                    SELECT v.chunk_id, v.note_id, v.dim, v.vector_blob, c.heading, c.text,
-                           n.rel_path, n.title, n.domain, n.entity_type, n.status,
-                           n.epistemic_status, n.project, n.validated, n.provenance, n.updated_date, n.revision
-                    FROM note_vectors v
-                    JOIN chunks c ON c.chunk_id = v.chunk_id
-                    JOIN notes n ON n.note_id = v.note_id
-                    WHERE v.model_id = ? AND n.is_template = 0
-                    """,
-                    (prov.model_id,),
-                ).fetchall()
-            finally:
-                conn.close()
-
+            sims = self._hot_matrix @ q_vec
             best_by_note: dict[str, dict[str, Any]] = {}
-            for r in rows:
-                vec = np.frombuffer(r["vector_blob"], dtype=np.float32)
-                if vec.shape[0] != q_vec.shape[0]:
-                    continue
-                sim = float(np.dot(q_vec, vec))
-                nid = r["note_id"]
+            for idx_row, sim_val in enumerate(sims.tolist()):
+                meta = self._hot_meta[idx_row]
+                nid = meta["note_id"]
                 prev = best_by_note.get(nid)
-                if prev is None or sim > prev["semantic_score"]:
+                if prev is None or sim_val > prev["semantic_score"]:
                     best_by_note[nid] = {
-                        "note_id": nid,
-                        "rel_path": r["rel_path"],
-                        "title": r["title"],
-                        "entity_type": r["entity_type"],
-                        "domain": r["domain"],
-                        "status": r["status"],
-                        "epistemic_status": r["epistemic_status"],
-                        "project": r["project"],
-                        "validated": bool(r["validated"]),
-                        "provenance": r["provenance"],
-                        "updated": r["updated_date"],
-                        "revision": r["revision"],
-                        "semantic_score": round(max(0.0, sim), 5),
-                        "matched_heading": r["heading"],
-                        "matched_passage": r["text"],
-                        "model_id": prov.model_id,
+                        **meta,
+                        "semantic_score": round(max(0.0, float(sim_val)), 5),
                     }
 
             ranked = sorted(best_by_note.values(), key=lambda x: x["semantic_score"], reverse=True)

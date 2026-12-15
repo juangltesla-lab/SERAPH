@@ -783,22 +783,25 @@ class Session:
             reading = format_for_speech(reading, user_text=str(getattr(self, "_current_turn_text", "") or ""))
             if not reading:
                 continue
-            # Compuerta única USSE (autoriza canal SPEECH_CONTENT + SRE + normalización + 7 filtros)
-            usse_res = usse.process(
-                reading,
-                channel=raw_chan,
-                provider=tts_manager.active_provider or "fish",
-                lang=item_lang,
-                context_mode=item_ctx,
-                detailed=item_detailed,
-                turn_id=self.turn,
-                segment_id=str(item.get("id") or f"{response_id}-{segment_order + 1}"),
-                record_trace=False,
-            )
-            if not usse_res.passed or not usse_res.speech_text:
-                record(self.turn, "tts_channel_guard", usse_res.latency_ms, "blocked", f"channel={raw_chan.value}")
-                continue
-            clean_reading = usse_res.speech_text
+            # Evitar pasadas redundantes de USSE cuando el segmento ya fue validado en la etapa previa (V3 · Sec. 11)
+            if item.get("already_usse_cleaned") and raw_chan == MessageChannel.SPEECH_CONTENT:
+                clean_reading = reading.strip()
+            else:
+                usse_res = usse.process(
+                    reading,
+                    channel=raw_chan,
+                    provider=tts_manager.active_provider or "fish",
+                    lang=item_lang,
+                    context_mode=item_ctx,
+                    detailed=item_detailed,
+                    turn_id=self.turn,
+                    segment_id=str(item.get("id") or f"{response_id}-{segment_order + 1}"),
+                    record_trace=False,
+                )
+                if not usse_res.passed or not usse_res.speech_text:
+                    record(self.turn, "tts_channel_guard", usse_res.latency_ms, "blocked", f"channel={raw_chan.value}")
+                    continue
+                clean_reading = usse_res.speech_text
             norm_key = re.sub(r"\s+", " ", clean_reading.strip().lower())
             if norm_key in seen_text_keys:
                 continue
@@ -3586,7 +3589,19 @@ class Session:
                     context, learning = await self.orchestrator.memory.load_context(
                         query=text,
                         for_external_cloud=use_gemini,
+                        include_archive_rag=not is_realtime_fast,
+                        rag_timeout_s=0.45,
                     )
+                mem_m = getattr(self.orchestrator.memory, "last_load_metrics", {}) or {}
+                turn_marks["memory_ms"] = float(mem_m.get("profile_ms", 0.0))
+                turn_marks["rag_ms"] = float(mem_m.get("rag_ms", 0.0))
+                record(
+                    self.turn,
+                    "memoria_desglose",
+                    float(mem_m.get("total_ms", 0.0)),
+                    "ok",
+                    f"prof={turn_marks['memory_ms']:.1f}ms rag={turn_marks['rag_ms']:.1f}ms hit={int(bool(mem_m.get('cache_hit')))} skip_rag={int(bool(mem_m.get('rag_skipped')))}",
+                )
                 if is_realtime_fast and len(context) > 650:
                     context = context[:650]
 
@@ -4425,14 +4440,16 @@ class Session:
                     meta["card_type"] = "cientifica_estructurada"
 
                 # GUARDIA GENERAL DE INTEGRIDAD EJECUTIVA (Secciones 1.2, 1.5, 5 y 12):
-                # Verifica todas las afirmaciones ejecutivas y nombres de documentos contra las evidencias estructuradas reales
-                # ANTES de producir tarjetas, texto definitivo o audio TTS.
+                # Evitar inicializar Neural Archive en frío si no se mencionan archivos .md ni hubo herramientas archive.* (V3 · Sec. 11)
+                t_ver0 = time.perf_counter()
                 _arch_eng = None
-                try:
-                    from .neural_archive import get_neural_archive_engine
-                    _arch_eng = get_neural_archive_engine()
-                except Exception:
-                    _arch_eng = None
+                _needs_archive_check = (".md" in full_raw_text.lower()) or any(t.startswith("archive.") for t in executed_tools_in_turn)
+                if _needs_archive_check:
+                    try:
+                        from .neural_archive import get_neural_archive_engine
+                        _arch_eng = get_neural_archive_engine(start_watcher=False)
+                    except Exception:
+                        _arch_eng = None
                 exec_audit = verify_executive_claims(
                     full_raw_text,
                     executed_tool_records,
@@ -4440,6 +4457,8 @@ class Session:
                     user_text=text,
                     archive_engine=_arch_eng,
                 )
+                turn_marks["verify_ms"] = (time.perf_counter() - t_ver0) * 1000.0
+                record(self.turn, "executive_verify", turn_marks["verify_ms"], "ok" if exec_audit["ok"] else "warn", "")
                 if not exec_audit["ok"]:
                     v_kinds = ",".join(v["kind"] for v in exec_audit["violations"][:4])
                     record(self.turn, "executive_integrity_guard", 0, "warn", v_kinds)
@@ -4574,6 +4593,7 @@ class Session:
                 ran_any_lab_tool = ran_specialized_lab_tool or any(t.startswith("simulation.") for t in executed_tools_in_turn) or bool(meta.get("lab_spec"))
                 open_pedagogy = should_have_cards and not ran_any_lab_tool
 
+                t_cards0 = time.perf_counter()
                 semantic_cards = (
                     build_semantic_cards(
                         full_clean_markdown,
@@ -4583,7 +4603,9 @@ class Session:
                     if should_have_cards
                     else []
                 )
+                turn_marks["cards_ms"] = (time.perf_counter() - t_cards0) * 1000.0
 
+                t_math0 = time.perf_counter()
                 global_eq_seq = 0
                 if semantic_cards:
                     for idx, sc in enumerate(semantic_cards, start=1):
@@ -4614,8 +4636,8 @@ class Session:
                             synced_segments=[],
                         )
                         rendered_steps.append(step)
-                elif is_realtime_fast and not has_math_or_code:
-                    # Ruta ultrarrápida para conversación cotidiana: evita subproceso KaTeX/SRE (~150-350 ms ahorrados)
+                elif not has_math_or_code:
+                    # Ruta ultrarrápida sin LaTeX/código: evita subproceso KaTeX/SRE completamente (V3 · Sec. 11)
                     plain_speech = extract_natural_narration_from_visual(full_clean_markdown, lang=lang) or full_clean_markdown
                     rendered_steps.append({
                         "source": full_clean_markdown,
@@ -4632,9 +4654,10 @@ class Session:
                         "synced_segments": [],
                     })
                 else:
-                    rendered = await _safe_represent(
-                        full_clean_markdown, turn=self.turn, context_mode="general", lang=lang
-                    )
+                    with timing(self.turn, "matematicas"):
+                        rendered = await _safe_represent(
+                            full_clean_markdown, turn=self.turn, context_mode="general", lang=lang
+                        )
                     step = dict(
                         rendered,
                         role="paso",
@@ -4645,10 +4668,11 @@ class Session:
                         synced_segments=[],
                     )
                     rendered_steps.append(step)
+                turn_marks["math_render_ms"] = (time.perf_counter() - t_math0) * 1000.0
+                record(self.turn, "math_and_cards", turn_marks["math_render_ms"] + turn_marks["cards_ms"], "ok", f"math={turn_marks['math_render_ms']:.1f}ms cards={turn_marks['cards_ms']:.1f}ms")
 
                 # 4) Construir correspondencia semántica Voz ↔ Tarjeta ↔ Ecuación ↔ Código (Doble Representación Sec. 7)
-                #    REGLA CRÍTICA: si el modelo omitió <<<VOZ>>> y estamos en Modo Natural, JAMÁS leer el documento
-                #    visual LaTeX/Markdown entero por SRE; extraer únicamente la prosa explicativa coherente.
+                t_oral0 = time.perf_counter()
                 if explicit_voz:
                     narration_source = explicit_voz
                 elif turn_exact_math:
@@ -4674,6 +4698,7 @@ class Session:
                         if u_seg.passed and u_seg.speech_text:
                             seg["spoken"] = u_seg.speech_text
                             seg["brief"] = u_seg.speech_text
+                            seg["already_usse_cleaned"] = True
                             per_step_texts.setdefault(seg["step_id"], []).append(u_seg.speech_text)
                     for st in rendered_steps:
                         segs = per_step_texts.get(st["id"])
@@ -4682,24 +4707,15 @@ class Session:
                             st["brief"] = joined
                             st["spoken"] = joined
                             st["synced_segments"] = segs
+                turn_marks["oral_format_ms"] = (time.perf_counter() - t_oral0) * 1000.0
+                record(self.turn, "oral_format", turn_marks["oral_format_ms"], "ok", f"segs={len(synced_segments)}")
 
                 # Adjuntar tarjeta científica estructurada SIPE al primer paso si existe
                 if meta.get("structured_card") and rendered_steps:
                     rendered_steps[0]["structured_card"] = meta["structured_card"]
 
-                # Emitir las tarjetas científicas al frontend ANTES de reproducir los segmentos sincronizados
-                for st in rendered_steps:
-                    await self.send(
-                        "block",
-                        response_id=self.turn,
-                        question=text,
-                        math=any("latex" in p for p in st.get("parts", [])),
-                        card_type=meta["card_type"] if open_pedagogy else "conversacion",
-                        open_pedagogy=open_pedagogy,
-                        step=st,
-                    )
-
-                # Encolar la narración sincronizada (si no se transmitió ya en streaming directo ni en <<<VOZ>>> progresivo)
+                # Encolar la narración sincronizada INMEDIATAMENTE para solapar síntesis TTS con emisión de tarjetas/auditoría (V3 · Sec. 11)
+                t_q0 = time.perf_counter()
                 if speak and not live_stream_speech and not streamed_voz_live:
                     if synced_segments:
                         for seg in synced_segments:
@@ -4723,6 +4739,20 @@ class Session:
                                 "context_mode": ctx_mode,
                                 "detailed": turn_exact_math,
                             })
+                turn_marks["tts_queue_ms"] = (time.perf_counter() - t_q0) * 1000.0
+                record(self.turn, "tts_queued", (time.perf_counter() - self.started) * 1000.0, "ok", f"queue_op={turn_marks['tts_queue_ms']:.1f}ms")
+
+                # Emitir las tarjetas científicas al frontend en paralelo con el arranque del TTS
+                for st in rendered_steps:
+                    await self.send(
+                        "block",
+                        response_id=self.turn,
+                        question=text,
+                        math=any("latex" in p for p in st.get("parts", [])),
+                        card_type=meta["card_type"] if open_pedagogy else "conversacion",
+                        open_pedagogy=open_pedagogy,
+                        step=st,
+                    )
 
             # 4. Auditoría dimensional selectiva (omitir en conversación cotidiana, filosofía o programación)
             if meta["validation"] is not None:

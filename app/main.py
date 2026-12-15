@@ -144,6 +144,17 @@ async def lifespan(app: FastAPI):
                     cognitive_router._get_gemini_client()
                 except Exception:
                     pass
+            # Precalentar worker matemático Node.js oculto y caché vectorial caliente de Neural Archive (V3 · Sec. 11 y 14)
+            try:
+                from .cognitive.math_repr import prewarm_math_worker
+                await asyncio.to_thread(prewarm_math_worker)
+            except Exception:
+                pass
+            try:
+                if app.state.neural_archive is not None and hasattr(app.state.neural_archive, "embeddings"):
+                    await asyncio.to_thread(app.state.neural_archive.embeddings.warmup_hot_cache)
+            except Exception:
+                pass
 
         warmup_engines_task = asyncio.create_task(_prewarm_engines())
         if os.environ.get("SERAPH_ABRIR") == "1":

@@ -1654,15 +1654,51 @@ class ToolRegistry:
             otype = res.get("object_type") or "objeto celeste"
             ra = res.get("ra_deg")
             dec = res.get("dec_deg")
+            session = ctx.get("session")
             ui_ev = [
                 {"action": "astro_view", "view": "resolve", "data": res, "open_lab": True},
                 {"action": "mode", "mode": "lab"},
             ]
+            aladin_centered = False
+            aladin_detail = "coordinates_only"
             if args.get("open_aladin", True) and ra is not None and dec is not None:
-                ui_ev.append({"action": "aladin_command", "command": "goto", "ra_deg": ra, "dec_deg": dec, "target": name, "fov_deg": float(args.get("fov_deg") or 0.5)})
+                goto_ev = {
+                    "action": "aladin_command",
+                    "command": "goto",
+                    "ra_deg": ra,
+                    "dec_deg": dec,
+                    "target": name,
+                    "fov_deg": float(args.get("fov_deg") or 0.5),
+                    "require_ack": True,
+                    "ack_timeout_s": 4.0,
+                }
+                if session is not None and hasattr(session, "_dispatch_ui_events"):
+                    confs = await session._dispatch_ui_events(ui_ev + [goto_ev])
+                    goto_conf = next((c for c in confs if c.get("action") == "aladin_command"), None)
+                    aladin_centered = bool(goto_conf and goto_conf.get("ok"))
+                    aladin_detail = str((goto_conf or {}).get("detail") or "unconfirmed")
+                    ui_ev = []  # ya despachado y confirmado
+                else:
+                    ui_ev.append(goto_ev)
+            res_out = {
+                **res,
+                "aladin_centered": aladin_centered,
+                "aladin_ack_detail": aladin_detail,
+                "navigation_status": "centered_confirmed" if aladin_centered else "coordinates_resolved_only",
+            }
+            if aladin_centered:
+                sum_txt = (
+                    f"{name} resuelto mediante CDS Sesame ({otype}) y centrado en el visor astronómico "
+                    f"({aladin_detail}; ICRS RA {ra:.4f}°, Dec {dec:.4f}°)."
+                )
+            else:
+                sum_txt = (
+                    f"{name} resuelto mediante CDS Sesame ({otype}). Coordenadas ICRS recuperadas: "
+                    f"RA {ra:.4f}°, Dec {dec:.4f}° (centrado del visor pendiente de confirmación)."
+                )
             return {
-                "summary": f"{name} resuelto mediante CDS Sesame ({otype}). Coordenadas ICRS: ascensión recta {ra:.4f} grados, declinación {dec:.4f} grados.",
-                "data": res,
+                "summary": sum_txt,
+                "data": res_out,
                 "ui_events": ui_ev,
             }
 
@@ -1849,7 +1885,35 @@ class ToolRegistry:
             if ra is None or dec is None:
                 return {"ok": False, "summary": f"Necesito un objeto o coordenadas válidas para buscar observaciones de {mission}."}
 
-            res = await _with_http(
+            # Navegación astronómica no bloqueante (V3 · Sección 12):
+            # 1) Abrir inmediatamente el módulo astronómico y centrar Aladin con las coordenadas ya resueltas.
+            # 2) Ejecutar MAST con ventana interactiva corta; si excede el umbral o hace timeout, continuar
+            #    en segundo plano sin bloquear jamás el visor ni la respuesta al usuario.
+            aladin_centered = False
+            aladin_detail = "coordinates_only"
+            if session is not None and hasattr(session, "_dispatch_ui_events"):
+                nav_events = [
+                    {"action": "astro_view", "view": "resolve", "data": {**(resolved or {}), "canonical_name": obj_name, "ra_deg": float(ra), "dec_deg": float(dec), "request_id": req_id, "mast_loading": True, "mission": mission}, "open_lab": True},
+                    {"action": "mode", "mode": "lab"},
+                    {
+                        "action": "aladin_command",
+                        "command": "goto",
+                        "request_id": req_id,
+                        "ra_deg": float(ra),
+                        "dec_deg": float(dec),
+                        "target": obj_name,
+                        "fov_deg": float(rec_fov or args.get("fov_deg") or 0.35),
+                        "require_ack": True,
+                        "ack_timeout_s": 4.0,
+                    },
+                ]
+                nav_confs = await session._dispatch_ui_events(nav_events)
+                g_conf = next((c for c in nav_confs if c.get("action") == "aladin_command"), None)
+                aladin_centered = bool(g_conf and g_conf.get("ok"))
+                aladin_detail = str((g_conf or {}).get("detail") or "unconfirmed")
+
+            interactive_budget_s = float(args.get("interactive_timeout_s") or 3.5)
+            mast_coro = _with_http(
                 ctx,
                 lambda h: query_mast_observations(
                     h,
@@ -1865,15 +1929,95 @@ class ToolRegistry:
                     object_name=obj_name,
                 ),
             )
+            mast_task = asyncio.create_task(mast_coro)
+            done, _ = await asyncio.wait({mast_task}, timeout=max(0.5, interactive_budget_s))
+
+            if not done:
+                # Continuar recuperación complementaria de MAST en segundo plano sin bloquear el visor (V3 · Sec. 12)
+                async def _finish_mast_background() -> None:
+                    try:
+                        bg_res = await mast_task
+                        if isinstance(bg_res, dict):
+                            bg_res["request_id"] = req_id
+                            if resolved:
+                                bg_res["resolved_object"] = resolved
+                            if session is not None and hasattr(session, "send"):
+                                await session.send(
+                                    "ui_command",
+                                    action="astro_view",
+                                    view="mast",
+                                    data=bg_res,
+                                    open_lab=False,
+                                )
+                    except Exception as bg_exc:
+                        if session is not None and hasattr(session, "send"):
+                            await session.send(
+                                "ui_command",
+                                action="astro_view",
+                                view="mast",
+                                data={
+                                    "ok": False,
+                                    "request_id": req_id,
+                                    "target": obj_name,
+                                    "mission": mission,
+                                    "error": f"Consulta MAST en segundo plano expiró o falló ({type(bg_exc).__name__}). El visor permanece centrado y operativo.",
+                                },
+                                open_lab=False,
+                            )
+
+                bg_watcher = asyncio.create_task(_finish_mast_background())
+                if session is not None:
+                    bg_set = getattr(session, "_background_astro_tasks", None)
+                    if bg_set is None:
+                        bg_set = set()
+                        session._background_astro_tasks = bg_set
+                    bg_set.add(bg_watcher)
+                    bg_watcher.add_done_callback(bg_set.discard)
+
+                center_phrase = (
+                    f"Visor astronómico centrado en {obj_name} ({aladin_detail}; RA {float(ra):.4f}°, Dec {float(dec):.4f}°)."
+                    if aladin_centered
+                    else f"Coordenadas ICRS de {obj_name} resueltas (RA {float(ra):.4f}°, Dec {float(dec):.4f}°; centrado visual pendiente de confirmación)."
+                )
+                return {
+                    "ok": True,
+                    "summary": (
+                        f"{center_phrase} La consulta de productos {mission} en STScI MAST continúa en segundo plano "
+                        f"sin bloquear el observatorio y actualizará el panel automáticamente."
+                    ),
+                    "data": {
+                        "ok": True,
+                        "request_id": req_id,
+                        "target": obj_name,
+                        "ra_deg": float(ra),
+                        "dec_deg": float(dec),
+                        "mission": mission,
+                        "aladin_centered": aladin_centered,
+                        "aladin_ack_detail": aladin_detail,
+                        "navigation_status": "centered_confirmed" if aladin_centered else "coordinates_resolved_only",
+                        "mast_status": "loading_background",
+                        "non_blocking": True,
+                    },
+                    "ui_events": [],
+                }
+
+            res = mast_task.result()
             res["request_id"] = req_id
+            res["aladin_centered"] = aladin_centered
+            res["aladin_ack_detail"] = aladin_detail
             if resolved:
                 res["resolved_object"] = resolved
 
             if not res.get("ok"):
+                center_note = (
+                    f" El visor ya quedó centrado en {obj_name} (RA {float(ra):.4f}°, Dec {float(dec):.4f}°)."
+                    if aladin_centered
+                    else f" Coordenadas resueltas: RA {float(ra):.4f}°, Dec {float(dec):.4f}° (sin centrado confirmado)."
+                )
                 return {
-                    "ok": False,
-                    "summary": res.get("error", f"No se pudo consultar STScI MAST para {mission}."),
-                    "data": res,
+                    "ok": bool(aladin_centered),
+                    "summary": (res.get("error", f"No se pudo consultar STScI MAST para {mission}.") + center_note).strip(),
+                    "data": {**res, "mast_failed": True, "non_blocking": True},
                     "ui_events": [
                         {"action": "astro_view", "view": "mast", "data": res, "open_lab": True},
                         {"action": "mode", "mode": "lab"},
