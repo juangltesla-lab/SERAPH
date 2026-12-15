@@ -1057,6 +1057,144 @@ class ExecutiveOperationalState:
         self._recent_domain = "lab"
         self.pending_simulation_spec = {**dict(spec), "recorded_at": _utc_now()}
 
+    def sync_canonical_lab_artifact(
+        self,
+        raw_obj: dict[str, Any],
+        *,
+        renderer: str = "",
+        selected_tab: str = "",
+        visibility: bool | None = None,
+        last_verified_revision: Any = None,
+        original_request: str = "",
+    ) -> dict[str, Any]:
+        """Construye y sincroniza la representación canónica unificada del laboratorio (V3 · Sección 5).
+
+        Incluye los 16 campos canónicos obligatorios y unifica semánticamente simulaciones numéricas,
+        escenas 3D, Math Studio y lesson_motion sin perder controles ni métricas.
+        """
+        obj = dict(raw_obj or {})
+        raw_params = obj.get("parameters")
+        controls: list[dict[str, Any]] = []
+        params_map: dict[str, Any] = {}
+        units_map: dict[str, str] = dict(obj.get("units") or {}) if isinstance(obj.get("units"), dict) else {}
+
+        if isinstance(raw_params, list):
+            for p in raw_params:
+                if isinstance(p, dict) and p.get("key"):
+                    k = str(p["key"])
+                    params_map[k] = p.get("value")
+                    controls.append({
+                        "key": k,
+                        "label": str(p.get("label") or k),
+                        "value": p.get("value"),
+                        "min": p.get("min"),
+                        "max": p.get("max"),
+                        "step": p.get("step"),
+                        "unit": str(p.get("unit") or p.get("units") or ""),
+                    })
+                    if p.get("unit") or p.get("units"):
+                        units_map[k] = str(p.get("unit") or p.get("units"))
+        elif isinstance(raw_params, dict):
+            params_map = dict(raw_params)
+            for c in (obj.get("controls") or []):
+                if isinstance(c, dict) and c.get("key"):
+                    controls.append(dict(c))
+
+        prev = self.canonical_lab_artifact or {}
+        sim_id = str(obj.get("simulation_id") or obj.get("id") or prev.get("simulation_id") or "")
+        scene_id = str(obj.get("scene_id") or obj.get("id") or sim_id or prev.get("scene_id") or "")
+        artifact_id = str(obj.get("artifact_id") or sim_id or scene_id or prev.get("artifact_id") or "")
+        kind = str(obj.get("scientific_kind") or obj.get("kind") or obj.get("scene_type") or obj.get("engine") or prev.get("scientific_kind") or "")
+        rev = obj.get("revision") if obj.get("revision") is not None else obj.get("version")
+        if rev is None:
+            rev = prev.get("revision") or 1
+
+        eff_renderer = renderer or str(obj.get("renderer") or "")
+        if not eff_renderer:
+            if kind == "fourier_generative":
+                eff_renderer = "fourier_svg_frames"
+            elif kind == "lesson_motion":
+                eff_renderer = "lesson_motion"
+            elif obj.get("scene_3d") or "3d" in kind.lower():
+                eff_renderer = "webgl_3d"
+            elif (obj.get("playback") or {}).get("kind") == "nbody_2d":
+                eff_renderer = "nbody_2d"
+            else:
+                eff_renderer = "svg_2d"
+
+        playback = obj.get("playback") if isinstance(obj.get("playback"), dict) else {}
+        if playback.get("sweep_active"):
+            anim_state = "sweeping"
+        elif obj.get("running") is False:
+            anim_state = "paused"
+        elif playback or obj.get("frames"):
+            anim_state = "playing"
+        else:
+            anim_state = str(obj.get("animation_state") or "idle")
+
+        vis = bool(visibility) if visibility is not None else bool(obj.get("visible", obj.get("rendered", prev.get("visibility", False))))
+        verified_rev = last_verified_revision if last_verified_revision is not None else (rev if vis else prev.get("last_verified_revision"))
+        tab = selected_tab or str(obj.get("selected_tab") or ("fluids" if kind in {"fluid_circuit_1d", "fluid_navier_stokes_2d"} else "sim"))
+
+        # Unificación semántica con lesson_motion cuando representan el mismo fenómeno
+        linked_ids = list(prev.get("linked_artifact_ids") or [])
+        if prev.get("artifact_id") and prev.get("artifact_id") != artifact_id:
+            prev_kind = str(prev.get("scientific_kind") or "")
+            if (prev_kind == "lesson_motion" or kind == "lesson_motion") and prev.get("artifact_id") not in linked_ids:
+                linked_ids.append(str(prev["artifact_id"]))
+
+        canonical = {
+            "artifact_id": artifact_id,
+            "scene_id": scene_id,
+            "simulation_id": sim_id,
+            "revision": rev,
+            "renderer": eff_renderer,
+            "scientific_kind": kind,
+            "title": str(obj.get("title") or prev.get("title") or artifact_id),
+            "discipline": str(obj.get("discipline") or prev.get("discipline") or ""),
+            "original_request": str(original_request or obj.get("original_request") or prev.get("original_request") or ""),
+            "governing_equations": list(obj.get("governing_equations") or prev.get("governing_equations") or []),
+            "parameters": params_map,
+            "controls": controls or list(prev.get("controls") or []),
+            "units": units_map,
+            "current_time": float(obj.get("current_time") or 0.0),
+            "animation_state": anim_state,
+            "selected_tab": tab,
+            "visibility": vis,
+            "computed_metrics": dict(obj.get("computed_metrics") or {}),
+            "last_verified_revision": verified_rev,
+            "linked_artifact_ids": linked_ids[-6:],
+            "rendered": vis,
+            "visible": vis,
+            "updated_at": _utc_now(),
+        }
+        self.canonical_lab_artifact = canonical
+        self.active_simulation = {
+            "scene_id": scene_id,
+            "artifact_id": artifact_id,
+            "simulation_id": sim_id,
+            "revision": rev,
+            "title": canonical["title"],
+            "parameters": params_map,
+            "controls": canonical["controls"],
+            "rendered": vis,
+            "visible": vis,
+            "discipline": canonical["discipline"],
+            "kind": kind,
+            "renderer": eff_renderer,
+            "computed_metrics": canonical["computed_metrics"],
+            "spec": {"controls": canonical["controls"], "governing_equations": canonical["governing_equations"]},
+            "verified_at": canonical["updated_at"],
+        }
+        self._touch_domain(
+            "lab",
+            canonical_lab_artifact=dict(canonical),
+            active_simulation=dict(self.active_simulation),
+        )
+        if vis:
+            self.pending_simulation_spec = None
+        return canonical
+
     def sync_simulation(
         self,
         scene_id: str,

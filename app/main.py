@@ -683,6 +683,18 @@ async def create_simulation_endpoint(body: SimulationCreateRequest, request: Req
         if body.save:
             spec = await asyncio.to_thread(request.app.state.profile.save_simulation, spec)
         request.app.state.last_lab_simulation = spec
+        # Sincronizar edición manual de sliders hacia el estado operativo canónico de todas las sesiones activas (V3 · Sec. 5)
+        for sess in list(getattr(request.app.state, "active_sessions", []) or []):
+            try:
+                sess.active_simulation = spec
+                if hasattr(sess, "_ensure_executive"):
+                    sess._ensure_executive().sync_canonical_lab_artifact(
+                        spec,
+                        visibility=True,
+                        last_verified_revision=spec.get("version"),
+                    )
+            except Exception:
+                pass
         return spec
     except ValueError as exc:
         return _lab_error_response(
@@ -756,6 +768,18 @@ def update_simulation_parameters(sim_id: str, body: SimulationParamsRequest, req
         if body.save:
             spec = request.app.state.profile.save_simulation(spec)
         request.app.state.last_lab_simulation = spec
+        # Sincronizar edición manual de sliders hacia el estado operativo canónico de todas las sesiones activas (V3 · Sec. 5)
+        for sess in list(getattr(request.app.state, "active_sessions", []) or []):
+            try:
+                sess.active_simulation = spec
+                if hasattr(sess, "_ensure_executive"):
+                    sess._ensure_executive().sync_canonical_lab_artifact(
+                        spec,
+                        visibility=True,
+                        last_verified_revision=spec.get("version"),
+                    )
+            except Exception:
+                pass
         return spec
     except ValueError as exc:
         return _lab_error_response(422, "invalid_parameters", str(exc))
@@ -783,6 +807,18 @@ def reset_simulation_endpoint(sim_id: str, body: SimulationResetRequest, request
         if body.save:
             spec = request.app.state.profile.save_simulation(spec)
         request.app.state.last_lab_simulation = spec
+        # Sincronizar edición manual de sliders hacia el estado operativo canónico de todas las sesiones activas (V3 · Sec. 5)
+        for sess in list(getattr(request.app.state, "active_sessions", []) or []):
+            try:
+                sess.active_simulation = spec
+                if hasattr(sess, "_ensure_executive"):
+                    sess._ensure_executive().sync_canonical_lab_artifact(
+                        spec,
+                        visibility=True,
+                        last_verified_revision=spec.get("version"),
+                    )
+            except Exception:
+                pass
         return spec
     except ValueError as exc:
         return _lab_error_response(422, "reset_error", str(exc))
@@ -1995,6 +2031,17 @@ def runtime_geogebra_inspect_endpoint(body: dict[str, Any]):
         objects=b.get("objects") if isinstance(b.get("objects"), list) else [],
     )
     return {"ok": True, **res}
+
+
+@app.get("/api/lessons/{key}.mp4")
+def lesson_video(key: str):
+    from .cognitive.manim_runner import CACHE_DIR
+    if not re.fullmatch(r"[0-9a-f]{24}", key):
+        raise HTTPException(404)
+    video = CACHE_DIR / f"lesson_{key}.mp4"
+    if not video.is_file():
+        raise HTTPException(404)
+    return FileResponse(video, media_type="video/mp4")
 
 
 @app.post("/api/runtime/manim/generate")

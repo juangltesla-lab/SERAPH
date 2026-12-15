@@ -523,7 +523,8 @@ function getOrAttachSharedSim3D(slot, opts = {}) {
     sharedGestureCtrl: globalReflexCtrl,
     gestureManager,
     onSetRendererSuspended: (flag) => setRendererSuspended(Boolean(flag) || teachingModeActive),
-    onReflex: (ev) => handleLocalReflexGesture(ev),
+    onScientificPrompt: (text) => control("text", {text, speak:false}),
+    onReflex: () => {}, // Los gestos se enrutan a la escena mediante gestureManager.
     onSensorSync: (partial) => pushSensorStatus(partial),
     onNotice: (msg, level) => showSystemToast(msg, level),
     ...opts,
@@ -572,13 +573,9 @@ const lab = createLabController(el("lab-host"), {
       socket.send(JSON.stringify({ type: "calculus_state_sync", state: snapshot }));
     }
   },
+  onScientificPrompt: (text) => control("text", {text, speak:false}),
   onAudioInterrupt: () => {
-    if (output.pending() || busy) {
-      silence();
-      if (ready && socket?.readyState === WebSocket.OPEN) {
-        try { control("interrupt"); } catch {}
-      }
-    }
+    // El transporte de una animación no es una orden de cancelación de voz.
     lab.getMathStudioCtrl?.()?.clearNarrationSync?.();
   },
 });
@@ -698,9 +695,6 @@ const output = player({
   drained: () => {
     subtitleDrivenByAudio = false;
     lab.getMathStudioCtrl?.()?.clearNarrationSync?.();
-    if (ready && micReady && socket?.readyState === WebSocket.OPEN) {
-      try { socket.send(JSON.stringify({ type: "mic_flush" })); } catch {}
-    }
     if (!busy) {
       idle();
       if (hasAudioInIntervention && !output.isPaused() && !subtitleTextOnlyMode) {
@@ -863,7 +857,7 @@ function sendSubsystemMsg(payload) {
 
 function control(type, extras = {}) {
   if (!ready) return false;
-  if (type !== "mic_on" && type !== "mic_off") {
+  if (["text","interrupt","replay"].includes(type)) {
     silence();
     notice("");
     infoBanner("");
@@ -1134,6 +1128,10 @@ async function handleUiCommand(cmd) {
     renderConferenceState(cmd.conference);
     return;
   }
+  if (action === "speech_hold") {
+    await output.holdForSpeech(Boolean(cmd.active));
+    return;
+  }
   if (action === "stop_speech_only") {
     silence();
     renderSubsystemBadges({ ..._latestSubsystems, audio_output: "IDLE" });
@@ -1286,10 +1284,14 @@ async function handleUiCommand(cmd) {
     }
     // Confirmar SOLO después del primer frame renderizado de la revisión aplicada
     const frameMeta = ok && simCtrl?.waitNextRenderedFrame
-      ? await simCtrl.waitNextRenderedFrame(incomingId, incomingRev, { timeoutMs: 550 })
+      ? await simCtrl.waitNextRenderedFrame(incomingId, incomingRev, { timeoutMs: 1400 })
       : { rendered: false, frame_number: 0 };
-    ackOk = ok && (loadRes.ok !== false);
-    const frameTag = frameMeta?.rendered ? `frame${frameMeta.frame_number}` : (frameMeta?.reason || "no_frame");
+    const displayed = simCtrl?.getDynamicScene?.();
+    ackOk = ok && loadRes.ok !== false && frameMeta?.rendered === true && simCtrl.isCanvasMounted?.()
+      && lab.getActiveTab?.() === (targetView === "sim" ? "sim" : "calculus")
+      && displayed?.scene_id === incomingId && Number(displayed?.revision || 1) === incomingRev
+      && frameMeta.scene_id === incomingId && Number(frameMeta.revision) === incomingRev;
+    const frameTag = !simCtrl?.isCanvasMounted?.() ? "canvas_detached" : frameMeta?.rendered ? `frame${frameMeta.frame_number}` : (frameMeta?.reason || "no_frame");
     ackDetail = `${loadRes.status || "effective_change"}:${incomingId || "sci3d"}:rev${incomingRev}:${targetView}:${frameTag}`;
     return;
   }
@@ -1311,13 +1313,49 @@ async function handleUiCommand(cmd) {
     ackDetail = ackOk ? "camera_updated" : "camera_update_failed";
     return;
   }
-  if (action === "sci3d_set_time") {
-    const simCtrl = lab.getActive3DStageCtrl?.() || window.__SERAPH_UNIFIED_3D__ || lab.openSim3D?.();
-    if (simCtrl?.setSceneTime) {
-      simCtrl.setSceneTime(Number(cmd.t) || 0, cmd.playing);
+  if (action === "lesson_video") {
+    const current = lab.getLesson?.();
+    ackOk = Boolean(current && current.id === cmd.scene_id && await current.showFilm(cmd.url));
+    ackDetail = ackOk ? "manim_playing" : "movie_not_shown";
+    return;
+  }
+  if (action === "lesson_time" || action === "sci3d_set_time") {
+    const stored = lab.getActiveSimulation?.();
+    const spatial = lab.getStored3DScene?.();
+    if (action === "lesson_time" && stored?.kind === "lesson_motion" && stored.id === cmd.scene_id) {
+      labLockedForTurn = true;
+      if (getMode() !== "lab") setMode("lab");
+      if (!lab.getLesson?.()) lab.setSimulation(stored);
+    } else if (action === "sci3d_set_time" && spatial && spatial.scene_id === cmd.scene_id && spatial.revision === cmd.revision) {
+      labLockedForTurn = true;
+      if (getMode() !== "lab") setMode("lab");
+      if (!lab.getActive3DStageCtrl?.()?.isCanvasMounted?.()) lab.openUnified3D("sim",spatial,{preserveCamera:true});
     }
-    ackOk = Boolean(simCtrl);
-    ackDetail = `t=${Number(cmd.t) || 0}`;
+    const lesson = lab.getLesson?.();
+    if (lesson && (!cmd.scene_id || cmd.scene_id === lesson.id)) {
+      const t = cmd.relative ? cmd.t * lesson.duration / 100 : cmd.t;
+      ackOk = Boolean(await lesson.setTime(t,cmd.playing)) && lesson.state().visible;
+      ackDetail = ackOk ? JSON.stringify(lesson.state()) : "lesson_time_rejected";
+      return;
+    }
+    const ctrl = lab.getActive3DStageCtrl?.();
+    const scene = ctrl?.getDynamicScene?.(), tl = scene?.timeline;
+    const matches = ctrl?.isCanvasMounted?.() && tl?.enabled &&
+      (!cmd.scene_id || scene.scene_id === cmd.scene_id) && (!cmd.revision || scene.revision === cmd.revision);
+    const t = cmd.relative ? tl?.t_min+(tl?.t_max-tl?.t_min)*cmd.t/100 : cmd.t;
+    ackOk = false;
+    ackDetail = "no_matching_timeline";
+    if (matches && (t == null || (Number.isFinite(t) && t >= tl.t_min && t <= tl.t_max))) {
+      const before = ctrl.getSceneTime();
+      const target = t ?? before.t;
+      if (!ctrl.setSceneTime(target, cmd.playing)) return;
+      const frame = await ctrl.waitNextRenderedFrame(scene.scene_id, scene.revision, {timeoutMs:1800});
+      const after = ctrl.getSceneTime();
+      ackOk = ctrl.isCanvasMounted() && frame.rendered === true && frame.scene_id === scene.scene_id
+        && frame.revision === scene.revision && (cmd.playing == null || after.playing === cmd.playing)
+        && (after.playing || Math.abs(after.t-target)<.001);
+      ackDetail = ackOk ? JSON.stringify(after) : "time_not_confirmed";
+    }
     return;
   }
   if (action === "open_lab_module") {
@@ -1671,6 +1709,28 @@ async function handleUiCommand(cmd) {
     toggleSheet(null, false);
     lab.setSimulation(cmd.simulation);
     if (cmd.open_lab !== false) { labLockedForTurn = true; setMode("lab"); }
+    const expectedTab = ["fluid_circuit_1d", "fluid_navier_stokes_2d"].includes(cmd.simulation.kind) ? "fluids" : "sim";
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    const st = lab.getSimulationStatus?.() || {};
+    const expectedVer = Number(cmd.expected_revision || cmd.simulation.version || 0);
+    const tabOk = lab.getActiveTab?.() === expectedTab;
+    const revOk = !expectedVer || Number(st.version || 0) === expectedVer;
+    const visualOk = Boolean(st.renderedVisual || expectedTab === "fluids" || cmd.simulation.kind === "lesson_motion");
+    ackOk = Boolean(tabOk && revOk && visualOk);
+    if (cmd.simulation.kind === "lesson_motion") {
+      const mounted = lab.getLesson?.();
+      ackOk = Boolean(tabOk && mounted && mounted.id === cmd.simulation.id && mounted.paint() && mounted.state().visible);
+      ackDetail = ackOk ? `drawn:${mounted.id}:rev${expectedVer || 1}` : "motion_not_drawn";
+    } else if (cmd.simulation.kind === "fourier_generative") {
+      const pb = st.playback || {};
+      const framesOk = Number(pb.framesCount || st.framesCount || 0) > 0 && Boolean(pb.renderedSvg || st.renderedVisual);
+      ackOk = Boolean(ackOk && framesOk);
+      ackDetail = ackOk
+        ? `fourier:${st.id}:rev${st.version}:k${pb.kModes ?? st.domParams?.K_modes ?? ""}:frames${pb.framesCount || st.framesCount}:sweep${pb.sweepActive ? 1 : 0}`
+        : `fourier_unconfirmed:tab=${tabOk}:rev=${st.version}/${expectedVer}:frames=${pb.framesCount || 0}`;
+    } else {
+      ackDetail = ackOk ? `${expectedTab}:${st.id || cmd.simulation.id || ""}:rev${st.version || 1}` : `sim_unconfirmed:tab=${tabOk}:rev=${revOk}:vis=${visualOk}`;
+    }
     return;
   }
   if (action === "simulation_cleared") {
@@ -1918,6 +1978,12 @@ function connect() {
     }
     if (m.type === "mic_speech") {
       micSpeechActive = Boolean(m.active);
+      if (micSpeechActive && output.pending() && output.isAutoDuckEnabled?.()) {
+        output.duck?.(0.28, 60, { maxHoldMs: 1400 });
+      } else if (!micSpeechActive && output.isDucked?.()) {
+        output.unduck?.(110);
+      }
+      if (micReady) el("mic-status").textContent = micSpeechActive ? "Recibiendo voz…" : "";
       return;
     }
     if (m.type === "system_notice") {
@@ -1994,6 +2060,10 @@ function connect() {
     if (m.type === "mic_ready") { micReady = true; setLifecycle("escucha"); }
     if (m.type === "state") {
       statusText(m.value, m.visual_state);
+      if (micReady && !micSpeechActive) {
+        el("mic-status").textContent = m.value === "escuchando"
+          ? (dictationModeOn ? "Dictado científico…" : "Escuchando…") : "";
+      }
       if (m.value === "procesando" || m.value === "procesamiento") setLifecycle("procesamiento");
       else if (m.value === "escuchando" || m.value === "escucha") setLifecycle("escucha");
       if (m.value === "listo" || m.value === "reposo" || m.value === "escuchando") {
@@ -2284,78 +2354,21 @@ async function openMic() {
     inputCtx.createMediaStreamSource(stream).connect(inputNode);
     inputNode.connect(silentGain);
     silentGain.connect(inputCtx.destination);
-    // Buffer circular previo en cliente (18 tramas = 576 ms) para no perder la primera sílaba («¿Cómo estás?»)
-    // al salir de la cola anti-eco o al interrumpir hablando con claridad sobre el altavoz.
-    const preRollQueue = [];
-    const MAX_PREROLL_FRAMES = 18;
-    let bargeInRunFrames = 0;
-    let wasGated = false;
-    const frameSpeechMetrics = (buf) => {
-      const pcm = new Int16Array(buf);
-      let s = 0;
-      let zc = 0;
-      for (let i = 0; i < pcm.length; i++) {
-        const v = pcm[i] / 32768;
-        s += v * v;
-        if (i > 0 && ((pcm[i] >= 0) !== (pcm[i - 1] >= 0))) zc++;
-      }
-      return { rms: Math.sqrt(s / Math.max(1, pcm.length)), zcr: zc / Math.max(1, pcm.length) };
-    };
-    const frameRms = (buf) => frameSpeechMetrics(buf).rms;
+    // El audio con cancelación de eco llega también durante la reproducción.
+    // Silero decide el inicio de voz en el servidor con el mismo pre-roll que en reposo.
+    let micBacklog = false;
     inputNode.port.onmessage = ({ data }) => {
-      if (!ready || !micReady) return;
-      const speakingNow = Boolean(output.pending() && !output.isPaused());
-      const inEchoTail = Boolean(output.recentlyPlayed?.(180));
-      if (speakingNow || inEchoTail) {
-        wasGated = true;
-        preRollQueue.push(data.slice(0));
-        if (preRollQueue.length > MAX_PREROLL_FRAMES) preRollQueue.shift();
-        // Interrupción verbal deliberada en 2 etapas (Sección 2):
-        // - Atenuación temporal (ducking) DESACTIVADA por defecto; solo actúa si el usuario la habilita explícitamente.
-        // - Exige energía sostenida en banda vocal humana (>= 9 tramas ≈ 288 ms) para ignorar eco, clics, silla o ruido breve.
-        const fm = frameSpeechMetrics(data);
-        const speechLike = fm.rms >= 0.072 && fm.zcr >= 0.022 && fm.zcr <= 0.20;
-        if (speakingNow && speechLike) {
-          bargeInRunFrames++;
-          if (bargeInRunFrames === 4 && output.isAutoDuckEnabled?.()) {
-            output.duck?.(0.28, 60, { maxHoldMs: 1400 });
-          }
-          if (bargeInRunFrames >= 9) {
-            bargeInRunFrames = 0;
-            output.stop();
-            sendSubsystemMsg({ type: "stop_speech_only" });
-            setExpression({ intent: "escucha", intensity: 0.9, gazeTarget: "front" });
-            wasGated = false;
-            while (preRollQueue.length) {
-              const pkt = preRollQueue.shift();
-              if (socket.bufferedAmount <= 131072) socket.send(pkt);
-            }
-          }
-        } else {
-          if (bargeInRunFrames > 0 || output.isDucked?.()) {
-            bargeInRunFrames = 0;
-            output.unduck?.(110);
-          }
+      if (!ready || !micReady || socket?.readyState !== WebSocket.OPEN) return;
+      if (socket.bufferedAmount > 131072) {
+        if (!micBacklog) {
+          micBacklog = true;
+          sendSubsystemMsg({type:"drop_partial_audio"});
+          showSystemToast("Se saturó el audio. Se reanudará al vaciarse la cola. Repite la última frase.", "warn");
         }
         return;
       }
-      bargeInRunFrames = 0;
-      if (output.isDucked?.()) output.unduck?.(100);
-      if (wasGated) {
-        wasGated = false;
-        // Enviar solo los últimos ~192 ms (6 tramas) si contienen voz real del usuario al salir de la cola eco
-        const tailFrames = preRollQueue.splice(-6);
-        preRollQueue.length = 0;
-        const hasVoiceInTail = tailFrames.some((f) => frameRms(f) >= 0.02);
-        if (hasVoiceInTail) {
-          for (const pkt of tailFrames) {
-            if (socket.bufferedAmount <= 131072) socket.send(pkt);
-          }
-        }
-      }
-      if (socket.bufferedAmount > 131072) {
-        sendSubsystemMsg({ type: "mic_off" }); releaseMic(); showSystemToast("El audio se retrasó. Volvé a activar el micrófono.", "warn"); return;
-      }
+      if (micBacklog && socket.bufferedAmount > 16384) return;
+      micBacklog = false;
       socket.send(data);
     };
     stream.getAudioTracks()[0].onended = () => { sendSubsystemMsg({ type: "mic_off" }); releaseMic(); el("mic-status").textContent = "Micrófono desconectado."; };

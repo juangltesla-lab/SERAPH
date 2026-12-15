@@ -354,9 +354,9 @@ def _render_fourier_multipanel_svg(
     ky = y4 + h4 - (float(l2_active) / max(0.05, float(np.max(e_arr)) * 1.1)) * h4
 
     parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" style="width:100%;height:auto;background:#07111a;border-radius:12px;font-family:Inter,Segoe UI,sans-serif">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" data-fourier-svg="1" style="width:100%;height:auto;background:#07111a;border-radius:12px;font-family:Inter,Segoe UI,sans-serif">',
         f'<text x="24" y="26" fill="#eef4f7" font-size="14" font-weight="600">{title}</text>',
-        f'<text x="{W - 22}" y="26" text-anchor="end" fill="#7dc5bd" font-size="11">K={k_active} modos · Error L²={l2_active*100:.2f}%</text>',
+        f'<text x="{W - 22}" y="26" text-anchor="end" fill="#7dc5bd" font-size="11" data-fourier-role="status-label">K={k_active} modos · Error L²={l2_active*100:.2f}%</text>',
     ]
     titles = [
         "1. Dominio temporal: g(t) original (cian) vs g_K(t) reconstruida (dorado)",
@@ -368,15 +368,15 @@ def _render_fourier_multipanel_svg(
         parts.append(f'<rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="6" fill="#0b1824" stroke="#1e3548" stroke-width="1"/>')
         parts.append(f'<text x="{px + 8}" y="{py - 6}" fill="#b7cad6" font-size="10.5">{pt}</text>')
 
-    parts.append(f'<polyline fill="none" stroke="#5ad2f4" stroke-width="2.0" points="{p1_orig}"/>')
-    parts.append(f'<polyline fill="none" stroke="#f5c56b" stroke-width="1.8" stroke-dasharray="5,3" points="{p1_rec}"/>')
+    parts.append(f'<polyline fill="none" stroke="#5ad2f4" stroke-width="2.0" data-fourier-role="orig-curve" points="{p1_orig}"/>')
+    parts.append(f'<polyline fill="none" stroke="#f5c56b" stroke-width="1.8" stroke-dasharray="5,3" data-fourier-role="recon-curve" points="{p1_rec}"/>')
     parts.append(f'<polyline fill="none" stroke="#34d399" stroke-width="2.0" points="{p2_num}"/>')
     if p2_ana:
         parts.append(f'<polyline fill="none" stroke="#fbbf24" stroke-width="1.3" stroke-dasharray="4,3" points="{p2_ana}"/>')
     if p3_pts:
         parts.append(f'<polyline fill="none" stroke="#c084fc" stroke-width="1.6" points="{p3_pts}"/>')
     parts.append(f'<polyline fill="none" stroke="#fb7185" stroke-width="2.0" points="{p4_pts}"/>')
-    parts.append(f'<circle cx="{kx:.1f}" cy="{ky:.1f}" r="4.5" fill="#fbbf24" stroke="#07111a" stroke-width="1.5"/>')
+    parts.append(f'<circle cx="{kx:.1f}" cy="{ky:.1f}" r="4.5" fill="#fbbf24" stroke="#07111a" stroke-width="1.5" data-fourier-role="l2-dot"/>')
     parts.append("</svg>")
     return "".join(parts)
 
@@ -463,24 +463,72 @@ def compile_fourier_generative_simulation(
     k_active = max(1, min(N // 2, int(round(p_map.get("K_modes", 24)))))
     g_recon, l2_active, rmse_active = _reconstruct_k(k_active)
 
-    # Curva de convergencia L2(K) y fotogramas reales de animación (evolución verificada)
-    k_sweep = [1, 2, 4, 6, 10, 15, 22, 32, 48, 72, 100]
-    if k_active not in k_sweep:
-        k_sweep = sorted(set(k_sweep + [k_active]))
+    # Soporte para barrido progresivo explícito (p. ej. K=5 -> K=100 · V3 Sección 6)
+    raw_sweep_from = ov.get("_sweep_from")
+    raw_sweep_to = ov.get("_sweep_to")
+    sweep_active = raw_sweep_from is not None and raw_sweep_to is not None
+    if sweep_active:
+        k_from = max(1, min(N // 2, int(round(float(raw_sweep_from)))))
+        k_to = max(1, min(N // 2, int(round(float(raw_sweep_to)))))
+        n_steps = max(8, min(32, int(ov.get("_sweep_steps") or 20)))
+        lin_vals = np.linspace(float(k_from), float(k_to), n_steps)
+        k_sweep_frames: list[int] = []
+        for v in lin_vals:
+            iv = int(round(float(v)))
+            if not k_sweep_frames or k_sweep_frames[-1] != iv:
+                k_sweep_frames.append(iv)
+        if k_sweep_frames[0] != k_from:
+            k_sweep_frames.insert(0, k_from)
+        if k_sweep_frames[-1] != k_to:
+            k_sweep_frames.append(k_to)
+        # El estado final queda exactamente en k_to (p. ej. K=100)
+        k_active = k_to
+        g_recon, l2_active, rmse_active = _reconstruct_k(k_active)
+        p_map["K_modes"] = float(k_active)
+        params_out = [{**p, "value": p_map[p["key"]]} for p in sci_spec.parameters]
+        k_curve_grid = sorted(set([1, 2, 4, 6, 10, 15, 22, 32, 48, 72, 100] + k_sweep_frames))
+    else:
+        k_from = 1
+        k_to = max(100, k_active)
+        k_sweep_frames = sorted(set([1, 2, 4, 6, 10, 15, 22, 32, 48, 72, 100, k_active]))
+        k_curve_grid = list(k_sweep_frames)
+
+    # Coordenadas SVG consistentes para renderizar cada fotograma directamente en el DOM (V3 · Sección 6)
+    p1_box = (46, 46, 400, 210)
+    p4_box = (492, 306, 400, 200)
+    t_min_svg, t_max_svg = float(t[0]), float(t[-1])
+    g_min_svg = float(min(np.min(g_t), np.min(g_recon))) - 0.12
+    g_max_svg = float(max(np.max(g_t), np.max(g_recon))) + 0.15
+
+    l2_curve_vals: list[float] = []
+    for kc in k_curve_grid:
+        _, ek_c, _ = _reconstruct_k(kc)
+        l2_curve_vals.append(round(ek_c, 6))
+    k_c_min = float(k_curve_grid[0])
+    k_c_max = float(max(k_curve_grid[-1], k_curve_grid[0] + 1))
+    e_c_max = max(0.05, float(max(l2_curve_vals)) * 1.1)
+
     l2_sweep: list[float] = []
     frames: list[dict[str, Any]] = []
-    for k_val in k_sweep:
+    for idx_f, k_val in enumerate(k_sweep_frames):
         rec_k, err_k, rmse_k = _reconstruct_k(k_val)
         l2_sweep.append(round(err_k, 6))
+        x4, y4, w4, h4 = p4_box
+        dot_cx = round(x4 + ((float(k_val) - k_c_min) / max(1.0, k_c_max - k_c_min)) * w4, 1)
+        dot_cy = round(y4 + h4 - (float(err_k) / e_c_max) * h4, 1)
         frames.append({
+            "frame_index": idx_f,
             "k_modes": int(k_val),
             "l2_error": round(err_k, 6),
             "rmse": round(rmse_k, 6),
             "sample_recon": [round(float(v), 5) for v in rec_k[::16]],
+            "svg_recon_points": _polyline_points(t, rec_k, *p1_box, t_min_svg, t_max_svg, g_min_svg, g_max_svg),
+            "svg_l2_cx": dot_cx,
+            "svg_l2_cy": dot_cy,
         })
 
     # Comprobar convergencia real y evolución cuadro a cuadro
-    monotonic_convergence = bool(l2_sweep[-1] <= l2_sweep[0] and l2_sweep[-1] < 0.05)
+    monotonic_convergence = bool(l2_curve_vals[-1] <= l2_curve_vals[0] and l2_curve_vals[-1] < 0.05)
     distinct_frames = len({tuple(fr["sample_recon"][:12]) for fr in frames})
     analytic_err = (
         round(float(np.max(np.abs(G_num_all[f_mask] - G_exact_all[f_mask])) / max(1e-9, float(np.max(np.abs(G_exact_all[f_mask]))))), 6)
@@ -510,24 +558,31 @@ def compile_fourier_generative_simulation(
         mag_exact=mag_exact_v,
         phase_v=phase_v,
         phase_mask=phase_sig_mask,
-        k_grid=k_sweep,
-        l2_grid=l2_sweep,
+        k_grid=k_curve_grid,
+        l2_grid=l2_curve_vals,
         k_active=k_active,
         l2_active=l2_active,
     )
 
+    summary_sweep_note = (
+        f"; barrido progresivo K={k_from}→{k_to} ({len(frames)} fotogramas, L²={l2_sweep[0]*100:.2f}%→{l2_sweep[-1]*100:.2f}%)"
+        if sweep_active
+        else ""
+    )
     return {
         "id": sim_id,
         "kind": "fourier_generative",
         "math_object": sci_spec.math_object,
         "engine": "fourier_generative",
         "viz_type": "svg",
+        "original_request": prompt,
         "rigor_level": "Simulación numérica generativa verificada (FT/DFT/FFT + referencia analítica)",
         "title": title,
         "discipline": "Análisis de Fourier y procesamiento de señales",
         "summary": (
             f"{title}: calculados g(t), magnitud |G(f)|, fase arg(G(f)) y reconstrucción progresiva g_K(t) "
-            f"(K={k_active}, error relativo L²={l2_active*100:.2f}%"
+            f"(K={k_active}, error relativo L²={l2_active*100:.2f}%, RMSE={rmse_active:.5f}"
+            + summary_sweep_note
             + (f", espaciado de franjas Δf≈{fringe_df:.3f} Hz" if fringe_df else "")
             + (f", discrepancia FFT vs analítica={analytic_err:.2e}" if analytic_err is not None else "")
             + ")."
@@ -560,17 +615,36 @@ def compile_fourier_generative_simulation(
         "domain": f"t ∈ [{-T/2:g}, {T/2:g}] s · f ∈ [-{f_lim:g}, {f_lim:g}] Hz",
         "numerical_method": "DFT/FFT centrada escalada (NumPy) + contraste analítico exacto",
         "validation_status": "Verificado numéricamente (convergencia L² y contraste analítico)",
+        "units": dict(sci_spec.units),
+        "playback": {
+            "kind": "fourier_frames",
+            "sweep_active": sweep_active,
+            "sweep_from": int(k_from),
+            "sweep_to": int(k_to),
+            "final_k": int(k_active),
+            "fps": 8,
+            "frames": frames,
+        },
         "computed_metrics": {
-            "k_active": k_active,
+            "k_active": int(k_active),
+            "l2_error": round(l2_active, 6),
             "l2_error_active": round(l2_active, 6),
+            "rmse": round(rmse_active, 6),
             "rmse_active": round(rmse_active, 6),
-            "l2_error_k1": l2_sweep[0],
-            "l2_error_kmax": l2_sweep[-1],
+            "l2_error_k1": l2_curve_vals[0],
+            "l2_error_kmax": l2_curve_vals[-1],
+            "l2_start": l2_sweep[0] if l2_sweep else round(l2_active, 6),
+            "l2_end": l2_sweep[-1] if l2_sweep else round(l2_active, 6),
             "monotonic_convergence": monotonic_convergence,
+            "analytic_err": analytic_err,
             "analytic_vs_fft_rel_err": analytic_err,
             "interference_fringe_df_hz": fringe_df,
             "distinct_animation_frames": distinct_frames,
+            "frames_count": len(frames),
             "animation_verified": distinct_frames >= 6,
+            "sweep_active": sweep_active,
+            "sweep_from": int(k_from),
+            "sweep_to": int(k_to),
         },
         "dominant_components": dominant_components,
         "frames": frames,

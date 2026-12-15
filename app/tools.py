@@ -737,12 +737,22 @@ class ToolRegistry:
             app_st = getattr(session, "app_state", None) if session else None
             return getattr(app_st, "last_lab_simulation", None) if app_st is not None else None
 
-        def _set_active_sim(session, spec):
+        def _set_active_sim(session, spec, *, visible: bool = False):
             if session:
                 session.active_simulation = spec
                 app_st = getattr(session, "app_state", None)
                 if app_st is not None:
                     app_st.last_lab_simulation = spec
+                ensure_exec = getattr(session, "_ensure_executive", None)
+                if callable(ensure_exec) and isinstance(spec, dict):
+                    try:
+                        ensure_exec().sync_canonical_lab_artifact(
+                            spec,
+                            visibility=visible,
+                            last_verified_revision=spec.get("version") if visible else None,
+                        )
+                    except Exception:
+                        pass
 
         # ---------- SIMULACIONES / LABORATORIO ----------
         async def sim_create(args, ctx):
@@ -819,9 +829,19 @@ class ToolRegistry:
             return {"summary": f"Simulación abierta: {spec['title']}.", "data": spec, "ui_events": [{"action": "simulation_loaded", "simulation": spec, "open_lab": True}, {"action": "mode", "mode": "lab"}]}
 
         async def sim_update(args, ctx):
+            from .cognitive.viz_engine import reset_dynamic_simulation
             session = ctx.get("session")
             cur = _get_active_sim(session)
-            incoming = args.get("parameters") if isinstance(args.get("parameters"), dict) else {k: v for k, v in args.items() if k not in ("simulation_id",)}
+            raw_ops = args.get("operations") if isinstance(args.get("operations"), list) else []
+            raw_params = args.get("parameters") if isinstance(args.get("parameters"), dict) else None
+            if raw_params is not None:
+                incoming = dict(raw_params)
+            else:
+                incoming = {
+                    k: v for k, v in (args or {}).items()
+                    if k not in {"simulation_id", "operations", "parameters", "compare", "reset"}
+                }
+
             if not cur:
                 # Si el usuario pidió pasar a física relativista 1PN o comparar Newton vs 1PN sin simulación previa, crear nbody_gravity directamente
                 if "physics_model" in incoming:
@@ -831,33 +851,247 @@ class ToolRegistry:
                         return {
                             "summary": f"Simulación construida: {spec['title']}. {spec['summary']}",
                             "data": spec,
-                            "ui_events": [{"action": "simulation_loaded", "simulation": spec, "open_lab": True}, {"action": "mode", "mode": "lab"}],
+                            "ui_events": [{"action": "simulation_loaded", "simulation": spec, "open_lab": True, "require_ack": True}, {"action": "mode", "mode": "lab"}],
                         }
-                return {"ok": False, "summary": "No hay una simulación activa en el laboratorio."}
-            merged = {p["key"]: p["value"] for p in cur.get("parameters", [])}
-            # Permitir alias semánticos como "masa" -> "mass_solar" o "delta_scale"
+                return {"ok": False, "error": "no_active_simulation", "summary": "No hay una simulación activa en el laboratorio."}
+
+            param_defs = [p for p in (cur.get("parameters") or []) if isinstance(p, dict) and p.get("key")]
+            valid_defs = {str(p["key"]): p for p in param_defs}
+            valid_keys = list(valid_defs.keys())
+            allowed_ops = [
+                "set", "increment", "decrement", "multiply", "divide",
+                "double", "halve", "sweep", "animate", "compare", "reset",
+            ]
+
+            def _reject_unknown(unknown: list[str]) -> dict[str, Any]:
+                return {
+                    "ok": False,
+                    "error": "unknown_parameters",
+                    "summary": (
+                        f"Parámetros desconocidos rechazados ({', '.join(unknown)}) para «{cur.get('title') or cur.get('id')}». "
+                        f"Claves válidas exactas: {', '.join(valid_keys)}."
+                    ),
+                    "data": {
+                        "ok": False,
+                        "error": "unknown_parameters",
+                        "unknown_keys": unknown,
+                        "valid_keys": valid_keys,
+                        "valid_schema": param_defs,
+                        "allowed_ops": allowed_ops,
+                        "artifact_id": cur.get("id"),
+                    },
+                }
+
+            def _clamp(pdef: dict[str, Any], val: float) -> Any:
+                lo = pdef.get("min")
+                hi = pdef.get("max")
+                out_v = float(val)
+                if lo is not None:
+                    out_v = max(float(lo), out_v)
+                if hi is not None:
+                    out_v = min(float(hi), out_v)
+                step = pdef.get("step")
+                if pdef.get("integer") or (step is not None and float(step) >= 1.0 and pdef.get("key") == "K_modes"):
+                    return int(round(out_v))
+                return round(out_v, 6)
+
+            # 1) Validar estrictamente claves directas entrantes (JAMÁS ignorar claves desconocidas como components_min / pulse_width_multiplier)
+            merged = {str(p["key"]): p.get("value") for p in param_defs}
+            before_vals = dict(merged)
+            before_metrics = dict(cur.get("computed_metrics") or {})
+
             delta_scale = incoming.pop("_scale", None)
             target_alias = incoming.pop("_alias", None)
-            if target_alias and not incoming:
-                for p in cur.get("parameters", []):
-                    hay = (p["key"] + " " + p.get("label", "")).lower()
-                    if target_alias in hay:
+            if target_alias and not incoming and not raw_ops:
+                matched_alias = False
+                for p in param_defs:
+                    hay = (str(p["key"]) + " " + str(p.get("label", ""))).lower()
+                    if str(target_alias).lower() in hay:
                         if delta_scale is not None:
-                            new_val = max(p["min"], min(p["max"], float(p["value"]) * float(delta_scale)))
-                            incoming[p["key"]] = round(new_val, 3)
+                            incoming[p["key"]] = _clamp(p, float(p["value"]) * float(delta_scale))
+                        matched_alias = True
                         break
-            merged.update(incoming)
-            updated = update_dynamic_simulation(cur["id"], merged)
-            if updated is None:
-                updated = infer_dynamic_viz_from_question(cur.get("kind", ""), merged, sim_id=cur["id"])
-            if updated is None:
-                updated = create_simulation(cur["kind"], merged, sim_id=cur["id"])
+                if not matched_alias:
+                    return _reject_unknown([str(target_alias)])
+
+            unknown_direct = [k for k in incoming.keys() if not str(k).startswith("_") and str(k) not in valid_defs]
+            if unknown_direct:
+                return _reject_unknown(unknown_direct)
+
+            # 2) Validar y aplicar operaciones semánticas estructuradas (`operations`)
+            requested_keys: set[str] = set()
+            sweep_info: dict[str, Any] | None = None
+            wants_reset = bool(args.get("reset"))
+            wants_compare = bool(args.get("compare"))
+            unknown_op_params: list[str] = []
+
+            for op_entry in raw_ops:
+                if not isinstance(op_entry, dict):
+                    continue
+                op_name = str(op_entry.get("op") or op_entry.get("operation") or "set").strip().lower()
+                if op_name == "reset":
+                    wants_reset = True
+                    continue
+                if op_name == "compare":
+                    wants_compare = True
+                    p_cmp = str(op_entry.get("param") or op_entry.get("key") or "").strip()
+                    if p_cmp and p_cmp in valid_defs and op_entry.get("value") is not None:
+                        pdef = valid_defs[p_cmp]
+                        merged[p_cmp] = _clamp(pdef, float(op_entry["value"]))
+                        requested_keys.add(p_cmp)
+                    continue
+                if op_name not in allowed_ops:
+                    return {
+                        "ok": False,
+                        "error": "unknown_operation",
+                        "summary": f"Operación de parámetro no admitida: '{op_name}'. Admitidas: {', '.join(allowed_ops)}.",
+                        "data": {"ok": False, "error": "unknown_operation", "allowed_ops": allowed_ops, "valid_keys": valid_keys},
+                    }
+                pk = str(op_entry.get("param") or op_entry.get("key") or "").strip()
+                if not pk or pk not in valid_defs:
+                    unknown_op_params.append(pk or "<vacío>")
+                    continue
+                pdef = valid_defs[pk]
+                cur_v = float(merged[pk]) if isinstance(merged[pk], (int, float)) else 0.0
+                requested_keys.add(pk)
+
+                if op_name == "set":
+                    val_raw = op_entry.get("value")
+                    if isinstance(val_raw, (int, float)):
+                        merged[pk] = _clamp(pdef, float(val_raw))
+                    else:
+                        merged[pk] = val_raw
+                elif op_name == "increment":
+                    delta = float(op_entry.get("value", pdef.get("step") or 1.0))
+                    merged[pk] = _clamp(pdef, cur_v + delta)
+                elif op_name == "decrement":
+                    delta = float(op_entry.get("value", pdef.get("step") or 1.0))
+                    merged[pk] = _clamp(pdef, cur_v - delta)
+                elif op_name == "multiply":
+                    factor = float(op_entry.get("value", op_entry.get("factor", 2.0)))
+                    merged[pk] = _clamp(pdef, cur_v * factor)
+                elif op_name == "divide":
+                    denom = float(op_entry.get("value", op_entry.get("factor", 2.0)))
+                    if abs(denom) < 1e-12:
+                        return {"ok": False, "error": "division_by_zero", "summary": "No se puede dividir un parámetro entre cero."}
+                    merged[pk] = _clamp(pdef, cur_v / denom)
+                elif op_name == "double":
+                    merged[pk] = _clamp(pdef, cur_v * 2.0)
+                elif op_name == "halve":
+                    merged[pk] = _clamp(pdef, cur_v * 0.5)
+                elif op_name in {"sweep", "animate"}:
+                    v_from = op_entry.get("from", op_entry.get("start", cur_v))
+                    v_to = op_entry.get("to", op_entry.get("end", op_entry.get("value", pdef.get("max", cur_v))))
+                    c_from = _clamp(pdef, float(v_from))
+                    c_to = _clamp(pdef, float(v_to))
+                    merged[pk] = c_to
+                    merged["_sweep_param"] = pk
+                    merged["_sweep_from"] = c_from
+                    merged["_sweep_to"] = c_to
+                    if op_entry.get("steps") is not None:
+                        merged["_sweep_steps"] = int(op_entry["steps"])
+                    sweep_info = {"param": pk, "from": c_from, "to": c_to}
+
+            if unknown_op_params:
+                return _reject_unknown(unknown_op_params)
+
+            # Aplicar claves directas válidas con clamping
+            for k, v in incoming.items():
+                if str(k).startswith("_"):
+                    merged[k] = v
+                    continue
+                pdef = valid_defs[k]
+                requested_keys.add(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    merged[k] = _clamp(pdef, float(v))
+                else:
+                    merged[k] = v
+
+            if wants_reset:
+                updated = reset_dynamic_simulation(cur["id"])
+                if updated is None:
+                    updated = infer_dynamic_viz_from_question(cur.get("kind", ""), {}, sim_id=cur["id"])
+                if updated is None:
+                    updated = create_simulation(cur["kind"], {}, sim_id=cur["id"])
+            else:
+                if not requested_keys and sweep_info is None and not wants_compare:
+                    return {
+                        "ok": False,
+                        "error": "empty_parameter_update",
+                        "summary": f"No se indicó ningún parámetro válido para modificar. Claves válidas: {', '.join(valid_keys)}.",
+                        "data": {"ok": False, "error": "empty_parameter_update", "valid_keys": valid_keys, "valid_schema": param_defs},
+                    }
+                updated = update_dynamic_simulation(cur["id"], merged)
+                if updated is None:
+                    updated = infer_dynamic_viz_from_question(cur.get("kind", ""), merged, sim_id=cur["id"])
+                if updated is None:
+                    updated = create_simulation(cur["kind"], merged, sim_id=cur["id"])
+
             updated["saved"] = cur.get("saved", False)
-            _set_active_sim(session, updated)
+            # Asegurar incremento monótono de revisión incluso si el motor subyacente no lo asignó
+            prev_ver = int(cur.get("version") or 1)
+            new_ver = int(updated.get("version") or (prev_ver + 1))
+            if new_ver <= prev_ver:
+                new_ver = prev_ver + 1
+            updated["version"] = new_ver
+            updated["revision"] = new_ver
+
+            after_vals = {str(p["key"]): p.get("value") for p in (updated.get("parameters") or []) if isinstance(p, dict) and p.get("key")}
+            changed_keys = [
+                k for k in valid_keys
+                if k in after_vals and before_vals.get(k) != after_vals.get(k)
+            ]
+
+            # Regla estricta V3 Sección 4: no declarar éxito si ningún parámetro solicitado cambió sin justificación
+            if not wants_reset and not wants_compare and sweep_info is None and requested_keys:
+                req_changed = [k for k in requested_keys if before_vals.get(k) != after_vals.get(k)]
+                if not req_changed:
+                    return {
+                        "ok": False,
+                        "error": "no_effective_parameter_change",
+                        "summary": (
+                            f"Ningún parámetro solicitado cambió su valor efectivo ({', '.join(f'{k}={after_vals.get(k)}' for k in sorted(requested_keys))})."
+                        ),
+                        "data": {
+                            "ok": False,
+                            "error": "no_effective_parameter_change",
+                            "before_values": {k: before_vals.get(k) for k in requested_keys},
+                            "after_values": {k: after_vals.get(k) for k in requested_keys},
+                            "valid_keys": valid_keys,
+                        },
+                    }
+
+            _set_active_sim(session, updated, visible=False)
+            diff_summary = ", ".join(f"{k}: {before_vals.get(k)} → {after_vals.get(k)}" for k in changed_keys)
+            sweep_txt = f" | barrido {sweep_info['param']}: {sweep_info['from']}→{sweep_info['to']}" if sweep_info else ""
+            out_data = {
+                **updated,
+                "artifact_id": updated.get("id"),
+                "scene_id": updated.get("id"),
+                "revision": new_ver,
+                "before_values": before_vals,
+                "after_values": after_vals,
+                "changed_keys": changed_keys,
+                "sweep_info": sweep_info,
+                "comparison": {"before_metrics": before_metrics, "after_metrics": updated.get("computed_metrics") or {}} if wants_compare else None,
+            }
             return {
-                "summary": f"Parámetros actualizados: {updated['summary']}",
-                "data": updated,
-                "ui_events": [{"action": "simulation_loaded", "simulation": updated, "open_lab": True}, {"action": "mode", "mode": "lab"}],
+                "ok": True,
+                "summary": (
+                    f"Parámetros actualizados (rev {new_ver}{': ' + diff_summary if diff_summary else ''}{sweep_txt}). "
+                    f"{updated['summary']}"
+                ),
+                "data": out_data,
+                "ui_events": [
+                    {
+                        "action": "simulation_loaded",
+                        "simulation": updated,
+                        "open_lab": True,
+                        "require_ack": True,
+                        "expected_revision": new_ver,
+                    },
+                    {"action": "mode", "mode": "lab"},
+                ],
             }
 
         async def sim_pause(args, ctx):
@@ -2866,8 +3100,24 @@ class ToolRegistry:
                      {"type": "object", "properties": {"topic": {"type": "string"}, "parameters": {"type": "object"}}, "required": ["topic"]}, sim_create),
             ToolSpec("simulation.open", "Abre una simulación guardada.", "reversible",
                      {"type": "object", "properties": {"simulation_id": {"type": "string"}}}, sim_open),
-            ToolSpec("simulation.update_parameters", "Actualiza parámetros físicos de la simulación activa y recalcula.", "reversible",
-                     {"type": "object", "properties": {"parameters": {"type": "object"}}}, sim_update),
+            ToolSpec(
+                "simulation.update_parameters",
+                "Actualiza parámetros físicos exactos de la simulación activa (rechaza claves desconocidas; soporta operaciones semánticas: set, increment, decrement, multiply, divide, double, halve, sweep, animate, compare, reset).",
+                "reversible",
+                {
+                    "type": "object",
+                    "properties": {
+                        "parameters": {"type": "object", "description": "Mapa de claves exactas válidas del artefacto activo -> nuevo valor."},
+                        "operations": {
+                            "type": "array",
+                            "description": "Lista de operaciones semánticas sobre parámetros válidos: {op, param, value?, from?, to?, steps?}.",
+                        },
+                        "compare": {"type": "boolean"},
+                        "reset": {"type": "boolean"},
+                    },
+                },
+                sim_update,
+            ),
             ToolSpec("simulation.pause", "Pausa la simulación activa.", "reversible", {"type": "object", "properties": {}}, sim_pause),
             ToolSpec("simulation.resume", "Reanuda la simulación activa.", "reversible", {"type": "object", "properties": {}}, sim_resume),
             ToolSpec("simulation.reset", "Restablece parámetros por defecto de la simulación activa.", "reversible", {"type": "object", "properties": {}}, sim_reset),

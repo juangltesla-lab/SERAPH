@@ -13,6 +13,7 @@ import { renderFluidsWorkbench } from "./fluids_ui.js";
 import { renderCalculusWorkbench } from "./calculus_ui.js";
 import { mountCadStudio } from "./cad_studio_ui.js";
 import { createHilBench } from "./hil.js";
+import { mountLesson } from "./lesson_motion.js";
 import { studioStore } from "./studio_store.js";
 
 function el(tag, text, cls) {
@@ -127,6 +128,7 @@ function sliderControl(param, onChange) {
   const labelText = unit ? `${param.label} (${unit})` : param.label;
   const rightMeta = el("span", undefined, "lab-slider-right");
   const val = el("strong", String(param.value));
+  val.dataset.paramValueFor = param.key;
   rightMeta.append(val);
   if (cat) rightMeta.append(el("small", cat, "lab-control-cat"));
   head.append(el("span", labelText), rightMeta);
@@ -417,6 +419,189 @@ function mountScene3D(host, sceneData) {
  * - `trailCanvas`: estelas incrementales dibujadas en O(N) por cuadro (solo se reconstruyen al hacer scrub o ciclo).
  * Mide y expone `first_draw_ms`, `avg_frame_ms` y `p95_frame_ms` en atributos de datos para diagnóstico reproducible.
  */
+function mountFourierPlayback(host, sim, { onFrameSync } = {}) {
+  const frames = Array.isArray(sim?.playback?.frames) && sim.playback.frames.length
+    ? sim.playback.frames
+    : (Array.isArray(sim?.frames) ? sim.frames : []);
+  const wrap = el("div", undefined, "fourier-playback-wrap");
+  wrap.dataset.playbackMode = "fourier_svg_frames";
+  wrap.dataset.simId = sim?.id || "";
+  wrap.dataset.simVersion = String(sim?.version || 1);
+  wrap.dataset.framesCount = String(frames.length);
+
+  const svgStage = el("div", undefined, "fourier-svg-stage");
+  if (sim?.svg) appendSafeSvg(svgStage, sim.svg);
+  wrap.append(svgStage);
+
+  const svgEl = svgStage.querySelector("svg");
+  const reconCurve = svgEl?.querySelector('[data-fourier-role="recon-curve"]');
+  const l2Dot = svgEl?.querySelector('[data-fourier-role="l2-dot"]');
+  const statusLabel = svgEl?.querySelector('[data-fourier-role="status-label"]');
+
+  const sweepActive = Boolean(sim?.playback?.sweep_active);
+  const fps = Math.max(2, Math.min(24, Number(sim?.playback?.fps || 8)));
+  const stepIntervalMs = Math.round(1000 / fps);
+  const targetActiveK = Number(
+    sim?.computed_metrics?.k_active
+    ?? (sim?.parameters || []).find((p) => p.key === "K_modes")?.value
+    ?? frames[frames.length - 1]?.k_modes
+    ?? 24
+  );
+
+  let currentIdx = sweepActive
+    ? 0
+    : Math.max(0, frames.findIndex((f) => Number(f.k_modes) === Math.round(targetActiveK)));
+  if (currentIdx < 0) currentIdx = Math.max(0, frames.length - 1);
+  let playing = sweepActive && frames.length > 1;
+  let sweepCompleted = !sweepActive;
+  let framesRenderedCount = 0;
+  let rafId = null;
+  let lastTick = 0;
+
+  // Barra de control interactiva de fotogramas de Fourier (Play/Pause, Scrubber K, Error L² en vivo)
+  const bar = el("div", undefined, "fourier-playback-bar");
+  bar.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px;padding:8px 10px;border-radius:10px;background:rgba(11,24,36,0.9);border:1px solid rgba(90,210,244,0.22);font-size:12px;color:#dbeafe;";
+  const playBtn = el("button", playing ? "⏸ Pausar barrido" : "▶ Reproducir barrido K", "ghost-btn");
+  playBtn.type = "button";
+  playBtn.dataset.fourierAction = "toggle";
+
+  const replayBtn = el("button", "↺ Reiniciar", "ghost-btn");
+  replayBtn.type = "button";
+  replayBtn.dataset.fourierAction = "replay";
+
+  const scrub = document.createElement("input");
+  scrub.type = "range";
+  scrub.min = "0";
+  scrub.max = String(Math.max(0, frames.length - 1));
+  scrub.step = "1";
+  scrub.value = String(currentIdx);
+  scrub.dataset.fourierScrubber = "1";
+  scrub.style.cssText = "flex:1;min-width:120px;accent-color:#f5c56b;";
+
+  const readout = el("span", "", "fourier-playback-readout");
+  readout.dataset.fourierReadout = "1";
+  readout.style.cssText = "font-family:monospace;color:#7dc5bd;white-space:nowrap;";
+
+  bar.append(playBtn, replayBtn, scrub, readout);
+  wrap.append(bar);
+  host.append(wrap);
+
+  function applyFrame(idx, { syncSlider = true } = {}) {
+    if (!frames.length) return;
+    currentIdx = Math.max(0, Math.min(frames.length - 1, idx));
+    const fr = frames[currentIdx];
+    if (!fr) return;
+    if (reconCurve && fr.svg_recon_points) {
+      reconCurve.setAttribute("points", fr.svg_recon_points);
+    }
+    if (l2Dot && fr.svg_l2_cx != null && fr.svg_l2_cy != null) {
+      l2Dot.setAttribute("cx", String(fr.svg_l2_cx));
+      l2Dot.setAttribute("cy", String(fr.svg_l2_cy));
+    }
+    const pct = (Number(fr.l2_error || 0) * 100).toFixed(2);
+    if (statusLabel) {
+      statusLabel.textContent = `K=${fr.k_modes} modos · Error L²=${pct}%`;
+    }
+    scrub.value = String(currentIdx);
+    readout.textContent = `Fotograma ${currentIdx + 1}/${frames.length} · K=${fr.k_modes} · L²=${pct}% · RMSE=${Number(fr.rmse || 0).toFixed(4)}`;
+    wrap.dataset.currentFrame = String(currentIdx);
+    wrap.dataset.currentK = String(fr.k_modes);
+    wrap.dataset.currentL2 = String(fr.l2_error);
+    framesRenderedCount += 1;
+    if (syncSlider && typeof onFrameSync === "function") {
+      try { onFrameSync(fr); } catch {}
+    }
+  }
+
+  function tick(ts) {
+    if (!playing) {
+      rafId = null;
+      return;
+    }
+    if (!lastTick) lastTick = ts;
+    if (ts - lastTick >= stepIntervalMs) {
+      lastTick = ts;
+      if (currentIdx + 1 < frames.length) {
+        applyFrame(currentIdx + 1, { syncSlider: true });
+      } else {
+        playing = false;
+        sweepCompleted = true;
+        playBtn.textContent = "▶ Reproducir barrido K";
+        wrap.dataset.sweepCompleted = "1";
+        rafId = null;
+        return;
+      }
+    }
+    rafId = requestAnimationFrame(tick);
+  }
+
+  playBtn.onclick = () => {
+    if (playing) {
+      playing = false;
+      playBtn.textContent = "▶ Reproducir barrido K";
+      if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    } else {
+      if (currentIdx >= frames.length - 1) currentIdx = 0;
+      playing = true;
+      sweepCompleted = false;
+      lastTick = 0;
+      playBtn.textContent = "⏸ Pausar barrido";
+      applyFrame(currentIdx, { syncSlider: true });
+      rafId = requestAnimationFrame(tick);
+    }
+  };
+
+  replayBtn.onclick = () => {
+    currentIdx = 0;
+    playing = frames.length > 1;
+    sweepCompleted = false;
+    lastTick = 0;
+    playBtn.textContent = playing ? "⏸ Pausar barrido" : "▶ Reproducir barrido K";
+    applyFrame(0, { syncSlider: true });
+    if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    if (playing) rafId = requestAnimationFrame(tick);
+  };
+
+  scrub.oninput = () => {
+    playing = false;
+    playBtn.textContent = "▶ Reproducir barrido K";
+    if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    applyFrame(Number(scrub.value || 0), { syncSlider: true });
+  };
+
+  applyFrame(currentIdx, { syncSlider: false });
+  if (playing) {
+    rafId = requestAnimationFrame(tick);
+  }
+
+  return {
+    stop() {
+      playing = false;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    },
+    setRunning(flag) {
+      if (Boolean(flag) === playing) return;
+      playBtn.click();
+    },
+    getState() {
+      const fr = frames[currentIdx] || null;
+      return {
+        kind: "fourier_frames",
+        framesCount: frames.length,
+        currentIndex: currentIdx,
+        kModes: fr ? Number(fr.k_modes) : targetActiveK,
+        l2Error: fr ? Number(fr.l2_error) : null,
+        playing,
+        sweepActive,
+        sweepCompleted,
+        framesRenderedCount,
+        renderedSvg: Boolean(svgEl),
+        revision: Number(sim?.version || 1),
+      };
+    },
+  };
+}
+
 function mountNBodyPlayback(host, playback, { initialRunning = true } = {}) {
   const tMount0 = performance.now();
   const wrap = el("div", undefined, "nbody-playback-wrap");
@@ -861,7 +1046,7 @@ const TAB_SESSION_ID = (() => {
   }
 })();
 
-export function createLabController(container, { onBack, onReplay, onNotice, onCatalogChange, onAstroLayerConfirmed, onAstroStateSync, onFluidStateSync, onCalculusStateSync, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended, onMountSim3D, onAudioInterrupt, gestureManager, onLabContextChange } = {}) {
+export function createLabController(container, { onBack, onReplay, onNotice, onCatalogChange, onAstroLayerConfirmed, onAstroStateSync, onFluidStateSync, onCalculusStateSync, isTeachingMode, onToggleTeachingMode, onSetRendererSuspended, onMountSim3D, onAudioInterrupt, onScientificPrompt, gestureManager, onLabContextChange } = {}) {
   let activeSimulation = null;
   let gestureMgr = gestureManager || null;
   let currentCard = null;
@@ -878,6 +1063,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
   let activePlayback = null;
   let activeSimScene3DCtrl = null;
   let unifiedSimStageCtrl = null;
+  let motionCtrl = null;
   let lastSim3dSlot = null;
   let simTabViewMode = "auto"; // "auto" | "unified3d" | "legacy"
   let gestureGroupEl = null;
@@ -1790,6 +1976,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
   }
 
   function releaseHeavyResources() {
+    motionCtrl?.destroy(); motionCtrl = null;
     hilBench.stop();
     stopPlayback();
     calculusCtrl?.suspendHeavy?.();
@@ -2454,6 +2641,21 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     return rib;
   }
 
+  function syncSliderDomFromSim(sim) {
+    if (!sim || !Array.isArray(sim.parameters)) return;
+    for (const p of sim.parameters) {
+      if (!p?.key) continue;
+      liveParamValues[p.key] = p.value;
+      const inp = container.querySelector(`[data-param-key="${CSS.escape(p.key)}"]`);
+      if (inp) {
+        if (inp.type === "checkbox") inp.checked = Boolean(p.value);
+        else inp.value = String(p.value);
+      }
+      const valEl = container.querySelector(`[data-param-value-for="${CSS.escape(p.key)}"]`);
+      if (valEl) valEl.textContent = String(p.value);
+    }
+  }
+
   function mountVisualInHost(svgHost, sim) {
     stopPlayback();
     activeSimScene3DCtrl = null;
@@ -2462,6 +2664,17 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       activeSimScene3DCtrl = mountScene3D(svgHost, sim.scene_3d);
     } else if (sim.playback?.kind === "nbody_2d") {
       activePlayback = mountNBodyPlayback(svgHost, sim.playback, { initialRunning: sim.running !== false });
+    } else if (sim.kind === "fourier_generative" && Array.isArray(sim.frames) && sim.frames.length > 1) {
+      activePlayback = mountFourierPlayback(svgHost, sim, {
+        onFrameSync(fr) {
+          if (!fr || fr.k_modes == null) return;
+          liveParamValues.K_modes = fr.k_modes;
+          const kInp = container.querySelector('[data-param-key="K_modes"]');
+          if (kInp) kInp.value = String(fr.k_modes);
+          const kVal = container.querySelector('[data-param-value-for="K_modes"]');
+          if (kVal) kVal.textContent = String(fr.k_modes);
+        },
+      });
     } else if (sim.svg) {
       appendSafeSvg(svgHost, sim.svg);
     }
@@ -2529,6 +2742,11 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     if (liveRefs.rigorPill) liveRefs.rigorPill.textContent = updated.rigor_level || updated.numerical_method || "Cálculo determinista";
     if (liveRefs.verPill) liveRefs.verPill.textContent = `v${updated.version || 1}`;
     if (liveRefs.busyPill) liveRefs.busyPill.hidden = true;
+    const simCardEl = container.querySelector(".lab-sim-card");
+    if (simCardEl) {
+      simCardEl.dataset.simVersion = String(updated.version || 1);
+    }
+    syncSliderDomFromSim(updated);
     if (liveRefs.svgHost) {
       mountVisualInHost(liveRefs.svgHost, updated);
     }
@@ -2623,6 +2841,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       calculusCtrl = null;
     }
     detachUnifiedSimStage();
+    motionCtrl?.destroy(); motionCtrl = null;
     container.replaceChildren();
     container.classList.toggle("lab-host-calculus", activeTab === "calculus");
     container.classList.remove("lab-host-sim3d");
@@ -2829,7 +3048,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
       };
       modeBar.append(btn3d, btn2d);
-      if (hasShared3D) {
+      if (hasShared3D && shouldMountUnified3D) {
         const badge = el("span", `Sincronizada: ${studioStore.activeSci3DScene.title || studioStore.activeSci3DScene.scene_id} · rev.${studioStore.activeSci3DScene.revision || 1}`, "lab-pill sim-sync-badge");
         badge.id = "sim-unified-sync-badge";
         modeBar.append(badge);
@@ -2837,7 +3056,12 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       container.append(modeBar);
     }
 
+    if (!shouldMountUnified3D && activeSimulation?.kind === "lesson_motion") {
+      motionCtrl = mountLesson(container, activeSimulation);
+      return;
+    }
     if (shouldMountUnified3D) {
+      titleWrap.querySelector("h2").textContent = studioStore.activeSci3DScene?.title || "Laboratorio científico 3D";
       container.classList.add("lab-host-sim3d");
       const sim3dSlot = el("div", undefined, "sim-unified-3d-slot");
       sim3dSlot.id = "sim-unified-3d-slot";
@@ -2875,7 +3099,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     genBar.onsubmit = (e) => {
       e.preventDefault();
       const q = topicInput.value.trim();
-      if (q) void generateForTopic(q);
+      if (q && !onScientificPrompt?.("Simula en el laboratorio: " + q)) void generateForTopic(q);
     };
     genBar.append(topicInput, genBtn);
 
@@ -4707,13 +4931,23 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       const wantSim = normalizedView === "sim";
       if (wantSim) {
         simTabViewMode = "unified3d";
-        if (activeTab === "sim" && unifiedSimStageCtrl && container.querySelector("#sim-unified-3d-slot")) {
+        const slot = container.querySelector("#sim-unified-3d-slot");
+        // leaveLabView desmonta el visor, pero conserva su contenedor vacío.
+        // Reusar solo si el canvas sigue montado en la vista de destino.
+        if (activeTab === "sim" && slot && slot === lastSim3dSlot
+            && unifiedSimStageCtrl?.getRootElement?.()?.parentElement === slot) {
+          unifiedSimStageCtrl.setActive(true);
           if (scenePayload) {
             unifiedSimStageCtrl.loadDynamicScene?.(scenePayload, {
               preserveCamera: Boolean(opts.preserveCamera),
               allowRollback: Boolean(opts.allowRollback),
             });
           }
+          const badge = container.querySelector("#sim-unified-sync-badge");
+          const current = unifiedSimStageCtrl.getDynamicScene?.();
+          const heading = container.querySelector(".lab-head h2");
+          if (heading && current) heading.textContent = current.title || "Laboratorio científico 3D";
+          if (badge && current) badge.textContent = `Sincronizada: ${current.title || current.scene_id} · rev.${current.revision || 1}`;
           return unifiedSimStageCtrl;
         }
         if (activeTab === "astro") releaseAladin();
@@ -4830,6 +5064,28 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     getActiveTab() {
       return activeTab;
     },
+    getSimulationStatus() {
+      const sim = activeSimulation;
+      const svgEl = container.querySelector(".lab-svg-host svg, .lab-svg-host canvas");
+      const pbState = typeof activePlayback?.getState === "function" ? activePlayback.getState() : null;
+      const domParams = {};
+      for (const inp of container.querySelectorAll("[data-param-key]")) {
+        const k = inp.dataset.paramKey;
+        if (!k) continue;
+        domParams[k] = inp.type === "checkbox" ? Boolean(inp.checked) : (inp.type === "range" ? Number(inp.value) : inp.value);
+      }
+      return {
+        id: sim?.id || null,
+        kind: sim?.kind || null,
+        version: Number(sim?.version || 0),
+        activeTab,
+        visible: Boolean(svgEl && container.offsetParent !== null),
+        renderedVisual: Boolean(svgEl),
+        framesCount: Array.isArray(sim?.frames) ? sim.frames.length : 0,
+        playback: pbState,
+        domParams,
+      };
+    },
     getAladinInstance() {
       return aladinInstance;
     },
@@ -4938,6 +5194,8 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       render({ card: currentCard, focusedEquation: currentFocusedEq, simulation: activeSimulation });
     },
     releaseHeavyResources,
+    getStored3DScene: () => studioStore.activeSci3DScene,
+    getLesson: () => motionCtrl,
     getActiveSimulation: () => activeSimulation,
     isActiveSimulation3D: () => isSim3D(activeSimulation),
     getSimScene3DCtrl: () => unifiedSimStageCtrl || activeSimScene3DCtrl,

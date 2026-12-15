@@ -693,16 +693,28 @@ class Session:
                     visible, _, _ = await self._wait_scene_visible(req_id)
                     ack_ok = ack_ok and visible
                 if ack_ok and action in {"sci3d_load", "math_studio_open", "simulation_loaded"}:
-                    sc = ev.get("scene") if isinstance(ev.get("scene"), dict) else {}
-                    self._ensure_executive().sync_simulation(
-                        str(sc.get("scene_id") or ev.get("scene_id") or action),
-                        revision=sc.get("revision") or ev.get("revision"),
-                        title=str(sc.get("title") or ev.get("title") or ""),
-                        params=sc.get("parameters") if isinstance(sc.get("parameters"), dict) else None,
-                        rendered=True,
-                        visible=True,
-                        discipline=str(sc.get("discipline") or ""),
-                        kind=str(sc.get("kind") or sc.get("scene_type") or action),
+                    # Unificación del estado del laboratorio (V3 · Sección 5):
+                    # leer `ev["simulation"]`, `ev["scene"]` o `ev["payload"]` indistintamente.
+                    art_src = (
+                        ev.get("simulation")
+                        if isinstance(ev.get("simulation"), dict)
+                        else (
+                            ev.get("scene")
+                            if isinstance(ev.get("scene"), dict)
+                            else (ev.get("payload") if isinstance(ev.get("payload"), dict) else {})
+                        )
+                    )
+                    rev_verified = art_src.get("version") or art_src.get("revision") or ev.get("expected_revision") or ev.get("revision")
+                    self._ensure_executive().sync_canonical_lab_artifact(
+                        art_src,
+                        renderer=(
+                            "math_studio"
+                            if action == "math_studio_open"
+                            else ("webgl_3d" if action == "sci3d_load" else "")
+                        ),
+                        visibility=True,
+                        last_verified_revision=rev_verified,
+                        original_request=str(getattr(self, "_current_turn_text", "") or ""),
                     )
                 record(self.turn, "frontend_ack", ack_ms, "ok" if ack_ok else "timeout", f"{action}:{detail}")
                 confirmations.append({"action": action, "ok": ack_ok, "ms": round(ack_ms, 1), "detail": detail})
