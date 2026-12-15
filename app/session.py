@@ -3218,6 +3218,24 @@ class Session:
 
             lang_info = detect_language_info(text, fallback=self.active_language)
             self.active_language = lang_info["code"]
+            # Reconciliación contextual de STT sin llamadas LLM adicionales (V3 · Sección 13)
+            from .cognitive.stt_reconciler import reconcile_stt_transcript
+            self._last_raw_transcript = text
+            stt_rec = reconcile_stt_transcript(
+                text,
+                exec_state=self._ensure_executive(),
+                input_source=input_source,
+            )
+            if stt_rec.changed:
+                record(
+                    self.turn,
+                    "stt_reconciled",
+                    0.0,
+                    "ok",
+                    f"raw={stt_rec.raw_transcript[:100]} -> rec={stt_rec.reconciled_text[:100]}",
+                )
+                text = stt_rec.reconciled_text
+            self._last_stt_reconciliation = stt_rec.to_audit_dict()
             self._current_turn_text = text
 
             t_int0 = time.perf_counter()
@@ -3935,6 +3953,7 @@ class Session:
                             res_data = res.get("data", {}) if isinstance(res.get("data"), dict) else {}
                             executed_tool_records.append({
                                 "tool": res.get("tool") or chunk.tool_name,
+                                "args": dict(chunk.tool_args or {}),
                                 "tool_call_id": tool_call_id,
                                 "request_id": res_data.get("request_id") or self.turn,
                                 "scene_id": res_data.get("scene_id"),
@@ -4290,16 +4309,12 @@ class Session:
                         if ares.get("summary"):
                             executed_summaries.append(ares["summary"])
 
-                # BUCLE MULTI-RONDA DE HERRAMIENTAS (Sec. 7 — alimentado con resúmenes SIPE, nunca con JSON crudo):
+                # BUCLE MULTI-RONDA DE HERRAMIENTAS (V3 Sec. 10 — condicionado a resumen estructurado de evidencias):
                 if executed_tool_records:
+                    from .cognitive.executive_engine import build_execution_evidence_brief
                     round_records = list(executed_tool_records)
                     for round_idx in range(1, 4):
-                        tool_evidence_lines = []
-                        for tr in round_records:
-                            sipe_brief = (tr.get("sipe") or {}).get("scientific_brief") if isinstance(tr.get("sipe"), dict) else ""
-                            tool_evidence_lines.append(
-                                f"- {tr['tool']} (ok={tr['ok']}): {sipe_brief or tr['summary']}"
-                            )
+                        evidence_brief = build_execution_evidence_brief(text, round_records, self._ensure_executive())
                         # Ampliar dinámicamente el catálogo relevante si una herramienta falló por esquema/no encontrada
                         had_cap_failure = any(
                             (not tr.get("ok"))
@@ -4324,15 +4339,19 @@ class Session:
                             )
                         else:
                             allow_more_tools = None
+                        recovery_directive = (
+                            "ATENCIÓN: hubo una herramienta con `FALLÓ (ok=False)`. Si existe un `esquema_válido_para_recuperar` "
+                            "(claves exactas o enumeraciones válidas) y dispones de herramientas, corrige y reintenta AHORA de forma autónoma "
+                            "antes de pedir al usuario que repita. Si no se puede recuperar, informa exactamente qué falló y JAMÁS afirmes que tuvo éxito ni que está abriendo/creado.\n"
+                            if evidence_brief["has_unrecovered_failure"]
+                            else ""
+                        )
                         followup_prompt = (
-                            f"Solicitud original del usuario: {text}\n\n"
-                            + "[Resultados REALES procesados en este turno]:\n"
-                            + "\n".join(tool_evidence_lines)
-                            + "\n\nContinúa hasta completar TODAS las partes de la solicitud del usuario. "
-                            + ("Si falta alguna etapa (p. ej. analizar, resaltar concavidad/inflexión, tangente, animar un deslizador o extraer espectro), invoca ahora la herramienta correspondiente. " if allow_more_tools else "")
-                            + "Cuando ya tengas todo ejecutado, responde directo al punto en español natural claro y breve "
-                            "(SIN bloques `<tool_code>`, SIN `<tool_output>`, SIN JSON crudo, SIN mencionar nombres internos de herramientas como `calculus.*` o `appearance.*`, SIN claves snake_case ni monólogos teóricos). "
-                            "Básate EXCLUSIVAMENTE en los resultados reales anteriores y señala explícitamente cualquier dato ausente."
+                            f"{evidence_brief['prompt_block']}\n\n"
+                            f"{recovery_directive}"
+                            + ("Si falta algún subobjetivo de la solicitud del usuario (p. ej. abrir la nota tras crearla, analizar o actualizar parámetros), invoca ahora la herramienta correspondiente. " if allow_more_tools else "")
+                            + "Cuando ya tengas todo ejecutado o comprobado, redacta tu respuesta EXCLUSIVAMENTE a partir de la evidencia real anterior en español natural claro y breve "
+                            "(SIN bloques `<tool_code>`, SIN `<tool_output>`, SIN JSON crudo, SIN mencionar nombres internos de herramientas, SIN claves snake_case, SIN afirmar leyes matemáticas no comprobadas ni éxitos tras un `FALLÓ`)."
                         )
                         synth_tokens: list[str] = []
                         new_calls_in_round: list[dict] = []
@@ -4363,6 +4382,7 @@ class Session:
                                         executed_tools_in_turn.append(res2.get("tool") or ch2.tool_name)
                                     rec2 = {
                                         "tool": res2.get("tool") or ch2.tool_name,
+                                        "args": dict(ch2.tool_args or {}),
                                         "ok": bool(res2.get("ok")),
                                         "frontend_confirmations": confirmations,
                                         "summary": res2.get("summary") or res2.get("error", ""),

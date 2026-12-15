@@ -19,6 +19,7 @@ interfaz, Neural Archive, Obsidian y Windows (Secciones 2, 3, 4, 5, 8 y 9):
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 import unicodedata
@@ -2686,6 +2687,140 @@ def resolve_archive_document_identity(
 def _exists_in_archive_index(candidate: str, archive_engine: Any) -> bool:
     res = resolve_archive_document_identity(candidate, archive_engine, allow_transcripts=False)
     return res.get("status") == "verified"
+
+
+def build_execution_evidence_brief(
+    user_text: str,
+    executed_tool_records: list[dict[str, Any]],
+    state: ExecutiveOperationalState | None = None,
+) -> dict[str, Any]:
+    """Construye el resumen estructurado de evidencias previas a la respuesta (V3 · Sección 10).
+
+    Garantiza que la generación de la respuesta esté condicionada a los 9 campos reales:
+    requested, attempted, tool, sent_params, state_changed, state_unchanged,
+    frontend_confirmed, pending, failed.
+    """
+    records = list(executed_tool_records or [])
+    entries: list[dict[str, Any]] = []
+    failed_entries: list[dict[str, Any]] = []
+    succeeded_tools: set[str] = set()
+
+    for rec in records:
+        tname = str(rec.get("tool") or rec.get("tool_name") or "")
+        ok = bool(rec.get("ok"))
+        if ok and tname:
+            succeeded_tools.add(tname)
+
+    for idx, rec in enumerate(records, 1):
+        tname = str(rec.get("tool") or rec.get("tool_name") or "")
+        ok = bool(rec.get("ok"))
+        data = rec.get("data") if isinstance(rec.get("data"), dict) else {}
+        args = rec.get("args") if isinstance(rec.get("args"), dict) else {}
+        confs = rec.get("frontend_confirmations") if isinstance(rec.get("frontend_confirmations"), list) else []
+        sipe_brief = (rec.get("sipe") or {}).get("scientific_brief") if isinstance(rec.get("sipe"), dict) else ""
+        summary = str(sipe_brief or rec.get("summary") or data.get("error") or "").strip()
+
+        state_changed: list[str] = []
+        state_unchanged: list[str] = []
+        if data.get("changed_keys"):
+            bv = data.get("before_values") or {}
+            av = data.get("after_values") or {}
+            for k in data["changed_keys"]:
+                state_changed.append(f"{k}: {bv.get(k)} -> {av.get(k)}")
+            for k in (av or {}):
+                if k not in data["changed_keys"]:
+                    state_unchanged.append(f"{k}={av.get(k)}")
+        elif data.get("note_id") or data.get("rel_path"):
+            if ok:
+                state_changed.append(f"nota={data.get('rel_path') or data.get('note_id')} (id={data.get('note_id', '')})")
+            else:
+                state_unchanged.append("ningún documento modificado o abierto")
+        elif data.get("aladin_centered") is True:
+            state_changed.append(f"aladin centrado en {data.get('target') or data.get('canonical_name')} ({data.get('aladin_ack_detail')})")
+        elif data.get("navigation_status") == "coordinates_resolved_only":
+            state_unchanged.append("visor Aladin sin confirmación de centrado todavía")
+
+        fe_status: list[str] = []
+        for c in confs:
+            fe_status.append(f"{c.get('action')}:{'OK' if c.get('ok') else 'FAIL'}({c.get('detail') or ''})")
+        if not fe_status and data.get("confirmed") is True:
+            fe_status.append(f"obsidian:OK({data.get('active_file') or data.get('rel_path') or ''})")
+        elif not fe_status and data.get("aladin_centered") is True:
+            fe_status.append(f"aladin:OK({data.get('aladin_ack_detail') or ''})")
+
+        pending_items: list[str] = []
+        if data.get("queued") or data.get("queued_for_reconnect"):
+            pending_items.append("acción en cola pendiente de confirmación visible")
+        if data.get("mast_status") == "loading_background":
+            pending_items.append(f"consulta MAST ({data.get('mission', '')}) ejecutándose en segundo plano")
+
+        failed_detail = ""
+        recovery_schema: dict[str, Any] = {}
+        if not ok:
+            failed_detail = str(data.get("error") or rec.get("summary") or "error sin detalle")
+            if data.get("valid_keys"):
+                recovery_schema["valid_keys"] = data["valid_keys"]
+                recovery_schema["allowed_ops"] = data.get("allowed_ops") or []
+            if data.get("valid_enums"):
+                recovery_schema["valid_enums"] = data["valid_enums"]
+
+        entry = {
+            "step": idx,
+            "requested": str(user_text or "").strip()[:240],
+            "attempted": f"{tname}({json.dumps(args, ensure_ascii=False)[:180]})" if args else tname,
+            "tool": tname,
+            "sent_params": args,
+            "ok": ok,
+            "state_changed": state_changed,
+            "state_unchanged": state_unchanged,
+            "frontend_confirmed": fe_status,
+            "pending": pending_items,
+            "failed": failed_detail,
+            "recovery_schema": recovery_schema,
+            "summary": summary,
+        }
+        entries.append(entry)
+        if not ok and tname not in succeeded_tools:
+            failed_entries.append(entry)
+
+    # Construir bloque textual estructurado para condicionar directamente a Gemini
+    lines = [
+        "[REGISTRO ESTRUCTURADO DE EVIDENCIAS REALES DEL TURNO — BASE OBLIGATORIA DE RESPUESTA]:",
+        f"- Solicitado: {str(user_text or '').strip()[:240]}",
+    ]
+    for e in entries:
+        status_tag = "VERIFICADO/OK" if e["ok"] else "FALLÓ (ok=False)"
+        line = f"  [{e['step']}] {e['tool']} -> {status_tag} | enviado={json.dumps(e['sent_params'], ensure_ascii=False)[:140]}"
+        if e["state_changed"]:
+            line += f" | cambió={'; '.join(e['state_changed'])}"
+        if e["state_unchanged"]:
+            line += f" | sin_cambio={'; '.join(e['state_unchanged'][:4])}"
+        if e["frontend_confirmed"]:
+            line += f" | frontend={'; '.join(e['frontend_confirmed'])}"
+        if e["pending"]:
+            line += f" | pendiente={'; '.join(e['pending'])}"
+        if e["failed"]:
+            line += f" | ERROR={e['failed']}"
+        if e["recovery_schema"]:
+            line += f" | esquema_válido_para_recuperar={json.dumps(e['recovery_schema'], ensure_ascii=False)[:260]}"
+        if e["summary"]:
+            line += f" | detalle={e['summary'][:220]}"
+        lines.append(line)
+
+    if state is not None and state.canonical_lab_artifact:
+        ca = state.canonical_lab_artifact
+        lines.append(
+            f"- Estado actual verificado del Laboratorio: id={ca.get('artifact_id')} rev={ca.get('revision')} "
+            f"visible={ca.get('visibility')} params={json.dumps(ca.get('parameters') or {}, ensure_ascii=False)[:220]}"
+        )
+
+    return {
+        "requested": str(user_text or "").strip(),
+        "entries": entries,
+        "has_unrecovered_failure": bool(failed_entries),
+        "failed_entries": failed_entries,
+        "prompt_block": "\n".join(lines),
+    }
 
 
 def verify_executive_claims(
