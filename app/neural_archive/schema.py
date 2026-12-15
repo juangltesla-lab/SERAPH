@@ -188,6 +188,91 @@ EPISTEMIC_STATUSES: tuple[str, ...] = (
     "unclassified",
 )
 
+# Distinción explícita entre estado de investigación, estado de aprendizaje,
+# estado de hipótesis y estado epistemológico (V3 · Sección 8).
+EPISTEMIC_STATUS_ALIASES: dict[str, tuple[str, str | None, str | None]] = {
+    # alias -> (epistemic_status_canonico, campo_destino_opcional, valor_destino_opcional)
+    "exploratory": ("hypothesis", "hypothesis_state", "exploratory"),
+    "exploratorio": ("hypothesis", "hypothesis_state", "exploratory"),
+    "exploratory-interest": ("hypothesis", "hypothesis_state", "exploratory"),
+    "exploratory_interest": ("hypothesis", "hypothesis_state", "exploratory"),
+    "speculative": ("hypothesis", "hypothesis_state", "exploratory"),
+    "draft": ("unclassified", "project_state", "proposal"),
+    "borrador": ("unclassified", "project_state", "proposal"),
+    "proposal": ("hypothesis", "project_state", "proposal"),
+    "propuesta": ("hypothesis", "project_state", "proposal"),
+    "hipotesis": ("hypothesis", None, None),
+    "hipótesis": ("hypothesis", None, None),
+    "conjecture": ("hypothesis", "hypothesis_state", "formulated"),
+    "conjetura": ("hypothesis", "hypothesis_state", "formulated"),
+    "open": ("hypothesis", "hypothesis_state", "exploratory"),
+    "pending": ("unclassified", None, None),
+    "in-progress": ("hypothesis", None, None),
+    "active": ("hypothesis", None, None),
+    "established": ("established", None, None),
+    "establecido": ("established", None, None),
+    "confirmed": ("established", None, None),
+    "verified": ("established", None, None),
+    "proven": ("established", None, None),
+    "demostrado": ("established", None, None),
+    "deduction": ("deduction", None, None),
+    "deduccion": ("deduction", None, None),
+    "deducción": ("deduction", None, None),
+    "derived": ("deduction", None, None),
+    "experimental": ("experimental-result", None, None),
+    "empirical": ("experimental-result", None, None),
+    "experimental_result": ("experimental-result", None, None),
+    "resultado-experimental": ("experimental-result", None, None),
+    "unknown": ("unclassified", None, None),
+    "sin-clasificar": ("unclassified", None, None),
+    "unclassified": ("unclassified", None, None),
+}
+
+STATUS_ALIASES: dict[str, str] = {
+    "exploratorio": "exploratory-interest",
+    "exploracion": "exploratory-interest",
+    "exploración": "exploratory-interest",
+    "investigacion-activa": "active-research",
+    "investigación-activa": "active-research",
+    "activo": "active",
+    "pendiente": "pending",
+    "en-curso": "in-progress",
+    "en-progreso": "in-progress",
+    "en_progreso": "in-progress",
+    "borrador": "draft",
+    "propuesta": "proposal",
+    "archivado": "archived",
+    "completado": "completed",
+    "descartado": "discarded",
+    "suspendido": "suspended",
+    "bloqueado": "blocked",
+}
+
+PROJECT_STATE_ALIASES: dict[str, str] = {
+    "exploratory": "proposal",
+    "exploratory-interest": "proposal",
+    "exploratorio": "proposal",
+    "draft": "proposal",
+    "active": "active-research",
+    "activo": "active-research",
+    "en-curso": "in-progress",
+    "pendiente": "pending",
+    "completado": "completed",
+    "archivado": "archived",
+    "descartado": "discarded",
+    "suspendido": "suspended",
+}
+
+VALID_ENUM_SPEC: dict[str, tuple[str, ...]] = {
+    "epistemic_status": EPISTEMIC_STATUSES,
+    "status": ALL_STATUSES,
+    "project_state": PROJECT_STATES,
+    "learning_state": LEARNING_STATES,
+    "hypothesis_state": HYPOTHESIS_STATES,
+    "epistemic_outcome": EPISTEMIC_OUTCOMES,
+    "type": ENTITY_TYPES,
+}
+
 # 12 grandes dominios cognitivos interdisciplinarios (Sección 24)
 MACRO_DOMAINS: tuple[dict[str, Any], ...] = (
     {"id": "physics", "label": "Física fundamental", "color": "#38BDF8", "ring_index": 0, "angle_deg": -90, "elevation": 0.24},
@@ -528,6 +613,69 @@ def normalize_relation_entry(entry: Any) -> dict[str, Any] | None:
         "verified": verified,
         "created": str(entry.get("created") or today_iso()),
     }
+
+
+def normalize_and_coerce_note_metadata(meta: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """Prevalida y normaliza enumeraciones de metadatos distinguiendo estado de investigación,
+    aprendizaje, hipótesis y estado epistemológico (V3 · Sección 8).
+
+    Devuelve `(meta_normalizada, normalizaciones_aplicadas)` sin inventar evidencias ni
+    alterar campos de validación científica (`validated`, `evidence`, `provenance`).
+    """
+    out = dict(meta or {})
+    normalizations: list[dict[str, str]] = []
+
+    raw_ep = str(out.get("epistemic_status") or "").strip().lower().replace("_", "-").replace(" ", "-")
+    if raw_ep and raw_ep not in EPISTEMIC_STATUSES:
+        mapped_ep = EPISTEMIC_STATUS_ALIASES.get(raw_ep)
+        if mapped_ep is not None:
+            canon_ep, target_field, target_val = mapped_ep
+            out["epistemic_status"] = canon_ep
+            note_info = {
+                "field": "epistemic_status",
+                "received": raw_ep,
+                "normalized": canon_ep,
+            }
+            if target_field and target_val and not out.get(target_field):
+                out[target_field] = target_val
+                note_info["routed_to"] = f"{target_field}={target_val}"
+            normalizations.append(note_info)
+
+    raw_st = str(out.get("status") or "").strip().lower().replace("_", "-").replace(" ", "-")
+    if raw_st and raw_st not in ALL_STATUSES:
+        mapped_st = STATUS_ALIASES.get(raw_st)
+        if mapped_st:
+            out["status"] = mapped_st
+            normalizations.append({"field": "status", "received": raw_st, "normalized": mapped_st})
+
+    raw_ps = str(out.get("project_state") or "").strip().lower().replace("_", "-").replace(" ", "-")
+    if raw_ps and raw_ps not in PROJECT_STATES:
+        mapped_ps = PROJECT_STATE_ALIASES.get(raw_ps)
+        if mapped_ps:
+            out["project_state"] = mapped_ps
+            normalizations.append({"field": "project_state", "received": raw_ps, "normalized": mapped_ps})
+
+    raw_hs = str(out.get("hypothesis_state") or "").strip().lower().replace("_", "-").replace(" ", "-")
+    if raw_hs and raw_hs not in HYPOTHESIS_STATES:
+        if raw_hs in {"exploratorio", "exploratory-interest", "draft", "open", "proposal"}:
+            out["hypothesis_state"] = "exploratory"
+            normalizations.append({"field": "hypothesis_state", "received": raw_hs, "normalized": "exploratory"})
+
+    raw_ls = str(out.get("learning_state") or "").strip().lower().replace("_", "-").replace(" ", "-")
+    if raw_ls and raw_ls not in LEARNING_STATES:
+        ls_map = {
+            "exploratory": "exploratory-interest",
+            "exploratorio": "exploratory-interest",
+            "studying": "in-progress",
+            "estudiando": "in-progress",
+            "pendiente": "pending",
+            "completado": "studied",
+        }
+        if raw_ls in ls_map:
+            out["learning_state"] = ls_map[raw_ls]
+            normalizations.append({"field": "learning_state", "received": raw_ls, "normalized": ls_map[raw_ls]})
+
+    return out, normalizations
 
 
 def validate_note_metadata(meta: dict[str, Any], *, rel_path: str = "", strict_validation_gate: bool = True) -> list[str]:

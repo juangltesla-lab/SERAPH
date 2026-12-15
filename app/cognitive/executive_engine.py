@@ -1977,8 +1977,9 @@ _CLAIM_CATEGORIES: tuple[tuple[str, re.Pattern[str], set[str]], ...] = (
     (
         "open_note",
         re.compile(
-            r"\b(?:he\s+abierto|abr[ií]|ya\s+(?:est[aá]\s+abiert[oa]|abr[ií])|qued[oó]\s+abiert[oa]|te\s+abr[ií])\s+"
-            r"(?:la\s+nota|el\s+archivo|el\s+documento|los\s+archivos|las\s+notas|«[^»]+»|[A-Za-z0-9ÁÉÍÓÚáéíóúÑñ_\-]+\.md)\b",
+            r"\b(?:(?:he\s+abierto|abr[ií]|ya\s+(?:est[aá]\s+abiert[oa]|abr[ií])|qued[oó]\s+abiert[oa]|te\s+abr[ií]|abriendo)\s+"
+            r"(?:la\s+nota|nota|el\s+archivo|el\s+documento|los\s+archivos|las\s+notas|«[^»]+»|[A-Za-z0-9ÁÉÍÓÚáéíóúÑñ_\-]+\.md)|"
+            r"abriendo\s+(?:la\s+|esa\s+|tu\s+)?nota\s+en\s+obsidian)\b",
             re.I,
         ),
         {"archive.open_note", "os.open_document"},
@@ -1996,8 +1997,8 @@ _CLAIM_CATEGORIES: tuple[tuple[str, re.Pattern[str], set[str]], ...] = (
     (
         "create_or_modify_file",
         re.compile(
-            r"\b(?:he\s+(?:creado|guardado|modificado|actualizado|eliminado|borrado|archivado|restaurado|vinculado)|"
-            r"(?:cre[eé]|guard[eé]|modifiqu[eé]|elimin[eé]|borr[eé]|vincul[eé]))\s+"
+            r"\b(?:he\s+(?:creado|guardado|registrado|modificado|actualizado|eliminado|borrado|archivado|restaurado|vinculado)|"
+            r"(?:cre[eé]|guard[eé]|registr[eé]|qued[oó]\s+(?:cread[oa]|registrad[oa])|modifiqu[eé]|elimin[eé]|borr[eé]|vincul[eé]))\s+"
             r"(?:la\s+nota|el\s+archivo|el\s+documento|la\s+rama|la\s+investigaci[oó]n|la\s+l[ií]nea\s+de\s+investigaci[oó]n|el\s+proyecto|el\s+espacio\s+de\s+trabajo)\b",
             re.I,
         ),
@@ -2159,51 +2160,229 @@ def _extract_mentioned_md_files(text: str) -> list[str]:
     return uniq
 
 
+_GENERIC_DOC_BASENAMES: frozenset[str] = frozenset({
+    "overview.md",
+    "index.md",
+    "indice.md",
+    "índice.md",
+    "readme.md",
+    "home.md",
+    "inicio.md",
+    "contenido.md",
+    "summary.md",
+    "resumen.md",
+})
+
+_TRANSCRIPT_ENTITY_TYPES: frozenset[str] = frozenset({
+    "study-session",
+    "session-summary",
+    "transcript",
+    "conversation-log",
+})
+
+_TRANSCRIPT_PATH_MARKERS: tuple[str, ...] = (
+    "/session summaries/",
+    "/study sessions/",
+    "/transcripts/",
+    "/transcripciones/",
+    "09_memory/sessions/",
+    "09_memory/session",
+)
+
+
+def _is_transcript_note(rec: Any) -> bool:
+    """Identifica notas de transcripción automática para no confundirlas con proyectos científicos."""
+    if isinstance(rec, dict):
+        et = str(rec.get("entity_type") or rec.get("type") or "").strip().lower()
+        rel = _norm_md_ref(rec.get("rel_path") or "")
+        prov = str(rec.get("provenance") or "").strip().lower()
+    else:
+        et = str(getattr(rec, "entity_type", "") or getattr(rec, "type", "") or "").strip().lower()
+        rel = _norm_md_ref(getattr(rec, "rel_path", "") or "")
+        prov = str(getattr(rec, "provenance", "") or "").strip().lower()
+    if et in _TRANSCRIPT_ENTITY_TYPES:
+        return True
+    if any(m in f"/{rel}" for m in _TRANSCRIPT_PATH_MARKERS):
+        return True
+    if "transcripci" in prov or "auto-transcript" in prov:
+        return True
+    return False
+
+
 def _is_md_in_verified_set(candidate: str, verified_set: set[str]) -> bool:
+    """Verifica existencia documental sin falsos positivos por basenames repetidos (V3 · Sección 7).
+
+    Regla estricta:
+    - Si `candidate` contiene una ruta relativa (`/`), SOLO se acepta coincidencia exacta de ruta
+      normalizada (`v == norm`) o sufijo exacto de ruta completa (`v.endswith('/' + norm)`).
+      Jamás se degrada una ruta completa inexistente a coincidencia por `Overview.md`.
+    - Si `candidate` es solo nombre de archivo sin ruta, los nombres genéricos repetitivos
+      (`Overview.md`, `index.md`, `Índice.md`, etc.) requieren ruta explícita o identidad canónica.
+    """
     norm = _norm_md_ref(candidate)
     if not norm:
         return True
+    has_slash = "/" in norm
     base = norm.rsplit("/", 1)[-1]
-    if norm in verified_set or base in verified_set:
+
+    if has_slash:
+        if norm in verified_set:
+            return True
+        for v in verified_set:
+            if not v.endswith(".md"):
+                continue
+            if v == norm or v.endswith("/" + norm):
+                return True
+        return False
+
+    if base in _GENERIC_DOC_BASENAMES:
+        return norm in verified_set
+
+    if norm in verified_set:
         return True
-    # Coincidencia de sufijo limpio sobre nombres con espacios o rutas (p. ej. "uavs.md" dentro de "... de uavs.md")
     for v in verified_set:
         if not v.endswith(".md"):
             continue
-        if v == norm or v == base:
+        if v == norm:
             return True
         if v.endswith("/" + norm) or v.endswith(" " + norm) or v.endswith("_" + norm) or v.endswith("-" + norm):
             return True
-        if base != norm and (v.endswith("/" + base) or v == base):
-            return True
     return False
 
 
-def _exists_in_archive_index(candidate: str, archive_engine: Any) -> bool:
-    if archive_engine is None:
-        return False
+def resolve_archive_document_identity(
+    candidate: str,
+    archive_engine: Any,
+    *,
+    allow_transcripts: bool = True,
+    require_scientific_project: bool = False,
+) -> dict[str, Any]:
+    """Resuelve identidad documental exacta en Neural Archive con prioridad estricta (V3 · Sección 7):
+
+    1. Identificador canónico (`note_id`).
+    2. Ruta relativa completa normalizada (`rel_path == norm`).
+    3. Identidad documental comprobada (sin degradar rutas completas a basename).
+    4. Resolución de título o nombre de archivo inequívoco (excluyendo nombres genéricos repetidos).
+    5. Presentación de alternativas cuando exista ambigüedad.
+    """
+    raw = str(candidate or "").strip()
+    norm = _norm_md_ref(raw)
+    if not norm or archive_engine is None:
+        return {"status": "not_found", "match": None, "alternatives": [], "reason": "empty_or_no_engine"}
     try:
         idx = getattr(archive_engine, "indexer", None)
         if idx is None:
-            return False
-        norm = _norm_md_ref(candidate)
-        base = norm.rsplit("/", 1)[-1]
+            return {"status": "not_found", "match": None, "alternatives": [], "reason": "no_indexer"}
+
+        def _eligible(n: Any) -> bool:
+            if not allow_transcripts and _is_transcript_note(n):
+                return False
+            if require_scientific_project:
+                et = str(n.get("entity_type") if isinstance(n, dict) else getattr(n, "entity_type", "") or "").lower()
+                if _is_transcript_note(n) or et not in {"research-project", "project", "hypothesis", "concept", "milestone"}:
+                    return False
+            return True
+
+        def _pack(n: Any) -> dict[str, str]:
+            if isinstance(n, dict):
+                return {
+                    "note_id": str(n.get("note_id") or ""),
+                    "rel_path": str(n.get("rel_path") or ""),
+                    "title": str(n.get("title") or ""),
+                    "entity_type": str(n.get("entity_type") or ""),
+                }
+            return {
+                "note_id": str(getattr(n, "note_id", "") or ""),
+                "rel_path": str(getattr(n, "rel_path", "") or ""),
+                "title": str(getattr(n, "title", "") or ""),
+                "entity_type": str(getattr(n, "entity_type", "") or ""),
+            }
+
+        # Prioridad 1: identificador canónico exacto (`note_id`)
+        if hasattr(idx, "get_note") and "/" not in raw and not norm.endswith(".md"):
+            direct = idx.get_note(raw)
+            if direct is not None and _eligible(direct):
+                return {"status": "verified", "method": "canonical_id", "match": _pack(direct), "alternatives": []}
+
+        # Recolectar índice completo sin sobrescribir ni filtrar rutas válidas
+        all_notes: list[Any] = []
         notes_map = getattr(idx, "notes", None) or getattr(idx, "_notes", None)
-        if isinstance(notes_map, dict):
-            for n in notes_map.values():
-                rel = _norm_md_ref(getattr(n, "rel_path", "") if not isinstance(n, dict) else n.get("rel_path", ""))
-                if not rel:
-                    continue
-                if rel == norm or rel.endswith("/" + base) or rel.endswith(" " + base):
-                    return True
-        if hasattr(idx, "list_notes"):
-            for n in idx.list_notes(limit=500):
-                rel = _norm_md_ref(n.get("rel_path", "") if isinstance(n, dict) else getattr(n, "rel_path", ""))
-                if rel and (rel == norm or rel.endswith("/" + base) or rel.endswith(" " + base)):
-                    return True
+        if isinstance(notes_map, dict) and notes_map:
+            all_notes = list(notes_map.values())
+        elif hasattr(idx, "list_notes"):
+            all_notes = list(idx.list_notes(include_archived=True, include_templates=False, include_index_boiler=True, limit=2000))
+
+        # Prioridad 2: ruta relativa completa normalizada (si el candidato incluye `/`, jamás degradar a basename)
+        has_slash = "/" in norm
+        exact_path_matches: list[dict[str, str]] = []
+        suffix_path_matches: list[dict[str, str]] = []
+        base_matches: list[dict[str, str]] = []
+        title_matches: list[dict[str, str]] = []
+
+        base = norm.rsplit("/", 1)[-1]
+        norm_no_ext = norm[:-3] if norm.endswith(".md") else norm
+
+        for n in all_notes:
+            if not _eligible(n):
+                continue
+            packed = _pack(n)
+            rel = _norm_md_ref(packed["rel_path"])
+            title_norm = _norm_md_ref(packed["title"])
+            if not rel:
+                continue
+            if rel == norm:
+                exact_path_matches.append(packed)
+                continue
+            if has_slash:
+                if rel.endswith("/" + norm):
+                    suffix_path_matches.append(packed)
+                continue
+            # Candidato sin `/`
+            rel_base = rel.rsplit("/", 1)[-1]
+            if rel_base == base or (base not in _GENERIC_DOC_BASENAMES and (rel.endswith(" " + base) or rel.endswith("_" + base) or rel.endswith("-" + base))):
+                base_matches.append(packed)
+            elif title_norm and (title_norm == norm_no_ext):
+                title_matches.append(packed)
+
+        if exact_path_matches:
+            return {"status": "verified", "method": "exact_rel_path", "match": exact_path_matches[0], "alternatives": []}
+
+        if has_slash:
+            if len(suffix_path_matches) == 1:
+                return {"status": "verified", "method": "unique_path_suffix", "match": suffix_path_matches[0], "alternatives": []}
+            if len(suffix_path_matches) > 1:
+                return {"status": "ambiguous", "method": "path_suffix", "match": None, "alternatives": suffix_path_matches[:8]}
+            return {"status": "not_found", "method": "exact_rel_path", "match": None, "alternatives": [], "reason": "full_path_not_in_index"}
+
+        # Prioridad 4: basename o título inequívoco (rechazando basenames genéricos repetitivos)
+        if base in _GENERIC_DOC_BASENAMES:
+            if len(base_matches) == 1:
+                return {"status": "verified", "method": "unique_basename", "match": base_matches[0], "alternatives": []}
+            return {
+                "status": "ambiguous" if len(base_matches) > 1 else "not_found",
+                "method": "generic_basename_rejected",
+                "match": None,
+                "alternatives": base_matches[:8],
+            }
+
+        if len(base_matches) == 1:
+            return {"status": "verified", "method": "unique_basename", "match": base_matches[0], "alternatives": []}
+        if len(base_matches) > 1:
+            return {"status": "ambiguous", "method": "basename", "match": None, "alternatives": base_matches[:8]}
+
+        if len(title_matches) == 1:
+            return {"status": "verified", "method": "unique_title", "match": title_matches[0], "alternatives": []}
+        if len(title_matches) > 1:
+            return {"status": "ambiguous", "method": "title", "match": None, "alternatives": title_matches[:8]}
+
+        return {"status": "not_found", "method": "none", "match": None, "alternatives": []}
     except Exception:
-        return False
-    return False
+        return {"status": "not_found", "method": "error", "match": None, "alternatives": []}
+
+
+def _exists_in_archive_index(candidate: str, archive_engine: Any) -> bool:
+    res = resolve_archive_document_identity(candidate, archive_engine, allow_transcripts=False)
+    return res.get("status") == "verified"
 
 
 def verify_executive_claims(
@@ -2231,6 +2410,8 @@ def verify_executive_claims(
 
     verified_tools: set[str] = set()
     queued_tools: set[str] = set()
+    failed_tools: set[str] = set()
+    failed_tool_reasons: dict[str, str] = {}
     executed_any: set[str] = set()
     turn_verified_files: set[str] = set()
     verified_filtered_timeline = False
@@ -2247,7 +2428,10 @@ def verify_executive_claims(
         nv = _norm_md_ref(v)
         turn_verified_files.add(nv)
         if "/" in nv:
-            turn_verified_files.add(nv.rsplit("/", 1)[-1])
+            b = nv.rsplit("/", 1)[-1]
+            # Nunca registrar basenames genéricos repetitivos (`overview.md`, `index.md`) como comodines globales
+            if b not in _GENERIC_DOC_BASENAMES:
+                turn_verified_files.add(b)
 
     for rec in records:
         tname = str(rec.get("tool") or rec.get("tool_name") or "")
@@ -2299,20 +2483,26 @@ def verify_executive_claims(
 
         if is_ver:
             verified_tools.add(tname)
+            failed_tools.discard(tname)
         elif is_queued:
             queued_tools.add(tname)
+        elif not is_ok:
+            failed_tools.add(tname)
+            err_txt = str(data.get("error") or rec.get("summary") or "error de ejecución").strip()
+            failed_tool_reasons[tname] = err_txt
 
-        for key in ("rel_path", "overview_path", "active_file", "path", "file_path", "note_path", "target_path", "name", "title"):
-            _add_verified_path(data.get(key))
-        for lst_key in ("results", "notes", "files", "related", "options", "created_files", "files_created", "artifacts"):
-            lst = data.get(lst_key)
-            if isinstance(lst, list):
-                for item in lst:
-                    if isinstance(item, str):
-                        _add_verified_path(item)
-                    elif isinstance(item, dict):
-                        for k in ("rel_path", "path", "name", "title"):
-                            _add_verified_path(item.get(k))
+        if is_ok:
+            for key in ("rel_path", "overview_path", "active_file", "path", "file_path", "note_path", "target_path", "name", "title"):
+                _add_verified_path(data.get(key))
+            for lst_key in ("results", "notes", "files", "related", "options", "created_files", "files_created", "artifacts"):
+                lst = data.get(lst_key)
+                if isinstance(lst, list):
+                    for item in lst:
+                        if isinstance(item, str):
+                            _add_verified_path(item)
+                        elif isinstance(item, dict):
+                            for k in ("rel_path", "path", "name", "title"):
+                                _add_verified_path(item.get(k))
 
     # 1. Comprobar afirmaciones ejecutivas por categoría vs herramientas verificadas EXACTAS
     for cat, pat, allowed_tools in _CLAIM_CATEGORIES:
@@ -2376,7 +2566,19 @@ def verify_executive_claims(
             continue
 
         if not (verified_tools & allowed_tools):
-            if queued_tools & allowed_tools:
+            failed_match = failed_tools & allowed_tools
+            if failed_match:
+                first_ft = sorted(failed_match)[0]
+                violations.append({
+                    "kind": "failed_tool_claimed_as_success",
+                    "category": cat,
+                    "tool": first_ft,
+                    "detail": (
+                        f"La herramienta '{first_ft}' falló ({failed_tool_reasons.get(first_ft, 'ok=False')}), "
+                        f"pero la respuesta afirmó '{cat}' como ejecutado o en apertura."
+                    ),
+                })
+            elif queued_tools & allowed_tools:
                 violations.append({
                     "kind": "queued_claimed_as_completed",
                     "category": cat,
@@ -2404,7 +2606,9 @@ def verify_executive_claims(
     state_known_files: set[str] = set()
     if state is not None:
         for k, v in state.verified_entities.items():
-            state_known_files.add(_norm_md_ref(k))
+            nk = _norm_md_ref(k)
+            if nk and nk not in _GENERIC_DOC_BASENAMES:
+                state_known_files.add(nk)
             if isinstance(v, dict):
                 for fk in ("rel_path", "path", "title"):
                     fv = str(v.get(fk) or "").strip()
@@ -2412,14 +2616,18 @@ def verify_executive_claims(
                         nfv = _norm_md_ref(fv)
                         state_known_files.add(nfv)
                         if "/" in nfv:
-                            state_known_files.add(nfv.rsplit("/", 1)[-1])
+                            b = nfv.rsplit("/", 1)[-1]
+                            if b not in _GENERIC_DOC_BASENAMES:
+                                state_known_files.add(b)
         for art in state.artifacts:
             ap = str(art.get("path") or "").strip()
             if ap:
                 nap = _norm_md_ref(ap)
                 state_known_files.add(nap)
                 if "/" in nap:
-                    state_known_files.add(nap.rsplit("/", 1)[-1])
+                    b = nap.rsplit("/", 1)[-1]
+                    if b not in _GENERIC_DOC_BASENAMES:
+                        state_known_files.add(b)
 
     user_mentioned_md = {_norm_md_ref(x) for x in _extract_mentioned_md_files(user_text or "")}
     all_verified_md = turn_verified_files | state_known_files | user_mentioned_md
@@ -2454,7 +2662,16 @@ def verify_executive_claims(
 
     # Construir texto honesto basado exclusivamente en las evidencias reales del turno
     real_summaries = [str(r.get("summary") or "").strip() for r in records if str(r.get("summary") or "").strip()]
-    if "unfiltered_claimed_as_filtered" in v_kinds:
+    if "failed_tool_claimed_as_success" in v_kinds:
+        failed_descs = [
+            f"{t}: {failed_tool_reasons.get(t, 'error sin detalle')}"
+            for t in sorted(failed_tools)
+        ]
+        corrected = (
+            "No pude completar esa operación porque la herramienta devolvió error "
+            f"({'; '.join(failed_descs[:2])}). No se confirmó ningún cambio ni apertura."
+        )
+    elif "unfiltered_claimed_as_filtered" in v_kinds:
         corrected = (
             "La línea de tiempo abierta en Ophanim corresponde actualmente a toda la bóveda y todavía no tiene "
             "aplicado el filtro exclusivo sobre ese proyecto."

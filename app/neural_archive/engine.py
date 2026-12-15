@@ -406,6 +406,9 @@ class NeuralArchiveEngine:
                 else:
                     meta[extra_k] = data[extra_k]
 
+        from .schema import normalize_and_coerce_note_metadata
+        meta, enum_norms = normalize_and_coerce_note_metadata(meta)
+
         errs = validate_note_metadata(meta, rel_path=rel_path)
         if errs:
             raise ValueError("; ".join(errs))
@@ -448,6 +451,8 @@ class NeuralArchiveEngine:
             "indexed": indexed_ok,
             "relations_indexed": len(norm_rels),
             "graph_updated": bool(nd is not None),
+            "content_verified": bool(file_exists_on_disk and len(body.strip()) > 0),
+            "enum_normalizations": enum_norms,
         }
 
     def update_note(
@@ -492,6 +497,9 @@ class NeuralArchiveEngine:
         elif "append" in changes and str(changes["append"]).strip():
             body = body.rstrip() + "\n\n" + str(changes["append"]).strip() + "\n"
 
+        from .schema import normalize_and_coerce_note_metadata
+        meta, enum_norms = normalize_and_coerce_note_metadata(meta)
+
         errs = validate_note_metadata(meta, rel_path=rel_path)
         if errs:
             raise ValueError("; ".join(errs))
@@ -511,7 +519,7 @@ class NeuralArchiveEngine:
         self.events.publish("note.updated", {"note_id": note["note_id"], "rel_path": rel_path, "revision": res["revision"], "node": nd}, entity_id=note["note_id"], source=actor, revision=res["revision"])
         self.events.publish("entity.updated", {"note_id": note["note_id"], "node": nd}, entity_id=note["note_id"], source=actor, revision=res["revision"])
         self.events.publish("graph.updated", {"incremental": True, "added_nodes": [], "updated_nodes": [nd] if nd else [], "removed_ids": []}, entity_id=note["note_id"], source=actor, revision=res["revision"])
-        return {**res, "note_id": note["note_id"]}
+        return {**res, "note_id": note["note_id"], "enum_normalizations": enum_norms}
 
     def link_entities(
         self,
@@ -770,7 +778,13 @@ class NeuralArchiveEngine:
             source=actor,
             revision=out.get("revision", ""),
         )
-        return {**out, "project_id": pid, "already_exists": False, "status": st_clean}
+        return {
+            **out,
+            "project_id": pid,
+            "overview_path": out.get("rel_path", rel_path),
+            "already_exists": False,
+            "status": st_clean,
+        }
 
     def list_entities_by_state(
         self,

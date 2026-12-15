@@ -21,8 +21,10 @@ import atexit
 import json
 import re
 import subprocess
+import sys
 import threading
 from collections import OrderedDict
+from typing import Any
 
 from ..config import ROOT, Fault
 from .verbal import has_forbidden_speech_artifacts, latex_to_natural_spanish_checked, validate_speech_text
@@ -47,6 +49,22 @@ _PSEUDO_LATEX_PATTERNS = (
 )
 
 
+def _win_no_window_kwargs() -> dict[str, Any]:
+    """Oculta por completo ventanas auxiliares de consola en Windows sin suprimir stderr/diagnóstico."""
+    if sys.platform != "win32":
+        return {}
+    kwargs: dict[str, Any] = {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+    }
+    si_cls = getattr(subprocess, "STARTUPINFO", None)
+    if si_cls is not None:
+        si = si_cls()
+        si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+        si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
 class _PersistentMathWorker:
     """Worker persistente de Node (KaTeX + SRE) con caché LRU y reinicio automático ante fallo."""
 
@@ -56,6 +74,7 @@ class _PersistentMathWorker:
         self._req_id = 0
         self._cache: OrderedDict[tuple[str, bool, str], dict] = OrderedDict()
         self._max_cache = max_cache
+        self._last_stderr: str = ""
         atexit.register(self.close)
 
     def _ensure_proc(self) -> subprocess.Popen:
@@ -69,21 +88,39 @@ class _PersistentMathWorker:
             text=True,
             encoding="utf-8",
             bufsize=1,
+            **_win_no_window_kwargs(),
         )
         return self._proc
+
+    def prewarm(self) -> bool:
+        """Arranca el worker silencioso en segundo plano antes del primer turno."""
+        with self._lock:
+            try:
+                proc = self._ensure_proc()
+                return proc.poll() is None
+            except Exception as exc:
+                self._last_stderr = f"{type(exc).__name__}: {exc}"
+                return False
 
     def close(self) -> None:
         proc = self._proc
         self._proc = None
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=1.5)
-            except Exception:
+        if proc is not None:
+            if proc.poll() is None:
                 try:
-                    proc.kill()
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
                 except Exception:
-                    pass
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
     def render_batch(self, formulas: list[dict], *, locale: str = "es") -> list[dict]:
         if not formulas:
@@ -151,6 +188,7 @@ def _render_batch_oneshot(payload: list[dict]) -> list[dict]:
             capture_output=True,
             timeout=20,
             check=True,
+            **_win_no_window_kwargs(),
         )
         return json.loads(run.stdout)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
@@ -158,6 +196,11 @@ def _render_batch_oneshot(payload: list[dict]) -> list[dict]:
 
 
 _MATH_WORKER = _PersistentMathWorker()
+
+
+def prewarm_math_worker() -> bool:
+    """Precalienta el worker persistente de KaTeX/SRE sin consola visible."""
+    return _MATH_WORKER.prewarm()
 
 
 def render_mathml_batch(formulas: list[dict], *, locale: str = "es") -> list[dict]:

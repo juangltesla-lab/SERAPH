@@ -97,6 +97,21 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _win_hidden_subprocess_kwargs() -> dict[str, Any]:
+    if sys.platform != "win32":
+        return {}
+    kwargs: dict[str, Any] = {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+    }
+    si_cls = getattr(subprocess, "STARTUPINFO", None)
+    if si_cls is not None:
+        si = si_cls()
+        si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+        si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
 def _probe_gpu_real() -> dict[str, Any]:
     """Consulta GPU real (NVIDIA SMI o Win32_VideoController) sin fabricar cifras si no hay telemetría."""
     nvidia_smi = shutil.which("nvidia-smi")
@@ -107,6 +122,7 @@ def _probe_gpu_real() -> dict[str, Any]:
                 capture_output=True,
                 text=True,
                 timeout=3.0,
+                **_win_hidden_subprocess_kwargs(),
             )
             if r.returncode == 0 and r.stdout.strip():
                 parts = [p.strip() for p in r.stdout.strip().splitlines()[0].split(",")]
@@ -134,6 +150,7 @@ def _probe_gpu_real() -> dict[str, Any]:
                 capture_output=True,
                 text=True,
                 timeout=3.5,
+                **_win_hidden_subprocess_kwargs(),
             )
             if r.returncode == 0 and r.stdout.strip():
                 obj = json.loads(r.stdout.strip())

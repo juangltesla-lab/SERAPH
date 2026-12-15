@@ -68,22 +68,48 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
         return _wrap(res, f"Nota leída: {res['note']['title']} ({res['note']['rel_path']}).")
 
     async def h_create_note(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        from .schema import VALID_ENUM_SPEC
         data = args.get("data") if isinstance(args.get("data"), dict) else args
-        res = _eng(ctx).create_note(data, actor="seraph", idempotency_key=args.get("idempotency_key"))
-        return _wrap(res, f"Nota creada en {res['rel_path']} (id={res['note_id']}).")
+        try:
+            res = _eng(ctx).create_note(data, actor="seraph", idempotency_key=args.get("idempotency_key"))
+            return _wrap(res, f"Nota creada en {res['rel_path']} (id={res['note_id']}).")
+        except ValueError as exc:
+            err_msg = str(exc)
+            return _wrap(
+                {
+                    "ok": False,
+                    "error": err_msg,
+                    "schema_validation_error": True,
+                    "valid_enums": {k: list(v) for k, v in VALID_ENUM_SPEC.items()},
+                },
+                f"No se pudo crear la nota por validación de esquema: {err_msg}",
+            )
 
     async def h_update_note(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        from .schema import VALID_ENUM_SPEC
         changes = args.get("changes") if isinstance(args.get("changes"), dict) else {
             k: v for k, v in args.items() if k not in {"note_id", "expected_revision", "idempotency_key"}
         }
-        res = _eng(ctx).update_note(
-            str(args.get("note_id") or ""),
-            changes,
-            expected_revision=args.get("expected_revision"),
-            actor="seraph",
-            idempotency_key=args.get("idempotency_key"),
-        )
-        return _wrap(res, f"Nota {res['note_id']} actualizada (rev={res['revision']}).")
+        try:
+            res = _eng(ctx).update_note(
+                str(args.get("note_id") or ""),
+                changes,
+                expected_revision=args.get("expected_revision"),
+                actor="seraph",
+                idempotency_key=args.get("idempotency_key"),
+            )
+            return _wrap(res, f"Nota {res['note_id']} actualizada (rev={res['revision']}).")
+        except ValueError as exc:
+            err_msg = str(exc)
+            return _wrap(
+                {
+                    "ok": False,
+                    "error": err_msg,
+                    "schema_validation_error": True,
+                    "valid_enums": {k: list(v) for k, v in VALID_ENUM_SPEC.items()},
+                },
+                f"No se pudo actualizar la nota por validación de esquema: {err_msg}",
+            )
 
     async def h_link_entities(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         res = _eng(ctx).link_entities(
