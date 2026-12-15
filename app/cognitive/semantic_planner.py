@@ -1013,10 +1013,21 @@ def should_invoke_semantic_planner(
     if _ACTION_OR_CONTEXT_SIGNAL_RE.search(q):
         return True, "semantic_action_or_artifact_signal"
 
-    # Si hay contexto operativo activo y es una intervención breve/indirecta o con números (p. ej. "ponlo en 5", "ahora hasta 100", "hazlo más ancho")
-    if has_active_sim and (re.search(r"\b\d+(?:[.,]\d+)?\b", q) or len(q.split()) <= 10):
-        if not re.match(r"^(?:que|quien|cuando|donde|por\s+que|como)\b", q):
-            return True, "active_simulation_contextual_followup"
+    # Si hay contexto operativo activo de simulación y el usuario expresa un deseo/ajuste/comparación
+    # o menciona números (dígitos o palabras en español) sobre la escena activa (V3 · Sección 2)
+    if has_active_sim:
+        if (
+            re.search(r"\b\d+(?:[.,]\d+)?\b", q)
+            or re.search(
+                r"\b(?:uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|quince|veinte|treinta|cuarenta|cincuenta|cien|doscientos|"
+                r"armonic\w*|resolucion|error|reconstrucci\w*|gordo|delgado|angosto|ancho|estrecho|alto|bajo|"
+                r"mas\s+|menos\s+|solo\s+con|apenas|quedarm\w*|deja\w*|subiendo|bajando|poco\s+a\s+poco)\b",
+                q,
+            )
+            or len(q.split()) <= 10
+        ):
+            if not re.match(r"^(?:que|quien|cuando|donde|por\s+que|como)\b", q):
+                return True, "active_simulation_contextual_followup"
 
     if has_active_ctx and len(q.split()) <= 8 and re.search(r"\b(?:ese|esa|eso|aqui|alla|ahi|tambien|ahora|mejor|otra\s+vez|de\s+nuevo)\b", q):
         return True, "active_context_short_followup"
