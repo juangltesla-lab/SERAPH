@@ -274,6 +274,7 @@ class ExecutiveOperationalState:
             "timeline_filter": None,
         }
         self.active_simulation: dict[str, Any] | None = None
+        self.canonical_lab_artifact: dict[str, Any] | None = None
         self.pending_simulation_spec: dict[str, Any] | None = None
         self.last_scientific_data: dict[str, Any] | None = None
         self.artifacts: list[dict[str, Any]] = []
@@ -283,6 +284,94 @@ class ExecutiveOperationalState:
         self.last_failed_action: dict[str, Any] | None = None
         self.recent_evidences: list[ActionEvidence] = []
         self._recent_domain: str = ""  # "archive" | "windows" | "lab" | "astronomy" | ""
+        # Memoria operativa separada por dominio (V3 · Sección 9)
+        self.domain_contexts: dict[str, dict[str, Any]] = {
+            "archive": {},
+            "lab": {},
+            "astronomy": {},
+            "windows": {},
+        }
+        self.last_planner_trace: dict[str, Any] | None = None
+
+    def _touch_domain(self, domain: str, **fields: Any) -> None:
+        if domain not in self.domain_contexts:
+            self.domain_contexts[domain] = {}
+        slot = self.domain_contexts[domain]
+        for k, v in fields.items():
+            if v is not None:
+                slot[k] = v
+        slot["updated_at"] = _utc_now()
+        self._recent_domain = domain
+
+    def resolve_domain_for_utterance(self, text: str) -> str:
+        """Determina el dominio operativo pertinente sin contaminar contextos cruzados (V3 · Sección 9)."""
+        q = _fold(text)
+        if not q:
+            return self._recent_domain
+
+        # 1. Referencias explícitas al cerebro de SERAPH / Neural Archive / Ophanim tienen prioridad sobre modo docente
+        if re.search(
+            r"\b(?:tu\s+cerebro|mi\s+cerebro|desde\s+(?:el\s+|tu\s+|mi\s+)?cerebro|cerebro\s+enfocado|"
+            r"ophanim|obsidian|neural\s+archive|boveda|linea\s+de\s+tiempo|cronologia|timeline|"
+            r"investigacion|proyecto|nota|notas|apuntes|fotonica|metasuperficies|cristales\s+fotonicos)\b",
+            q,
+        ):
+            # Si habla explícitamente de componentes espectrales/pulsos/modos con simulación activa, no mezclar
+            if not re.search(r"\b(?:componentes?\s+espectrales?|modos?\s+de\s+fourier|ancho\s+del\s+primer\s+pulso|sigma\s*1|k_modes)\b", q):
+                return "archive"
+
+        # 2. Referencias científicas / parámetros sobre simulación activa -> dominio `lab` (jamás arrastrar metasuperficies)
+        has_lab = bool(self.canonical_lab_artifact or self.active_simulation or self.pending_simulation_spec)
+        if has_lab and re.search(
+            r"\b(?:reduc\w*|disminu\w*|aument\w*|sub\w*|baj\w*|duplic\w*|triplic\w*|mitad|doble|"
+            r"multiplica\w*|divid\w*|cambia\w*|ajust\w*|modific\w*|progresiv\w*|barrido|anim\w*|"
+            r"component\w*|espectral\w*|modos?|armonic\w*|pulso\w*|ancho|sigma\d*|frecuenci\w*|"
+            r"amplitud\w*|fase|espectro|reconstrucci\w*|error|simulaci\w*|laboratorio|grafic\w*|"
+            r"superficie|curva|nudo|parametr\w*|c[oó]rrel\w*|ejec[uú]tal\w*)\b",
+            q,
+        ):
+            return "lab"
+
+        # 3. Referencias astronómicas
+        if re.search(
+            r"\b(?:nebulosa|galaxia|estrella|pulsar|observatorio|telescopio|aladin|spitzer|jwst|"
+            r"simbad|gaia|mast|irsa|vizier|ic\s*\d+|ngc\s*\d+|\bm\d{1,3}\b|corazon|orion|andromeda)\b",
+            q,
+        ):
+            return "astronomy"
+
+        # 4. Referencias a ventanas / sistema operativo Windows
+        if re.search(
+            r"\b(?:bloc\s+de\s+notas|notepad|ventana|vscode|vs\s*code|matlab|minimiza|maximiza|"
+            r"restaura|al\s+lado|junto\s+a|carpeta|ram|cpu|gpu|procesos)\b",
+            q,
+        ):
+            return "windows"
+
+        return self._recent_domain
+
+    def record_planner_trace(self, trace: dict[str, Any]) -> None:
+        """Guarda trazabilidad operativa estructurada del planificador (V3 · Sección 2, sin CoT privado)."""
+        clean = {
+            "planner_route": str(trace.get("planner_route") or ""),
+            "local_confidence": round(float(trace.get("local_confidence") or 0.0), 3),
+            "semantic_fallback_used": bool(trace.get("semantic_fallback_used", False)),
+            "resolved_intent": str(trace.get("resolved_intent") or ""),
+            "goal_id": str(trace.get("goal_id") or ""),
+            "selected_tools": list(trace.get("selected_tools") or []),
+            "expected_result": str(trace.get("expected_result") or "")[:240],
+            "actual_result": str(trace.get("actual_result") or "")[:240],
+            "verification_status": str(trace.get("verification_status") or ""),
+            "replanning_reason": str(trace.get("replanning_reason") or "")[:200],
+            "timestamp": _utc_now(),
+        }
+        self.last_planner_trace = clean
+        self.record_decision(
+            "planner_trace",
+            f"route={clean['planner_route']} intent={clean['resolved_intent']} conf={clean['local_confidence']} ver={clean['verification_status']}",
+            goal_id=clean["goal_id"],
+            metadata=clean,
+        )
 
     def record_decision(
         self,
@@ -931,6 +1020,36 @@ class ExecutiveOperationalState:
         self.recent_evidences.append(ev)
         if len(self.recent_evidences) > 40:
             self.recent_evidences = self.recent_evidences[-40:]
+        # Mantener memoria separada por dominio (V3 · Sección 9)
+        if tool_name.startswith("archive."):
+            self._touch_domain(
+                "archive",
+                active_project=dict(self.active_project) if self.active_project else None,
+                active_document=dict(self.active_document) if self.active_document else None,
+                ophanim_state=dict(self.ophanim_state),
+                last_tool=tool_name,
+            )
+        elif tool_name.startswith(("simulation.", "sci3d.", "scene.", "math_studio.", "calculus.", "cad.", "fluid.", "runtime.")):
+            self._touch_domain(
+                "lab",
+                active_simulation=dict(self.active_simulation) if self.active_simulation else None,
+                canonical_lab_artifact=dict(self.canonical_lab_artifact) if self.canonical_lab_artifact else None,
+                last_tool=tool_name,
+            )
+        elif tool_name.startswith("astro."):
+            self._touch_domain(
+                "astronomy",
+                last_target=(self.last_scientific_data or {}).get("target") if isinstance(self.last_scientific_data, dict) else None,
+                last_data=dict(self.last_scientific_data) if isinstance(self.last_scientific_data, dict) else None,
+                last_tool=tool_name,
+            )
+        elif tool_name.startswith(("os.", "envmap.", "governor.", "permissions.")):
+            self._touch_domain(
+                "windows",
+                active_app=self.active_app,
+                active_window=dict(self.active_window) if self.active_window else None,
+                last_tool=tool_name,
+            )
         return ev
 
     def set_pending_simulation(self, spec: dict[str, Any]) -> None:
@@ -965,6 +1084,7 @@ class ExecutiveOperationalState:
             "spec": dict(spec) if isinstance(spec, dict) else None,
             "verified_at": _utc_now(),
         }
+        self._touch_domain("lab", active_simulation=dict(self.active_simulation))
         if rendered and vis:
             self.pending_simulation_spec = None
         elif spec:
@@ -1013,60 +1133,92 @@ class ExecutiveOperationalState:
                 self.goal_history = self.goal_history[-20:]
         self.active_goal = goal
 
-    def build_prompt_context(self) -> str:
-        """Contexto compacto y verificado para inyectar al LLM (cero datos inventados)."""
+    def build_prompt_context(self, *, target_domain: str = "") -> str:
+        """Contexto compacto y verificado para inyectar al LLM, respetando aislamiento multidominio (V3 · Sec. 4 y 9)."""
+        dom = str(target_domain or "").strip().lower()
         lines: list[str] = []
         if self.active_goal:
             lines.append(
                 f"Objetivo operativo activo ({self.active_goal.status.value}): {self.active_goal.objective}"
             )
-        if self.active_document:
+
+        # Bloque de laboratorio (siempre prioritario cuando hay simulación activa o dominio `lab`)
+        sim_ref = self.canonical_lab_artifact or self.active_simulation
+        if sim_ref:
+            s_params = sim_ref.get("parameters") or {}
+            p_desc_parts = []
+            controls = sim_ref.get("controls") or (sim_ref.get("spec") or {}).get("controls") or []
+            seen_p: set[str] = set()
+            if isinstance(controls, list):
+                for c in controls[:10]:
+                    if not isinstance(c, dict):
+                        continue
+                    ck = str(c.get("key") or "").strip()
+                    if not ck or ck in seen_p:
+                        continue
+                    seen_p.add(ck)
+                    cv = s_params.get(ck, c.get("value"))
+                    unit = f" {c.get('unit')}" if c.get("unit") else ""
+                    rng = f" [{c.get('min')}..{c.get('max')}]" if c.get("min") is not None and c.get("max") is not None else ""
+                    p_desc_parts.append(f"{ck}={cv}{unit}{rng} ({c.get('label', ck)})")
+            if not p_desc_parts and isinstance(s_params, dict):
+                for k, v in list(s_params.items())[:10]:
+                    if not str(k).startswith("_") and isinstance(v, (int, float, str, bool)):
+                        p_desc_parts.append(f"{k}={v}")
+            param_str = f"; parámetros EXACTOS válidos: {', '.join(p_desc_parts)}" if p_desc_parts else ""
             lines.append(
-                f"Documento Markdown activo verificado en Obsidian: «{self.active_document.get('title') or self.active_document.get('rel_path')}» "
-                f"(id={self.active_document.get('note_id')}, ruta={self.active_document.get('rel_path')}, visible={self.active_document.get('visible')})"
-            )
-        if self.last_search_results:
-            sample = "; ".join(
-                f"[{i+1}] «{n['title']}» (note_id={n['note_id']}, rel_path={n['rel_path']})"
-                for i, n in enumerate(self.last_search_results[:5])
-            )
-            lines.append(f"Últimos resultados reales de búsqueda documental: {sample}")
-        if self.active_window:
-            lines.append(
-                f"Ventana Windows activa controlada: «{self.active_window.get('title')}» "
-                f"(proceso={self.active_window.get('process')}, estado={self.active_window.get('state')}, hwnd={self.active_window.get('hwnd')})"
-            )
-        if self.active_project:
-            lines.append(
-                f"Investigación/proyecto activo ({self.active_project.get('provenance', 'verified')}): "
-                f"«{self.active_project.get('title')}» (id={self.active_project.get('note_id')}, "
-                f"dominio={self.active_project.get('domain')}, ruta={self.active_project.get('rel_path')})"
-            )
-        if self.active_simulation:
-            lines.append(
-                f"Simulación activa en Laboratorio: «{self.active_simulation.get('title') or self.active_simulation.get('scene_id')}» "
-                f"(scene_id={self.active_simulation.get('scene_id')}, rev={self.active_simulation.get('revision')}, "
-                f"renderizada={self.active_simulation.get('rendered')}, visible={self.active_simulation.get('visible')})"
+                f"Simulación activa en Laboratorio: «{sim_ref.get('title') or sim_ref.get('scene_id')}» "
+                f"(artifact_id={sim_ref.get('artifact_id') or sim_ref.get('scene_id')}, "
+                f"scene_id={sim_ref.get('scene_id')}, rev={sim_ref.get('revision')}, "
+                f"kind={sim_ref.get('scientific_kind') or sim_ref.get('kind')}, "
+                f"renderizada={sim_ref.get('rendered', True)}, visible={sim_ref.get('visible', True)}{param_str})"
             )
         elif self.pending_simulation_spec:
             lines.append(
                 f"Modelo científico preparado pendiente de ejecución/renderizado: «{self.pending_simulation_spec.get('title') or self.pending_simulation_spec.get('prompt', '')}»"
             )
-        if self.last_scientific_data:
+
+        # Cuando la intención pertenece estrictamente a `lab`, NO inyectar proyectos documentales ajenos
+        # (evita arrastrar metasuperficies u otros proyectos a ediciones de Fourier — V3 · Sección 9).
+        include_archive_block = dom != "lab"
+        if include_archive_block:
+            if self.active_document:
+                lines.append(
+                    f"Documento Markdown activo verificado en Obsidian: «{self.active_document.get('title') or self.active_document.get('rel_path')}» "
+                    f"(id={self.active_document.get('note_id')}, ruta={self.active_document.get('rel_path')}, visible={self.active_document.get('visible')})"
+                )
+            if self.last_search_results:
+                sample = "; ".join(
+                    f"[{i+1}] «{n['title']}» (note_id={n['note_id']}, rel_path={n['rel_path']})"
+                    for i, n in enumerate(self.last_search_results[:5])
+                )
+                lines.append(f"Últimos resultados reales de búsqueda documental: {sample}")
+            if self.active_project:
+                lines.append(
+                    f"Investigación/proyecto activo ({self.active_project.get('provenance', 'verified')}): "
+                    f"«{self.active_project.get('title')}» (id={self.active_project.get('note_id')}, "
+                    f"dominio={self.active_project.get('domain')}, ruta={self.active_project.get('rel_path')})"
+                )
+            if self.ophanim_state.get("selected_id") or self.ophanim_state.get("timeline_filter"):
+                lines.append(
+                    f"Ophanim 3D: modo={self.ophanim_state.get('mode')}, nodo={self.ophanim_state.get('selected_id')} "
+                    f"(«{self.ophanim_state.get('selected_title')}»), filtro_timeline={self.ophanim_state.get('timeline_filter')}, "
+                    f"conectado={self.ophanim_state.get('connected')}"
+                )
+        if dom in {"", "windows"} and self.active_window:
+            lines.append(
+                f"Ventana Windows activa controlada: «{self.active_window.get('title')}» "
+                f"(proceso={self.active_window.get('process')}, estado={self.active_window.get('state')}, hwnd={self.active_window.get('hwnd')})"
+            )
+        if dom in {"", "astronomy"} and self.last_scientific_data:
             lines.append(
                 f"Últimos datos científicos verificados: {self.last_scientific_data.get('tool')} "
                 f"(objetivo={self.last_scientific_data.get('target') or self.last_scientific_data.get('title')})"
             )
-        if self.ophanim_state.get("selected_id") or self.ophanim_state.get("timeline_filter"):
-            lines.append(
-                f"Ophanim 3D: modo={self.ophanim_state.get('mode')}, nodo={self.ophanim_state.get('selected_id')} "
-                f"(«{self.ophanim_state.get('selected_title')}»), filtro_timeline={self.ophanim_state.get('timeline_filter')}, "
-                f"conectado={self.ophanim_state.get('connected')}"
-            )
         if not lines:
             return ""
         return (
-            "[Estado operativo verificado de SERAPH (usa SOLO estos IDs/rutas reales; JAMÁS inventes archivos ni afirmes acciones sin ejecutar herramienta)]:\n- "
+            "[Estado operativo verificado de SERAPH (usa SOLO estos IDs/rutas/parámetros reales; JAMÁS inventes archivos, claves de parámetros ni afirmes acciones sin ejecutar herramienta)]:\n- "
             + "\n- ".join(lines)
         )
 
@@ -1217,6 +1369,19 @@ def is_executive_or_contextual_request(text: str, state: ExecutiveOperationalSta
     if re.search(r"\b(?:abre|abrir|inicia|lanza|minimiza|maximiza|restaura|cierra|enfoca|busca|encuentra|lee|crea|guarda|elimina|organiza|ejecuta)\b", q):
         if re.search(r"\b(?:nota|notas|apunte|apuntes|archivo|documento|boveda|obsidian|ophanim|ventana|bloc|notepad|vscode|matlab|carpeta|script|espacio\s+de\s+trabajo|\.md|\.py|\.pdf)\b", q):
             return True
+    # Referencias al cerebro / Ophanim (V3 · Sección 9: evaluar Neural Archive ANTES de modo docente)
+    if re.search(r"\b(?:desde\s+(?:tu|mi|el)\s+cerebro|verlo\s+en\s+(?:tu|mi|el)\s+cerebro|muestra(?:me)?\s+(?:tu|mi|el)\s+cerebro|cerebro\s+enfocado)\b", q):
+        return True
+    # Modificaciones científicas sobre simulación activa (V3 · Secciones 2, 4 y 9)
+    has_active_lab = state is not None and bool(state.canonical_lab_artifact or state.active_simulation or state.pending_simulation_spec)
+    if has_active_lab and re.search(
+        r"\b(?:reduc\w*|disminu\w*|aument\w*|sub\w*|baj\w*|duplic\w*|triplic\w*|doble|mitad|"
+        r"multiplica\w*|divid\w*|cambia\w*|ajust\w*|modific\w*|progresiv\w*|barrido|anim\w*|"
+        r"component\w*|espectral\w*|modos?|armonic\w*|pulso\w*|ancho|sigma\d*|frecuenci\w*|amplitud\w*|"
+        r"restablec\w*|reinici\w*|compara\w*)\b",
+        q,
+    ):
+        return True
     # Referencias anafóricas/deícticas cuando hay contexto operativo real activo
     has_ctx = state is not None and bool(
         state.last_search_results

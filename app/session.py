@@ -3229,12 +3229,97 @@ class Session:
             turn_marks["contextual_classification_ms"] = turn_marks["intent_classified_ms"]
             record(self.turn, "intent_classified", turn_marks["intent_classified_ms"], "ok", intent_class)
 
-            # Motor Ejecutivo Autónomo V2 (Secciones 2, 3, 4, 6 y 7):
-            # Resolución semántica general de referencias y planes ejecutivos antes del LLM.
+            # Motor Ejecutivo Autónomo V3 (Secciones 2, 3 y 9):
+            # 1) Resolución local inmediata si existe certeza suficiente (>= 0.85, sin llamada LLM extra).
+            # 2) Escalamiento real a SemanticPlanner.plan_async() con manifiesto contextual de capacidades
+            #    y contrato dinámico de parámetros cuando la interpretación local es incompleta o ambigua.
+            # 3) Trazabilidad estructurada obligatoria de 10 campos (sin exponer razonamiento privado).
             from .cognitive.executive_engine import is_executive_or_contextual_request, plan_executive_goal, verify_executive_claims
+            from .cognitive.semantic_planner import semantic_planner, should_invoke_semantic_planner
+            from .cognitive.capability_manifest import discover_contextual_capabilities
+
             t_ref0 = time.perf_counter()
             mode_command = fast_cmd and fast_cmd["action"] in {"hard_stop", "conference_mode", "silent_listening_mode"}
+            target_domain = exec_state.resolve_domain_for_utterance(text)
+            t_cap0 = time.perf_counter()
+            cap_discovery = discover_contextual_capabilities(
+                text,
+                tool_registry=tool_registry,
+                session=self,
+                exec_state=exec_state,
+            )
+            turn_marks["tool_discovery_ms"] = (time.perf_counter() - t_cap0) * 1000.0
+            record(self.turn, "tool_discovery", turn_marks["tool_discovery_ms"], "ok", ",".join(cap_discovery["families"][:6]))
+
+            local_sem_plan = None if mode_command else semantic_planner.plan_sync(text, exec_state)
+            local_confidence = float(local_sem_plan.confidence) if local_sem_plan is not None else 0.0
             exec_goal = None if mode_command else plan_executive_goal(text, exec_state, request_id=self.turn)
+            if exec_goal is not None and local_confidence < 0.85:
+                # Coincidencia determinista directa de plan_executive_goal (p. ej. búsqueda/apertura exacta)
+                local_confidence = max(local_confidence, 0.90)
+
+            planner_route = "local_executive" if exec_goal is not None else "conversation_direct"
+            semantic_fallback_used = False
+            resolved_sem_intent = (local_sem_plan.resolved_intent if local_sem_plan else "") or ("action" if exec_goal else "conversation")
+            replanning_reason = ""
+            cap_expand_level = 0
+            sem_plan_async = None
+
+            if exec_goal is None and not mode_command and not self.privacy_local_only:
+                invoke_sem, invoke_reason = should_invoke_semantic_planner(
+                    text,
+                    exec_state,
+                    fast_cmd=fast_cmd,
+                    local_plan=local_sem_plan,
+                )
+                if invoke_sem:
+                    t_plan0 = time.perf_counter()
+                    # Si el descubrimiento inicial no encontró familias pero hay señal semántica, ampliar de forma acotada
+                    plan_caps = cap_discovery
+                    if not plan_caps["tool_names"]:
+                        plan_caps = discover_contextual_capabilities(
+                            text,
+                            tool_registry=tool_registry,
+                            session=self,
+                            exec_state=exec_state,
+                            expand_level=1,
+                        )
+                        cap_expand_level = 1
+                    sem_plan_async = await semantic_planner.plan_async(
+                        text,
+                        exec_state,
+                        providers=self.providers,
+                        available_tools=plan_caps["tool_names"],
+                        capability_manifest_block=plan_caps["prompt_block"],
+                        active_artifact_contract=plan_caps["active_artifact_contract"],
+                        target_domain=target_domain,
+                        fast_cmd=fast_cmd,
+                        allow_llm_fallback=True,
+                    )
+                    turn_marks["semantic_planning_ms"] = (time.perf_counter() - t_plan0) * 1000.0
+                    semantic_fallback_used = True
+                    if sem_plan_async is not None:
+                        resolved_sem_intent = sem_plan_async.resolved_intent
+                        if sem_plan_async.resolved_intent != "conversation" and sem_plan_async.actions:
+                            exec_goal = sem_plan_async.to_executive_goal(request_id=self.turn)
+                            planner_route = "semantic_llm_async" if sem_plan_async.planner_source == "llm_structured" else "local_executive"
+                        elif sem_plan_async.resolved_intent != "conversation" and not sem_plan_async.actions:
+                            replanning_reason = f"no_actions_from_planner:{invoke_reason}"
+                            cap_expand_level = 1
+                            planner_route = "llm_stream_with_capabilities"
+                        else:
+                            planner_route = "conversation_direct"
+                    else:
+                        replanning_reason = f"planner_none_fallback:{invoke_reason}"
+                        planner_route = "llm_stream_with_capabilities" if plan_caps["tool_names"] else "conversation_direct"
+                    record(
+                        self.turn,
+                        "semantic_planner_async",
+                        turn_marks.get("semantic_planning_ms", 0.0),
+                        "ok" if sem_plan_async is not None else "warn",
+                        f"route={planner_route} intent={resolved_sem_intent} actions={len(exec_goal.actions) if exec_goal else 0}",
+                    )
+
             turn_marks["reference_resolution_ms"] = (time.perf_counter() - t_ref0) * 1000.0
             if exec_goal is not None:
                 record(self.turn, "reference_resolution", turn_marks["reference_resolution_ms"], "ok", exec_goal.objective[:80])
@@ -3252,7 +3337,28 @@ class Session:
                     turn_marks["tool_execution_ms"] = (time.perf_counter() - t_ex0) * 1000.0
                     turn_marks["confirmation_ms"] = turn_marks["tool_execution_ms"]
                     record(self.turn, "executive_cycle", turn_marks["tool_execution_ms"], "ok" if exec_out["ok"] else "warn", exec_out["status"])
-                    await self.send("executive_goal", goal=exec_out["goal"], evidences=exec_out["evidences"], status=exec_out["status"])
+                    # Registro estructurado obligatorio por turno (V3 · Sección 2, sin CoT privado)
+                    planner_trace = {
+                        "planner_route": planner_route,
+                        "local_confidence": local_confidence,
+                        "semantic_fallback_used": semantic_fallback_used,
+                        "resolved_intent": resolved_sem_intent,
+                        "goal_id": exec_goal.goal_id,
+                        "selected_tools": [a.tool_name for a in exec_goal.actions],
+                        "expected_result": "; ".join(a.success_criteria for a in exec_goal.actions[:4]),
+                        "actual_result": str(exec_out.get("reply") or exec_out.get("status") or "")[:200],
+                        "verification_status": str(exec_out.get("status") or ""),
+                        "replanning_reason": replanning_reason or (f"replans={exec_out.get('replans', 0)}" if exec_out.get("replans") else ""),
+                    }
+                    exec_state.record_planner_trace(planner_trace)
+                    record(
+                        self.turn,
+                        "executive_planner_trace",
+                        turn_marks.get("semantic_planning_ms", turn_marks["reference_resolution_ms"]),
+                        "ok" if exec_out["ok"] else "warn",
+                        json.dumps(planner_trace, ensure_ascii=False)[:480],
+                    )
+                    await self.send("executive_goal", goal=exec_out["goal"], evidences=exec_out["evidences"], status=exec_out["status"], planner_trace=planner_trace)
                     reply_txt = str(exec_out.get("reply") or "").strip()
                     await self.send("subtitle", text=reply_txt)
                     if speak and reply_txt and not self._audio_output_muted:
@@ -3266,7 +3372,7 @@ class Session:
                     turn_marks["total_visible_ms"] = (time.perf_counter() - self.started) * 1000.0
                     record_turn_pipeline(
                         self.turn,
-                        route="executive_cycle",
+                        route=planner_route,
                         intent_class="MULTISTEP_TASK" if len(exec_goal.actions) > 1 else "ACTION",
                         stages_ms=turn_marks,
                         total_ms=turn_marks["total_visible_ms"],
@@ -3276,6 +3382,27 @@ class Session:
                     await self.send("done")
                     self._schedule_pending_chronos_announcement()
                     return
+            else:
+                planner_trace_fallthrough = {
+                    "planner_route": "llm_stream_with_capabilities" if cap_discovery["tool_names"] else planner_route,
+                    "local_confidence": local_confidence,
+                    "semantic_fallback_used": semantic_fallback_used,
+                    "resolved_intent": resolved_sem_intent,
+                    "goal_id": sem_plan_async.goal_id if sem_plan_async is not None else "",
+                    "selected_tools": cap_discovery["tool_names"][:10],
+                    "expected_result": "llm_stream_or_tool_calls",
+                    "actual_result": "delegated_to_reasoning_stream",
+                    "verification_status": "pending_stream",
+                    "replanning_reason": replanning_reason,
+                }
+                exec_state.record_planner_trace(planner_trace_fallthrough)
+                record(
+                    self.turn,
+                    "executive_planner_trace",
+                    turn_marks.get("semantic_planning_ms", turn_marks["reference_resolution_ms"]),
+                    "ok",
+                    json.dumps(planner_trace_fallthrough, ensure_ascii=False)[:480],
+                )
 
             parts = request_steps(text)
             if fast_cmd and fast_cmd["action"] in {"sci3d_build", "lesson_motion"} and len(parts)>1:
@@ -3612,7 +3739,7 @@ class Session:
                 shared_sci_ctx = self.hybrid.build_shared_science_context()
                 if shared_sci_ctx:
                     llm_question = f"{llm_question}\n\n{shared_sci_ctx}"
-                exec_ctx_block = self._ensure_executive().build_prompt_context()
+                exec_ctx_block = self._ensure_executive().build_prompt_context(target_domain=target_domain)
                 if exec_ctx_block:
                     llm_question = f"{llm_question}\n\n{exec_ctx_block}"
                 if is_phi_gravity_request(text):
@@ -3669,7 +3796,17 @@ class Session:
                 tool_query = "\n".join(pending_steps) if confirmed_scene else text
                 t_tsel0 = time.perf_counter()
                 exec_intent_turn = is_executive_or_contextual_request(text, self._ensure_executive())
-                raw_tool_decls = None if not tool_query else tool_registry.declarations_for_query(tool_query, session=self)
+                raw_tool_decls = (
+                    None
+                    if not tool_query
+                    else tool_registry.declarations_for_query(
+                        tool_query,
+                        session=self,
+                        exec_state=exec_state,
+                        semantic_intent=resolved_sem_intent,
+                        expand_level=cap_expand_level,
+                    )
+                )
                 tool_decls = raw_tool_decls if (exec_intent_turn or not is_realtime_fast or compound or raw_tool_decls) else None
                 turn_marks["tool_selection_ms"] = (time.perf_counter() - t_tsel0) * 1000.0
                 # Streaming progresivo seguro de voz: conservado para conversaciones ordinarias SIN herramientas ni intención ejecutiva,
@@ -4136,7 +4273,30 @@ class Session:
                             tool_evidence_lines.append(
                                 f"- {tr['tool']} (ok={tr['ok']}): {sipe_brief or tr['summary']}"
                             )
-                        allow_more_tools = tool_decls if round_idx < 3 else None
+                        # Ampliar dinámicamente el catálogo relevante si una herramienta falló por esquema/no encontrada
+                        had_cap_failure = any(
+                            (not tr.get("ok"))
+                            and (
+                                (tr.get("data") or {}).get("schema_validation_error")
+                                or (tr.get("data") or {}).get("unknown_keys")
+                                or "no registrada" in str(tr.get("summary") or "").lower()
+                            )
+                            for tr in round_records
+                        )
+                        if round_idx < 3:
+                            allow_more_tools = (
+                                tool_registry.declarations_for_query(
+                                    tool_query or text,
+                                    session=self,
+                                    exec_state=exec_state,
+                                    semantic_intent=resolved_sem_intent,
+                                    expand_level=1,
+                                )
+                                if had_cap_failure
+                                else tool_decls
+                            )
+                        else:
+                            allow_more_tools = None
                         followup_prompt = (
                             f"Solicitud original del usuario: {text}\n\n"
                             + "[Resultados REALES procesados en este turno]:\n"

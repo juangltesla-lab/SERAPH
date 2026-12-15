@@ -894,11 +894,14 @@ con el plan estructurado mínimo y pertinente para cumplir la solicitud real del
 
 Reglas críticas:
 1. JAMÁS incluyas herramientas de apariencia (`appearance.*`, `animation.*`) salvo que el usuario pida explícitamente cambiar colores, fondo, avatar o estética de SERAPH.
-2. JAMÁS inventes `note_id`, `rel_path` o archivos que no figuren en el estado operativo verificado.
-3. Si el usuario solo conversa sin pedir acciones sobre Obsidian, Windows, Laboratorio o Astronomía, devuelve `resolved_intent: "conversation"` y `actions: []`.
-4. Distingue abrir una nota Markdown (`archive.open_note`) de enfocar un nodo en Ophanim (`archive.focus_node`) y de abrir una vista (`archive.open_view` con `ophanim`, `neural-brain`, `timeline`, `graph`, `research-tree`).
+2. JAMÁS inventes `note_id`, `rel_path`, nombres de archivo ni claves de parámetros que no figuren en el estado operativo o manifiesto proporcionado.
+3. Si el usuario solo conversa o hace una pregunta conceptual pura sin pedir acciones sobre Obsidian, Windows, Laboratorio o Astronomía, devuelve `resolved_intent: "conversation"` y `actions: []`.
+4. Distingue abrir una nota Markdown (`archive.open_note`) de enfocar un nodo en Ophanim (`archive.focus_node`) y de abrir una vista (`archive.open_view` con `ophanim`, `neural-brain`, `timeline`, `graph`, `research-tree`). Si el usuario dice «quiero verlo desde tu cerebro» o «muéstrame tu cerebro», usa `archive.open_view` con `view_id: "neural-brain"`.
 5. Si el usuario pide línea de tiempo de un proyecto específico, pasa `filter` con `project_id` a `archive.get_timeline` y `archive.open_view`.
-6. Si pide observaciones de Spitzer u otra misión específica, usa `astro.query_irsa` con `strict_mission: true`.
+6. Si pide observaciones de Spitzer u otra misión específica, usa `astro.query_irsa` con `strict_mission: true`. Si pide ir a un objeto celeste (ej. IC 1805 / Nebulosa del Corazón), prioriza abrir/centrar el observatorio (`astro.resolve_target` / `astro.goto_target`) sin bloquear por descargas lentas.
+7. Para modificar una simulación activa en el Laboratorio, usa `simulation.update_parameters` (o `sci3d.update_scene_parameter`) con EXCLUSIVAMENTE las claves exactas del `[Contrato de parámetros del artefacto activo]` y/o la lista `operations` (`set`, `increment`, `decrement`, `multiply`, `divide`, `double`, `halve`, `sweep`, `animate`, `compare`, `reset`). Ejemplo: `{"operations": [{"op": "set", "param": "K_modes", "value": 5}]}` o `{"operations": [{"op": "sweep", "param": "K_modes", "from": 5, "to": 100}]}` o `{"operations": [{"op": "double", "param": "sigma1"}]}`. JAMÁS inventes nombres de parámetros.
+8. Si la solicitud tiene múltiples subobjetivos (p. ej. crear un proyecto en Fotónica y abrirlo en Obsidian), conserva TODOS los pasos en `actions` con `depends_on` y `from_step` (p. ej. `s1: archive.create_research_line` -> `s2: archive.open_note` con `depends_on: ["s1"]`, `from_step: "s1"`).
+9. No arrastres proyectos de otro dominio (como metasuperficies en Archive) a una modificación científica del Laboratorio (como Fourier).
 
 Esquema JSON obligatorio:
 {
@@ -909,7 +912,7 @@ Esquema JSON obligatorio:
   "expected_artifacts": [],
   "expected_visual_state": {},
   "actions": [
-    {"action_id": "s1", "title": "...", "tool_name": "...", "args": {}, "depends_on": [], "success_criteria": "..."}
+    {"action_id": "s1", "title": "...", "tool_name": "...", "args": {}, "depends_on": [], "from_step": "", "success_criteria": "..."}
   ],
   "dependencies": [],
   "success_criteria": [],
@@ -917,6 +920,108 @@ Esquema JSON obligatorio:
   "ambiguities": []
 }
 """
+
+
+_CACHED_GENAI_CLIENT: Any = None
+_CACHED_GENAI_KEY: str = ""
+
+
+def _get_reusable_genai_client(api_key: str) -> Any:
+    global _CACHED_GENAI_CLIENT, _CACHED_GENAI_KEY
+    if _CACHED_GENAI_CLIENT is not None and _CACHED_GENAI_KEY == api_key:
+        return _CACHED_GENAI_CLIENT
+    from google import genai
+    _CACHED_GENAI_CLIENT = genai.Client(api_key=api_key)
+    _CACHED_GENAI_KEY = api_key
+    return _CACHED_GENAI_CLIENT
+
+
+_TRIVIAL_CONVERSATION_RE = re.compile(
+    r"^(?:hola|buenos\s+dias|buenas\s+tardes|buenas\s+noches|que\s+tal|como\s+estas|"
+    r"gracias|muchas\s+gracias|ok|okey|okay|vale|listo|perfecto|genial|excelente|entendido|"
+    r"claro|si|no|jaja+|hasta\s+luego|chao|adios)(?:\s+seraph|\s+bro|\s+amigo|\s+jefe)?$",
+    re.I,
+)
+
+_ACTION_OR_CONTEXT_SIGNAL_RE = re.compile(
+    r"\b(?:abre\w*|abrir|muestra\w*|muestr\w*|ense[nñ]\w*|busca\w*|crea\w*|registr\w*|"
+    r"guarda\w*|agrega\w*|a[nñ]ad\w*|vincul\w*|enlaz\w*|enfoca\w*|centra\w*|llevame|"
+    r"navega\w*|filtra\w*|minimiza\w*|maximiza\w*|restaura\w*|cierra\w*|organiza\w*|"
+    r"ejecuta\w*|corr\w*|simul\w*|grafic\w*|traza\w*|dibuja\w*|modela\w*|anim\w*|"
+    r"reduc\w*|disminu\w*|aument\w*|sub\w*|baj\w*|duplic\w*|triplic\w*|doble|mitad|"
+    r"multiplica\w*|divid\w*|cambia\w*|ajust\w*|modific\w*|pon(?:lo|la|le|me)?|"
+    r"progresiv\w*|gradual\w*|barrido|compara\w*|restablec\w*|reinici\w*|"
+    r"component\w*|espectral\w*|modos?|pulso\w*|ancho|sigma\d*|frecuenci\w*|amplitud\w*|"
+    r"cerebro|ophanim|obsidian|boveda|archive|linea\s+de\s+tiempo|cronologia|timeline|"
+    r"nebulosa|galaxia|estrella|spitzer|jwst|aladin|observatorio|ic\s*\d+|ngc\s*\d+|\bm\d{1,3}\b|"
+    r"ventana|bloc\s+de\s+notas|notepad|vscode|matlab|"
+    r"no\s+lo\s+veo|no\s+se\s+ve|no\s+aparece|todavia\s+no|pense\s+que\s+ya|"
+    r"donde\s+lo\s+ubicaste|continua|retoma|en\s+lo\s+que\s+ibas|ese\s+mismo|el\s+anterior|cualquiera)\b",
+    re.I,
+)
+
+
+def should_invoke_semantic_planner(
+    text: str,
+    state: ExecutiveOperationalState | None = None,
+    *,
+    fast_cmd: dict[str, Any] | None = None,
+    local_plan: SemanticExecutivePlan | None = None,
+) -> tuple[bool, str]:
+    """Decide selectivamente si activar el planificador semántico LLM (V3 · Secciones 2 y 11).
+
+    Evita añadir una llamada semántica obligatoria a saludos o preguntas conceptuales puras,
+    pero la activa siempre que exista intención operativa, modificación de artefacto activo,
+    referencia implícita, queja de resultado ausente o acción compuesta sin certeza local >= 0.85.
+    """
+    q = _fold_plain(text)
+    if not q or len(q) < 2:
+        return False, "empty"
+    if _TRIVIAL_CONVERSATION_RE.match(q):
+        return False, "trivial_greeting_or_ack"
+    if fast_cmd is not None and fast_cmd.get("action") in {
+        "hard_stop", "conference_mode", "silent_listening_mode", "chronos",
+        "pause_speech", "resume_speech", "repeat_step", "next_step", "prev_step",
+    }:
+        return False, "deterministic_control_fast_cmd"
+    if local_plan is not None and local_plan.confidence >= 0.85 and local_plan.actions:
+        return False, "high_confidence_local_plan"
+
+    # Negación explícita o pregunta puramente instructiva («¿cómo puedo abrir...?»)
+    if re.match(r"^(?:no|nunca|jamas)\s+(?:abras?|abrir|minimices?|cierres?|elimines?|borres?|crees?|ejecutes?)\b", q):
+        return False, "explicit_negation"
+    if re.match(r"^(?:como\s+(?:puedo|se\s+puede|hago\s+para)|que\s+es\s+(?:un|una|el|la)\s+|por\s+que\s+|cual\s+es\s+la\s+definicion\s+de)\b", q):
+        # A menos que pregunte por notas/proyectos/estado real de SERAPH
+        if not re.search(r"\b(?:nota|notas|proyecto|boveda|obsidian|ophanim|simulacion|laboratorio|archivo|ventana)\b", q):
+            return False, "pure_conceptual_question"
+
+    has_active_sim = bool(
+        state is not None and (state.canonical_lab_artifact or state.active_simulation or state.pending_simulation_spec)
+    )
+    has_active_ctx = bool(
+        state is not None and (
+            has_active_sim
+            or state.active_document
+            or state.active_project
+            or state.last_search_results
+            or state.active_window
+            or state.last_failed_action
+            or (state.active_goal and state.active_goal.pending_actions())
+        )
+    )
+
+    if _ACTION_OR_CONTEXT_SIGNAL_RE.search(q):
+        return True, "semantic_action_or_artifact_signal"
+
+    # Si hay contexto operativo activo y es una intervención breve/indirecta o con números (p. ej. "ponlo en 5", "ahora hasta 100", "hazlo más ancho")
+    if has_active_sim and (re.search(r"\b\d+(?:[.,]\d+)?\b", q) or len(q.split()) <= 10):
+        if not re.match(r"^(?:que|quien|cuando|donde|por\s+que|como)\b", q):
+            return True, "active_simulation_contextual_followup"
+
+    if has_active_ctx and len(q.split()) <= 8 and re.search(r"\b(?:ese|esa|eso|aqui|alla|ahi|tambien|ahora|mejor|otra\s+vez|de\s+nuevo)\b", q):
+        return True, "active_context_short_followup"
+
+    return False, "conversational_direct"
 
 
 def _extract_json_object(raw: str) -> dict[str, Any] | None:
@@ -939,27 +1044,26 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
         return None
 
 
-async def _call_gemini_structured_json(prompt: str, *, timeout_s: float = 4.5) -> str:
-    """Llama directamente a Gemini en modo JSON estructurado cuando GEMINI_API_KEY está disponible."""
+async def _call_gemini_structured_json(prompt: str, *, timeout_s: float = 5.0) -> str:
+    """Llama directamente a Gemini en modo JSON estructurado reutilizando cliente HTTP (V3 · Sec. 2 y 11)."""
     import asyncio
     try:
         from .. import config
         api_key = getattr(config, "GEMINI_API_KEY", "") or ""
         if not api_key:
             return ""
-        from google import genai
         from google.genai import types
         model_name = getattr(config, "GEMINI_FAST_MODEL", "") or getattr(config, "GEMINI_MODEL", "") or "gemini-2.5-flash"
 
         def _sync_call() -> str:
-            client = genai.Client(api_key=api_key)
+            client = _get_reusable_genai_client(api_key)
             resp = client.models.generate_content(
                 model=model_name,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    temperature=0.1,
-                    max_output_tokens=700,
+                    temperature=0.05,
+                    max_output_tokens=750,
                 ),
             )
             return str(getattr(resp, "text", "") or "").strip()
@@ -975,9 +1079,12 @@ async def plan_with_llm(
     providers: Any = None,
     *,
     available_tools: list[str] | None = None,
-    timeout_s: float = 4.5,
+    capability_manifest_block: str = "",
+    active_artifact_contract: dict[str, Any] | None = None,
+    target_domain: str = "",
+    timeout_s: float = 5.0,
 ) -> SemanticExecutivePlan | None:
-    """Planificador semántico estructurado vía LLM con validación estricta y fallback seguro."""
+    """Planificador semántico estructurado vía LLM con manifiesto de capacidades y contrato dinámico (V3 · Sec. 2-4)."""
     gen_fn = None
     if providers is not None:
         gen_fn = (
@@ -986,13 +1093,33 @@ async def plan_with_llm(
             or getattr(providers, "quick_complete", None)
         )
 
-    ctx_str = state.build_prompt_context() or "(Sin entidades activas en memoria operativa todavía)"
+    eff_domain = target_domain or state.resolve_domain_for_utterance(text)
+    ctx_str = state.build_prompt_context(target_domain=eff_domain) or "(Sin entidades activas en memoria operativa todavía)"
     tools_hint = ", ".join((available_tools or [])[:45])
+    contract_block = ""
+    if isinstance(active_artifact_contract, dict) and active_artifact_contract.get("parameters"):
+        p_lines = []
+        for it in active_artifact_contract["parameters"][:12]:
+            rng = f" rango=[{it['min']}..{it['max']}]" if it.get("min") is not None and it.get("max") is not None else ""
+            unit = f" unidad={it['unit']}" if it.get("unit") else ""
+            p_lines.append(f"  - {it['key']}: valor_actual={it.get('value')}{unit}{rng} ({it.get('label', it['key'])})")
+        contract_block = (
+            f"\n[Contrato de parámetros del artefacto activo «{active_artifact_contract.get('title') or active_artifact_contract.get('artifact_id')}»]:\n"
+            + "\n".join(p_lines)
+            + f"\n  Operaciones admitidas: {', '.join(active_artifact_contract.get('allowed_ops') or [])}\n"
+        )
+    manifest_section = (
+        f"[Manifiesto de capacidades contextuales]:\n{capability_manifest_block}\n\n"
+        if capability_manifest_block
+        else (f"[Herramientas autorizadas]: {tools_hint}\n\n" if tools_hint else "")
+    )
     prompt = (
         f"{_LLM_PLANNER_SCHEMA_PROMPT}\n\n"
-        f"[Estado operativo verificado]:\n{ctx_str}\n\n"
-        + (f"[Herramientas autorizadas]: {tools_hint}\n\n" if tools_hint else "")
-        + f"[Solicitud del usuario]: {normalize_stt_concepts(text)}\nJSON:"
+        f"[Dominio operativo inferido]: {eff_domain or 'general'}\n"
+        f"[Estado operativo verificado]:\n{ctx_str}\n"
+        f"{contract_block}\n"
+        f"{manifest_section}"
+        f"[Solicitud del usuario]: {normalize_stt_concepts(text)}\nJSON:"
     )
     raw_out = ""
     try:
@@ -1011,6 +1138,17 @@ async def plan_with_llm(
     if intent not in VALID_INTENTS:
         return None
 
+    # Filtrar contra herramientas autorizadas si se proporcionó lista cerrada de capacidades
+    allowed_set = set(available_tools or [])
+    raw_actions = [a for a in (parsed.get("actions") or []) if isinstance(a, dict) and a.get("tool_name")]
+    filtered_actions: list[dict[str, Any]] = []
+    for act in raw_actions:
+        tname = str(act.get("tool_name") or "").replace("__", ".")
+        act = {**act, "tool_name": tname}
+        if allowed_set and tname not in allowed_set:
+            continue
+        filtered_actions.append(act)
+
     plan = SemanticExecutivePlan(
         goal_id=f"goal-{uuid4().hex[:8]}",
         original_request=text.strip(),
@@ -1020,10 +1158,10 @@ async def plan_with_llm(
         constraints=[str(x) for x in (parsed.get("constraints") or [])],
         expected_artifacts=[str(x) for x in (parsed.get("expected_artifacts") or [])],
         expected_visual_state=dict(parsed.get("expected_visual_state") or {}),
-        actions=list(parsed.get("actions") or []),
+        actions=filtered_actions,
         dependencies=list(parsed.get("dependencies") or []),
         success_criteria=[str(x) for x in (parsed.get("success_criteria") or [])],
-        confidence=float(parsed.get("confidence") or 0.7),
+        confidence=float(parsed.get("confidence") or 0.78),
         ambiguities=[str(x) for x in (parsed.get("ambiguities") or [])],
         planner_source="llm_structured",
     )
@@ -1032,7 +1170,7 @@ async def plan_with_llm(
         "llm_semantic_plan",
         f"intent={plan.resolved_intent} actions={len(plan.actions)} valid={ok}",
         goal_id=plan.goal_id,
-        metadata={"errors": errs[:4]},
+        metadata={"errors": errs[:4], "domain": eff_domain},
     )
     if plan.resolved_intent == "conversation" and not plan.actions:
         return plan
@@ -1040,7 +1178,7 @@ async def plan_with_llm(
 
 
 class SemanticPlanner:
-    """Fachada unificada de planificación semántica general (síncrona y asíncrona)."""
+    """Fachada unificada de planificación semántica general (síncrona y asíncrona · V3 Sección 2)."""
 
     def plan_sync(
         self,
@@ -1056,14 +1194,37 @@ class SemanticPlanner:
         *,
         providers: Any = None,
         available_tools: list[str] | None = None,
+        capability_manifest_block: str = "",
+        active_artifact_contract: dict[str, Any] | None = None,
+        target_domain: str = "",
+        fast_cmd: dict[str, Any] | None = None,
+        allow_llm_fallback: bool = True,
+        force_llm: bool = False,
+        timeout_s: float = 5.0,
     ) -> SemanticExecutivePlan | None:
+        """Ejecuta resolución local inmediata y escala al planificador LLM cuando la certeza local < 0.85."""
         local = infer_semantic_plan_local(text, state)
-        if local is not None and local.confidence >= 0.85 and local.actions:
+        if not force_llm and local is not None and local.confidence >= 0.85 and local.actions:
             return local
-        if providers is not None:
-            llm_plan = await plan_with_llm(text, state, providers, available_tools=available_tools)
-            if llm_plan is not None and (llm_plan.actions or llm_plan.resolved_intent == "conversation"):
-                return llm_plan
+        if not allow_llm_fallback:
+            return local
+        invoke_llm, _reason = (True, "forced") if force_llm else should_invoke_semantic_planner(
+            text, state, fast_cmd=fast_cmd, local_plan=local
+        )
+        if not invoke_llm:
+            return local
+        llm_plan = await plan_with_llm(
+            text,
+            state,
+            providers,
+            available_tools=available_tools,
+            capability_manifest_block=capability_manifest_block,
+            active_artifact_contract=active_artifact_contract,
+            target_domain=target_domain,
+            timeout_s=timeout_s,
+        )
+        if llm_plan is not None and (llm_plan.actions or llm_plan.resolved_intent == "conversation" or llm_plan.ambiguities):
+            return llm_plan
         return local
 
 

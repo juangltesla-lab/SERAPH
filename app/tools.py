@@ -385,20 +385,27 @@ class ToolRegistry:
                     fams.add("system")
         return fams
 
-    def declarations_for_query(self, text: str, session: Any = None) -> list[dict[str, Any]] | None:
-        """Devuelve SOLO las declaraciones de familias relevantes (considerando sesión activa) para reducir tokens y evitar alucinaciones."""
-        fams = self.families_for_query(text, session=session)
-        if not fams:
-            return None
-        decls = []
-        for t in self._tools.values():
-            if t.available and t.family in fams:
-                decls.append({
-                    "name": t.name.replace(".", "__"),
-                    "description": t.description,
-                    "parameters": t.parameters,
-                })
-        return decls or None
+    def declarations_for_query(
+        self,
+        text: str,
+        session: Any = None,
+        *,
+        exec_state: Any = None,
+        semantic_intent: str = "",
+        expand_level: int = 0,
+    ) -> list[dict[str, Any]] | None:
+        """Devuelve SOLO las declaraciones contextualmente pertinentes enriquecidas con el manifiesto de capacidades (V3 · Sec. 3)."""
+        from .cognitive.capability_manifest import discover_contextual_capabilities
+        eff_exec = exec_state if exec_state is not None else (getattr(session, "executive", None) if session is not None else None)
+        discovered = discover_contextual_capabilities(
+            text,
+            tool_registry=self,
+            session=session,
+            exec_state=eff_exec,
+            semantic_intent=semantic_intent,
+            expand_level=expand_level,
+        )
+        return discovered.get("declarations") or None
 
     def gemini_declarations(self) -> list[dict[str, Any]]:
         """Devuelve todas las declaraciones compatibles con Gemini Function Calling."""
