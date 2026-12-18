@@ -52,12 +52,12 @@ def _make_test_session(*, ack_ok: bool = True, ack_detail: str = "ok") -> Sessio
     s._speech_lock = asyncio.Lock()
     s._user_mic_speaking = False
     s._pending_chronos_announcement = None
-    s._pending_voice_pcm = b""
-    s._pending_voice_meta = {}
-    s._pending_voice_task = None
-    s._inflight_voice_pcm = b""
-    s._inflight_voice_meta = {}
-    s._inflight_voice_ts = 0.0
+    from collections import deque
+    s._voice_batches = deque()
+    s._voice_worker = None
+    s._pending_question = ""
+    s._voice_source = "voice"
+    s._audio_emitted_in_turn = False
     s._bg_chunk_tasks = []
     s._active_utterance_id = ""
     s.microphone = None
@@ -132,6 +132,7 @@ class TestVoiceToolsSilence(unittest.TestCase):
             sess.transcript_buffer.append_segment("Carlos dime si ya llegó el café por favor", status="finalized")
             sess.respond = AsyncMock()
             await sess.control({"type": "finish_dictation"})
+            await sess._voice_worker
             sess.respond.assert_not_called()
             self.assertEqual(sess.conference.ignored_count, 2)
 
@@ -150,10 +151,12 @@ class TestVoiceToolsSilence(unittest.TestCase):
         asyncio.run(_run())
 
     def test_02_barge_in_and_four_way_action_separation(self) -> None:
-        # 1) Verificar conservación del barge-in automático en cliente (corta TTS vía stop_speech_only, nunca cancela tarea)
+        # El navegador mantiene el audio para que Silero pueda detectar incluso una interrupción suave.
         app_js = (ROOT / "app" / "static" / "app.js").read_text(encoding="utf-8")
-        self.assertIn("if (bargeInRunFrames >= 9)", app_js)
-        self.assertIn('sendSubsystemMsg({ type: "stop_speech_only" });', app_js)
+        mic = app_js.split("inputNode.port.onmessage =", 1)[1].split("stream.getAudioTracks()", 1)[0]
+        self.assertNotIn("bargeInRunFrames", mic)
+        self.assertIn("socket.send(data)", mic)
+        self.assertNotIn('type: "mic_flush"', app_js)
 
         # 2) Verificar separación estricta de las 4 acciones en parcial, final y dictado
         sess = _make_test_session()

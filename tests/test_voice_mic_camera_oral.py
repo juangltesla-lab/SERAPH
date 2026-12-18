@@ -238,7 +238,12 @@ class TestVoiceMicCameraOral(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temp, socket.socket() as port:
             port.bind(("127.0.0.1", 0))
             address = f"127.0.0.1:{port.getsockname()[1]}"
-            with patch.object(config, "DATA", Path(temp)):
+            from app.neural_archive import engine as archive
+            vault = Path(temp) / "vault"
+            vault.mkdir()
+            isolated = archive.NeuralArchiveEngine(vault, state_dir=Path(temp) / "index")
+            self.addCleanup(isolated.stop_watcher)
+            with patch.object(config, "DATA", Path(temp)), patch.object(archive, "_ENGINE_SINGLETON", isolated):
                 server = uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error", timeout_graceful_shutdown=2))
                 srv_task = asyncio.create_task(server.serve(sockets=[port]))
                 try:
@@ -279,7 +284,7 @@ class TestVoiceMicCameraOral(unittest.IsolatedAsyncioTestCase):
                     server.should_exit = True
                     await srv_task
 
-    async def test_07_pause_coalescing_preserves_first_half_and_cancels_overlap(self):
+    async def test_07_pause_preserves_both_clauses_and_barge_in_stops_only_speech(self):
         from app.session import Session
 
         class _DummyWS:
@@ -310,42 +315,39 @@ class TestVoiceMicCameraOral(unittest.IsolatedAsyncioTestCase):
 
         ws = _DummyWS()
         sess = Session(ws, None, None)
-        dispatched_pcms = []
+        from unittest.mock import AsyncMock
+        from types import SimpleNamespace
 
-        async def fake_respond(*, text="", pcm=b"", speak=True):
-            dispatched_pcms.append(pcm)
-            await asyncio.sleep(5.0)  # simula transcripción/LLM en curso antes de hablar audio
+        started = asyncio.Event()
+        release = asyncio.Event()
 
-        sess.respond = fake_respond  # type: ignore[assignment]
-        part1 = b"\x01\x00" * 16000  # 1 s
-        part2 = b"\x02\x00" * 16000  # 1 s
-        sess.microphone = _FakeMic([
-            ("start", b""),
-            ("end", part1),
-            ("start", b""),  # el usuario sigue hablando tras pausa mientras SERAPH aún no ha emitido audio
-            ("end", part2),
-        ])
-        await sess.audio(b"\x00" * 1024)
-        await sess.audio(b"\x00" * 1024)
-        # Esperar 0.55 s para que part1 ya esté en vuelo (aún sin audio emitido)
-        await asyncio.sleep(0.55)
-        self.assertEqual(len(dispatched_pcms), 1)
-        # Ahora el usuario continúa su idea antes de que SERAPH hable -> debe cancelar job previo y unir part1 + part2
-        await sess.audio(b"\x00" * 1024)
-        await sess.audio(b"\x00" * 1024)
-        await asyncio.sleep(0.55)
-        self.assertEqual(len(dispatched_pcms), 2)
-        self.assertGreater(len(dispatched_pcms[-1]), len(part1) + len(part2), "El turno unido debe conservar part1 + silencio + part2")
+        async def transcribe(pcm, **kwargs):
+            if pcm == b"primero":
+                started.set()
+                await release.wait()
+                return "Calcula la fuerza."
+            return "Y también la aceleración."
 
-        # Ahora simular que SERAPH SÍ empezó a hablar audio (_audio_emitted_in_turn=True) -> un nuevo start DEBE cancelar y NO mezclar part1+part2
-        sess._audio_emitted_in_turn = True
-        part3 = b"\x03\x00" * 8000
-        sess.microphone = _FakeMic([("start", b""), ("end", part3)])
-        await sess.audio(b"\x00" * 1024)
-        self.assertIsNone(sess.job, "Barge-in mientras SERAPH habla debe cancelar el job anterior inmediatamente")
-        await sess.audio(b"\x00" * 1024)
-        await asyncio.sleep(0.55)
-        self.assertEqual(dispatched_pcms[-1], part3, "Tras interrumpir habla activa, no debe concatenar audio del turno anterior")
+        sess.providers = SimpleNamespace(transcribe=transcribe)
+        sess._reconcile_voice = AsyncMock(side_effect=lambda a, b: a + " " + b)
+        sess.respond = AsyncMock()
+        sess.microphone = _FakeMic([("start", b""), ("end", b"primero"),
+                                    ("start", b""), ("end", b"segundo"), ("start", b"")])
+        for _ in range(2):
+            await sess.audio(bytes(1024))
+        await asyncio.wait_for(started.wait(), 2)
+        for _ in range(2):
+            await sess.audio(bytes(1024))
+        release.set()
+        await asyncio.wait_for(sess._voice_worker, 2)
+        await sess.job
+        sess.respond.assert_awaited_once()
+        self.assertEqual(sess.respond.await_args.kwargs["text"], "Calcula la fuerza. Y también la aceleración.")
+        sess._client_speaking = True
+        running = sess.job = asyncio.create_task(asyncio.sleep(3))
+        await sess.audio(bytes(1024))
+        self.assertFalse(running.cancelled())
+        self.assertTrue(any(m.get("action") == "speech_hold" and m.get("active") for m in ws.sent))
         await sess.close()
 
 

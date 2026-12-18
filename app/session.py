@@ -88,7 +88,8 @@ from .cognitive.validation import audit_llm_response
 from .cognitive.verbal import validate_speech_text
 from .cognitive.visual_state import select_micro_expression
 from .config import Fault
-from .providers import stt_turn, stt_topic, scientific_vocabulary, coherent_dictation
+from . import config
+from .providers import stt_turn, stt_topic, stt_evidence, scientific_vocabulary, coherent_dictation
 from .cognitive.fast_router import request_steps
 from .cognitive.conference_mode import split_voice_restore
 from .telemetry import record, record_turn_pipeline, set_runtime_state, timing
@@ -705,6 +706,11 @@ class Session:
                         )
                     )
                     rev_verified = art_src.get("version") or art_src.get("revision") or ev.get("expected_revision") or ev.get("revision")
+                    if action in {"sci3d_load", "math_studio_open"}:
+                        self.active_simulation = None
+                        self.active_scientific_topic = art_src.get("title") or ""
+                    elif action == "simulation_loaded" and art_src:
+                        self.active_simulation = art_src
                     self._ensure_executive().sync_canonical_lab_artifact(
                         art_src,
                         renderer=(
@@ -732,6 +738,7 @@ class Session:
             self.job = None
 
     async def reset(self):
+        self._quantity_choice = None
         await self.cancel_job()
         self.generation += 1
         self.turn = uuid4().hex[:12]
@@ -3242,7 +3249,7 @@ class Session:
             # Un deíctico recupera el tema reciente, nunca la última plantilla arbitraria.
             if re.fullmatch(r"(?:no[, ]+|pero |s[ií][, ]+|por favor )*(?:mu[eé]strame(?:lo|la)?|la representaci[oó]n|que se vea|hazlo|eso|en el laboratorio|la simulaci[oó]n)(?: (?:en el laboratorio|en 3d|con manim|ya|por favor|porfa))*[.?! ]*", text, re.I):
                 prior = self._last_lab_prompt or self.active_scientific_topic
-                if prior:
+                if prior and (self._ensure_executive()._recent_domain == "lab" or "laboratorio" in text.lower()):
                     text = prior + ". " + text
             fast_cmd = fast_command_router.route(
                 text,
@@ -3284,9 +3291,19 @@ class Session:
             turn_marks["tool_discovery_ms"] = (time.perf_counter() - t_cap0) * 1000.0
             record(self.turn, "tool_discovery", turn_marks["tool_discovery_ms"], "ok", ",".join(cap_discovery["families"][:6]))
 
+            from .cognitive.grounded_requests import mentions_document
+            if not mode_command and mentions_document(text, exec_state):
+                from .neural_archive.engine import get_neural_archive_engine
+                def catalog():
+                    return get_neural_archive_engine(start_watcher=False).indexer.title_catalog()
+                try:
+                    exec_state.title_catalog = await asyncio.to_thread(catalog)
+                except Exception as exc:
+                    exec_state.title_catalog = []
+                    record(self.turn, "title_catalog", 0, "warn", type(exc).__name__)
             local_sem_plan = None if mode_command else semantic_planner.plan_sync(text, exec_state)
             local_confidence = float(local_sem_plan.confidence) if local_sem_plan is not None else 0.0
-            exec_goal = None if mode_command else plan_executive_goal(text, exec_state, request_id=self.turn)
+            exec_goal = None if mode_command else plan_executive_goal(text, exec_state, request_id=self.turn, local_plan=local_sem_plan)
             if exec_goal is not None and local_confidence < 0.85:
                 # Coincidencia determinista directa de plan_executive_goal (p. ej. búsqueda/apertura exacta)
                 local_confidence = max(local_confidence, 0.90)
@@ -3298,7 +3315,7 @@ class Session:
             cap_expand_level = 0
             sem_plan_async = None
 
-            if exec_goal is None and not mode_command and not self.privacy_local_only:
+            if exec_goal is None and not mode_command:
                 invoke_sem, invoke_reason = should_invoke_semantic_planner(
                     text,
                     exec_state,
@@ -3328,6 +3345,7 @@ class Session:
                         target_domain=target_domain,
                         fast_cmd=fast_cmd,
                         allow_llm_fallback=True,
+                        local_only=self.privacy_local_only or not cognitive_router.should_use_gemini(profile=self.profile)[0],
                     )
                     turn_marks["semantic_planning_ms"] = (time.perf_counter() - t_plan0) * 1000.0
                     semantic_fallback_used = True
@@ -3394,10 +3412,21 @@ class Session:
                     await self.send("executive_goal", goal=exec_out["goal"], evidences=exec_out["evidences"], status=exec_out["status"], planner_trace=planner_trace)
                     reply_txt = str(exec_out.get("reply") or "").strip()
                     await self.send("subtitle", text=reply_txt)
+                    check = exec_out.get("derivative_check")
+                    if check:
+                        validation = ValidationReport(
+                            status="verified" if check["passed"] else "unverified", verified=check["passed"],
+                            method=f"Derivadas de SymPy contrastadas con diferencias centrales en {check['samples']} puntos",
+                            limitations=["Solo cubre las dos derivadas en los puntos comprobados."],
+                        ).to_dict()
+                        await self.send("answer", source=reply_txt, display_text=reply_txt,
+                                        speech_text=exec_out.get("spoken_reply") or reply_txt,
+                                        open_pedagogy=False, validation=validation, equations=[], definitions=[])
                     if speak and reply_txt and not self._audio_output_muted:
                         # Comunicación oral limpia (Sección 14): conservar rutas/.md/IDs en subtítulo/tarjeta, limpiarlos para voz
-                        from .cognitive.oral_formatter import format_for_speech
-                        spoken_exec = format_for_speech(reply_txt, user_text=text)
+                        from .cognitive.oral_formatter import format_for_speech, user_requested_technical_reading
+                        oral = reply_txt if user_requested_technical_reading(text) else exec_out.get("spoken_reply") or reply_txt
+                        spoken_exec = format_for_speech(oral, user_text=text)
                         clean_reply, _ = validate_speech_text(spoken_exec)
                         t_tts0 = time.perf_counter()
                         await self._speak_serialized(clean_reply or spoken_exec, lang=self.active_language)
@@ -4453,8 +4482,40 @@ class Session:
                     else:
                         raise Fault("No se recibió contenido del motor cognitivo para esta consulta.")
 
+                # A partial tool call must not silently omit the other requested overlays.
+                if (any(t.startswith("calculus.") for t in executed_tools_in_turn)
+                        and not _NON_1D_CALCULUS_REQUEST_RE.search(text)
+                        and re.search(r"\binflexi[oó]n\b", text, re.I) and re.search(r"\btangente\b", text, re.I)
+                        and not re.search(r"\b(?:oculta|quita|desactiva|sin animar|no muestres)\b", text, re.I)
+                        and (getattr(self, "calculus_payload", None) or {}).get("mode") == "single_variable_2d"):
+                    from copy import deepcopy
+                    from .cognitive.calculus_engine import analyze_and_build_workbench
+                    st = deepcopy(self.calculus_state)
+                    animate = bool(re.search(r"\b(?:anim\w*|deslizador|varios puntos|desplaza\w*)\b", text, re.I))
+                    if not (st.show_tangent and st.show_inflection and st.show_critical) or (animate and not (st.animation or {}).get("active")):
+                        st.show_tangent = st.show_inflection = st.show_critical = True
+                        if animate and not (st.animation or {}).get("active"):
+                            st.animation = {"active": True, "param": "x0", "from": st.xmin, "to": st.xmax,
+                                            "speed": 0.8, "direction": "pingpong"}
+                        st.rev += 1
+                        payload = await asyncio.to_thread(analyze_and_build_workbench, st)
+                        self.calculus_state, self.calculus_payload = st, payload
+                        await self._dispatch_ui_events([dict(action="calculus_update", payload=payload, open_lab=True)])
+
                 # Consolidar tarjeta científica estructurada SIPE si se ejecutaron herramientas científicas
                 sipe_card_merged = self._merge_sipe_structured_card(executed_tool_records, full_raw_text) if executed_tool_records else None
+                for result in reversed(executed_tool_records):
+                    if not str(result.get("tool", "")).startswith("calculus.") or not result.get("ok"):
+                        continue
+                    check = (getattr(self, "calculus_payload", None) or result.get("data") or {}).get("derivative_check")
+                    if check and check.get("passed") and not meta.get("validation"):
+                        meta["validation"] = ValidationReport(
+                            status="verified", verified=True,
+                            method=f"Derivadas de SymPy contrastadas con diferencias centrales en {check['samples']} puntos",
+                            limitations=["Solo cubre las dos derivadas del visor en los puntos comprobados."],
+                        ).to_dict()
+                    if check:
+                        break
                 if sipe_card_merged is not None:
                     meta["structured_card"] = sipe_card_merged
                     meta["card_type"] = "cientifica_estructurada"
@@ -5369,11 +5430,17 @@ class Session:
         self.transcript_buffer = CumulativeTranscriptBuffer()
         self._pending_question = ""
         self._question_at_start = ""
+        self._quantity_choice = None
 
     async def _recognize_piece(self, pcm, meta, buffer, *, partial=False):
         uid = buffer.utterance_id
         token = stt_turn.set(uid)
-        topic_token = stt_topic.set(scientific_vocabulary(buffer.full_text() or self._pending_question))
+        state = getattr(self, "executive", None)
+        hints = [str(item.get("title", "")) for item in
+                 (getattr(state, "active_project", None), getattr(state, "canonical_lab_artifact", None))
+                 if isinstance(item, dict)]
+        topic_token = stt_topic.set(scientific_vocabulary(buffer.full_text() or self._pending_question or " ".join(hints)))
+        evidence_token = stt_evidence.set(None)
         try:
             with timing(uid, "transcripcion"):
                 text = await self.providers.transcribe(pcm, privacy_local_only=self.privacy_local_only)
@@ -5385,7 +5452,9 @@ class Session:
                 )
                 if partial and segment and buffer is self.transcript_buffer and not self.conference.is_gated:
                     await self.send("transcript_partial", segment=segment.to_dict(), full_text=buffer.full_text())
+            return stt_evidence.get()
         finally:
+            stt_evidence.reset(evidence_token)
             stt_topic.reset(topic_token)
             stt_turn.reset(token)
 
@@ -5417,13 +5486,20 @@ class Session:
         )
         if re.search(r"\b(?:olvida (?:eso|ese|lo anterior)|cambiemos de tema|descarta lo anterior|nuevo ejercicio)\b", current, re.I):
             return current
+        if re.search(r"^(?:bueno[, ]+|ok(?:ay)?[, ]+|y )*(?:ahora|mejor|en fin)[, ]+(?:quiero (?:estudiar|visualizar)|abre |genera |crea )", current, re.I):
+            return current
         if re.match(r"^(?:y |e )?(?:tambi[eé]n|adem[aá]s|inciso |agrega|a[nñ]ade)\b", current, re.I):
             return previous + "\n" + current
-        relation = "REEMPLAZA" if re.search(
-            r"\b(?:olvida (?:lo anterior|eso)|otro ejercicio|cambiemos de tema)\b", current, re.I
-        ) else "AMPLIA"
+        from .cognitive.speech_hypotheses import sentence_relation
+        local_relation = sentence_relation(previous, current)
+        if local_relation == "REEMPLAZA":
+            return current
+        if local_relation == "AMPLIA":
+            return previous + "\n" + current
+        relation = local_relation or "AMPLIA"
+        failed = False
         try:
-            async with asyncio.timeout(3.0):
+            async with asyncio.timeout(1.35):
                 pieces = []
                 async for chunk in cognitive_router.stream_response(
                     providers=self.providers, question=prompt, history=[], context="",
@@ -5441,8 +5517,10 @@ class Session:
                     # No perder un ejercicio por una coletilla o una cifra breve.
                     relation = "CORRIGE" if re.search(r"\b(?:corrijo|quise decir|eran?|son)\b", current, re.I) else "AMPLIA"
         except Exception as exc:
-            record(self.turn, "voice_relation", 0, "error", type(exc).__name__)
-        record(self.turn, "voice_relation", 0, "ok", relation)
+            failed = True
+            record(self.turn, "voice_relation", 0, "fallback", type(exc).__name__ + ":" + relation)
+        if not failed:
+            record(self.turn, "voice_relation", 0, "ok", relation)
         if relation == "REEMPLAZA":
             return current
         separator = "\nCorrección del usuario (prevalece sobre el dato anterior): " if relation == "CORRIGE" else "\n"
@@ -5472,7 +5550,17 @@ class Session:
             results = await asyncio.gather(*tasks, return_exceptions=True)
             uid = buffer.utterance_id
             raw_text = buffer.confirm_and_drain()["text"].strip()
+            evidence = [r for r in results if isinstance(r, dict) and "candidates" in r]
+            self._last_voice_evidence = evidence
             text = coherent_dictation(raw_text)
+            conflicts = []
+            if evidence and not self.conference.is_gated and text and not any(isinstance(r, BaseException) for r in results):
+                from .cognitive.speech_hypotheses import contextual_revision, conflicting_values
+                conflicts = [pair for e in evidence for pair in conflicting_values(e["candidates"])]
+                if not conflicts and any(e.get("uncertain") or e.get("disagreement") for e in evidence):
+                    text = await contextual_revision(text, evidence, self._ensure_executive()._recent_domain,
+                        use_cloud=not self.privacy_local_only and config.STT.kind in {"gemini", "auto"}
+                        and cognitive_router.should_use_gemini(profile=self.profile)[0])
             if text != raw_text:
                 record(uid, "stt_coherence", 0, "ok", "scientific_homophone")
             self._voice_batches.popleft()
@@ -5519,9 +5607,33 @@ class Session:
             if await self._apply_contextual_action(ctx):
                 continue
             text = ctx["effective_text"] or text
+            choice = getattr(self, "_quantity_choice", None)
+            self._quantity_choice = None
+            if choice and not conflicts and not self.conference.is_gated and time.monotonic() < choice[2]:
+                from .cognitive.speech_hypotheses import resolve_value_reply
+                resolved = resolve_value_reply(choice[0], choice[1], text)
+                if resolved:
+                    text, pending, at_start = resolved, "", ""
             uncertainty = detect_equation_uncertainty(text)
-            await self.send("transcript", text=text, uncertainty=uncertainty, original=raw_text if raw_text != text else None)
+            original = evidence[0]["original"] if len(evidence) == len(results) == 1 else raw_text
+            await self.send("transcript", text=text, uncertainty=uncertainty, original=original if original != text else None)
             command = ctx.get("conference_command")
+            if conflicts and not command:
+                await self._stop_speech_only()
+                a, b = conflicts[0]
+                if len(conflicts) == 1:
+                    request = (pending + "\n" + text).strip()
+                    self._quantity_choice = (request, conflicts[0], time.monotonic()+45)
+                    msg = f"Escuché dos valores posibles, {a} y {b}. ¿Cuál utilizo?"
+                else:
+                    msg = "Hay varias cifras distintas en el dictado. ¿Puedes repetir los valores con sus unidades?"
+                pending = self._pending_question = self._interrupted_question = ""
+                await self.send("subtitle", text=msg)
+                await self.emit_system_notice(msg, level="warn", code="stt_value_conflict")
+                if ctx["allow_speech"] and not self._voice_batches:
+                    await self._speak_serialized(msg)
+                await self.emit_state("escuchando" if self.microphone else "listo")
+                continue
             if command and command.get("enabled"):
                 pending = ""
                 # Aplicar el silencio antes de evaluar otra frase en cola, sin cancelar cálculos en curso.
