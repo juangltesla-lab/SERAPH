@@ -53,6 +53,7 @@ export interface Ophanim3DCallbacks {
 
 interface ActivePulse {
   from: THREE.Vector3;
+  ambient?: boolean;
   via: THREE.Vector3;
   to: THREE.Vector3;
   color: THREE.Color;
@@ -94,7 +95,7 @@ void main() {
   // Coordenada radial frontal del globo ocular
   vec3 le = normalize(vLocal);
   float radAng = acos(clamp(le.z, -1.0, 1.0));
-  float q = radAng / 0.96;
+  float q = radAng / 1.14;
   float pupilEdge = mix(0.27, 0.34, 0.5 + 0.5 * sin(uTime * 1.1)) - uPulse * 0.04;
 
   vec3 sclera = mix(vec3(0.06, 0.08, 0.16), vec3(0.16, 0.12, 0.28), rim);
@@ -105,13 +106,15 @@ void main() {
 
   if (q < 0.96) {
     float ang = atan(le.y, le.x);
-    float fibers = 0.5 + 0.5 * sin(ang * 32.0 + q * 9.0 + uTime * 0.45) * cos(ang * 15.0 - q * 5.0);
-    vec3 irisInner = mix(vec3(0.12, 0.55, 0.92), accent * 1.25, 0.5 + 0.35 * fibers);
-    vec3 irisOuter = mix(vec3(0.32, 0.16, 0.68), vec3(0.91, 0.84, 1.0), 0.32 * fibers);
+    float rays = sin(ang*89.0+4.0*sin(ang*17.0)+q*7.0);
+    float fibers = clamp(0.50 + 0.22*rays + 0.17*cos(ang*56.0-q*10.0) + 0.11*sin(ang*127.0+q*13.0),0.0,1.0);
+    vec3 irisInner = mix(vec3(0.08,0.36,0.88),vec3(0.68,1.0,1.0),fibers);
+    vec3 irisOuter = mix(vec3(0.18,0.05,0.49),vec3(0.84,0.54,1.0),fibers);
+    irisInner += uPulse * vec3(0.36,0.35,0.50);
     vec3 irisCol = mix(irisInner, irisOuter, smoothstep(0.32, 0.92, q));
 
     // Anillo dorado sutil de telemetría interna del Ophanim
-    float goldRing = exp(-120.0 * pow(q - 0.68, 2.0));
+    float goldRing = exp(-3500.0 * (q-0.76)*(q-0.76));
     irisCol += vec3(0.98, 0.78, 0.28) * goldRing * (0.45 + uPulse * 0.55);
 
     float irisMask = 1.0 - smoothstep(0.84, 0.96, q);
@@ -119,11 +122,11 @@ void main() {
 
     // Pupila profunda
     float pupilMask = 1.0 - smoothstep(pupilEdge - 0.03, pupilEdge + 0.025, q);
-    vec3 pupilCol = vec3(0.015, 0.02, 0.045) + accent * (0.08 + uPulse * 0.22);
+    vec3 pupilCol = vec3(0.012,0.009,0.048);
     color = mix(color, pupilCol, pupilMask);
 
     // Halo fino alrededor de la pupila
-    float pupRim = exp(-170.0 * pow(q - (pupilEdge + 0.03), 2.0));
+    float pupRim = exp(-1500.0 * (q-pupilEdge-0.02)*(q-pupilEdge-0.02));
     color += vec3(0.91, 0.84, 1.0) * pupRim * (0.5 + uPulse * 0.6);
   }
 
@@ -150,12 +153,73 @@ export class Ophanim3DScene {
   private resizeObserver: ResizeObserver | null = null;
   private rafId: number | null = null;
   private running = false;
+  private onFocusFrame: (() => void) | null = null;
+  private lastRenderMs = 0;
   private dirtyFrame = true;
   private lastFrameMs = 0;
   private fpsAccum = 0;
   private fpsFrames = 0;
   private currentFps = 60;
   private elapsed = 0;
+  private labelDirty = true;
+  private slowFrames = 0;
+  private economy = false;
+  private lastBeat = -1;
+  private wave!: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
+  private rays: THREE.QuadraticBezierCurve3[] = [];
+  private paths = new Map<string, THREE.QuadraticBezierCurve3>();
+  private lastCamera?: {pos: THREE.Vector3; target: THREE.Vector3};
+  private pulseDummy = new THREE.Object3D();
+  private beatSeconds = 2.5;
+  setBeatSeconds(seconds: number): void {
+    if (Number.isFinite(seconds)) this.beatSeconds = Math.max(1.5, Math.min(6, seconds));
+  }
+
+  private overviewDistance(): number {
+    return Math.min(148, Math.max(70, 67 / this.camera.aspect));
+  }
+
+  private edgePath(s: THREE.Vector3, t: THREE.Vector3): THREE.QuadraticBezierCurve3 {
+    const mid = s.clone().lerp(t, 0.5);
+    const length = s.distanceTo(t);
+    if (this.mode === "ophanim" && length > 13) {
+      const dir = mid.clone();
+      dir.z = 0;
+      if (dir.lengthSq() < 7) dir.set(-s.y, s.x, 0);
+      dir.setLength(Math.max(26,dir.length()+7));
+      mid.copy(dir);
+      mid.z = Math.min(s.z, t.z)-5;
+    } else {
+      mid.addScaledVector(new THREE.Vector3(t.y-s.y,s.x-t.x,0).normalize(), Math.min(3,length*0.16));
+    }
+    return new THREE.QuadraticBezierCurve3(s, mid, t);
+  }
+
+  backToOverview(): void {
+    const prev = this.lastCamera;
+    this.lastCamera = undefined;
+    this.selectedId = null;
+    this.rebuildHighlightEdges();
+    if (prev) this.startCameraTween(prev.pos, prev.target);
+    else this.resetCamera();
+    this.callbacks.onSelectNode(null);
+  }
+
+  async captureClip(): Promise<ArrayBuffer> {
+    const stream = this.renderer.domElement.captureStream(30);
+    try {
+      const chunks: Blob[] = [];
+      const recorder = new MediaRecorder(stream, {mimeType: "video/webm", videoBitsPerSecond: 4000000});
+      await new Promise<void>((resolve,reject) => {
+        recorder.ondataavailable = e => chunks.push(e.data);
+        recorder.onstop = () => resolve();
+        recorder.onerror = () => reject(new Error("Grabación interrumpida"));
+        recorder.start(1000);
+        window.setTimeout(() => { if (recorder.state !== "inactive") recorder.stop(); }, 15000);
+      });
+      return await new Blob(chunks,{type:"video/webm"}).arrayBuffer();
+    } finally { stream.getTracks().forEach(track=>track.stop()); }
+  }
 
   // Grupos estructurales de la escena
   private eyeGroup = new THREE.Group();
@@ -246,7 +310,7 @@ export class Ophanim3DScene {
     const h = Math.max(240, rect.height || 560);
 
     this.camera = new THREE.PerspectiveCamera(50, w / h, 0.2, 420);
-    this.camera.position.set(0, 16, 58);
+    this.camera.position.set(0, 1, this.overviewDistance());
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -254,7 +318,7 @@ export class Ophanim3DScene {
       powerPreference: "high-performance",
     });
     this.renderer.setSize(w, h, false);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.15));
     this.renderer.domElement.className = "seraph-webgl-canvas";
     this.host.appendChild(this.renderer.domElement);
 
@@ -271,6 +335,7 @@ export class Ophanim3DScene {
     this.controls.zoomSpeed = 0.92;
     this.controls.addEventListener("change", () => {
       this.dirtyFrame = true;
+      this.labelDirty = true;
     });
 
     // Iluminación espacial sobria y cinematográfica
@@ -350,13 +415,24 @@ export class Ophanim3DScene {
     const irisHalo = new THREE.Mesh(irisHaloGeo, irisHaloMat);
     irisHalo.rotation.x = Math.PI * 0.36;
     this.eyeGroup.add(irisHalo);
+    this.wave = new THREE.Mesh(new THREE.RingGeometry(1, 1.022, 112),
+      new THREE.MeshBasicMaterial({color: 0xc2a5ff, transparent: true, opacity: 0, depthWrite:false, blending:THREE.AdditiveBlending}));
+    this.eyeGroup.add(this.wave);
+    // Halo suave calculado en el fragmento, sin una cadena de postprocesado.
+    const glow = new THREE.Mesh(new THREE.PlaneGeometry(13,13),new THREE.ShaderMaterial({
+      transparent:true, depthWrite:false, blending:THREE.AdditiveBlending,
+      vertexShader: "varying vec2 v; void main(){v=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}",
+      fragmentShader: "varying vec2 v; void main(){float r=length(v-.5);gl_FragColor=vec4(.43,.2,1.,.62*(1.-smoothstep(.19,.5,r)));}"
+    }));
+    glow.position.z=-0.15;
+    this.eyeGroup.add(glow);
   }
 
   private buildOphanimRings(): void {
     const configs = [
-      { r: 11.0, tube: 0.085, color: NEXUS_PALETTE.primaryEnergy, rx: 0.42, ry: 0.25, rz: 0.15, eyes: 12 },
-      { r: 14.4, tube: 0.075, color: NEXUS_PALETTE.secondaryFilaments, rx: -0.58, ry: 0.65, rz: -0.22, eyes: 16 },
-      { r: 17.8, tube: 0.06, color: NEXUS_PALETTE.research, rx: 0.92, ry: -0.35, rz: 0.48, eyes: 18 },
+      { r: 10.1, tube: 0.12, color: "#bf92ff", rx: 0.31, ry: 0.25, rz: 0.15, eyes: 12 },
+      { r: 13.0, tube: 0.095, color: "#79cafa", rx: -0.64, ry: 0.69, rz: -0.22, eyes: 16 },
+      { r: 14.5, tube: 0.092, color: "#ffd385", rx: 0.79, ry: -0.49, rz: 0.48, eyes: 18 },
     ];
 
     const miniEyeGeo = new THREE.SphereGeometry(0.19, 10, 8);
@@ -375,10 +451,21 @@ export class Ophanim3DScene {
       const torusMat = new THREE.MeshBasicMaterial({
         color: new THREE.Color(cfg.color),
         transparent: true,
-        opacity: 0.34,
+        opacity: 0.72, depthWrite: false,
         blending: THREE.AdditiveBlending,
       });
       holder.add(new THREE.Mesh(torusGeo, torusMat));
+      const segments: number[] = [];
+      for (let i=0; i<192; ++i) {
+        if (i%32>=24) continue;
+        for (const j of [i,i+1]) {
+          const a=j*Math.PI/96, r=cfg.r-0.48;
+          segments.push(r*Math.cos(a),r*Math.sin(a),0.22*Math.sin(6*a));
+        }
+      }
+      const band = new THREE.BufferGeometry();
+      band.setAttribute("position",new THREE.Float32BufferAttribute(segments,3));
+      holder.add(new THREE.LineSegments(band,new THREE.LineBasicMaterial({color:cfg.color, transparent:true, opacity:0.58})));
 
       // Segundo aro fino discontinuo de telemetría orbital
       const ticks: number[] = [];
@@ -486,7 +573,8 @@ export class Ophanim3DScene {
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
-    this.pulseMesh = new THREE.InstancedMesh(geo, mat, 48);
+    this.pulseMesh = new THREE.InstancedMesh(geo, mat, 48 * 4);
+    this.pulseMesh.frustumCulled = false;
     this.pulseMesh.count = 0;
     this.pulseGroup.add(this.pulseMesh);
   }
@@ -496,6 +584,7 @@ export class Ophanim3DScene {
     dom.addEventListener("pointerdown", (e) => {
       this.pointerDownPos = { x: e.clientX, y: e.clientY };
       this.camTween.active = false;
+      this.onFocusFrame = null;
     });
 
     dom.addEventListener("pointermove", (e) => {
@@ -526,8 +615,11 @@ export class Ophanim3DScene {
         this.dirtyFrame = true;
         return;
       }
-      this.selectedId = hit;
-      this.rebuildHighlightEdges();
+      if (hit && this.mode === "ophanim") this.focusNode(hit);
+      else {
+        this.selectedId = hit;
+        this.rebuildHighlightEdges();
+      }
       this.callbacks.onSelectNode(hit);
       this.dirtyFrame = true;
     });
@@ -616,7 +708,8 @@ export class Ophanim3DScene {
     if (this.quality === quality) return;
     this.quality = quality;
     const dpr = window.devicePixelRatio || 1;
-    this.renderer.setPixelRatio(Math.min(dpr, quality === "cinematic" ? 2 : quality === "balanced" ? 1.5 : 1));
+    this.economy = false;
+    this.renderer.setPixelRatio(Math.min(dpr, quality === "cinematic" ? 1.7 : quality === "balanced" ? 1.15 : 0.9));
     this.buildAmbientDust();
     this.rebuildSceneGeometry(false);
     this.dirtyFrame = true;
@@ -633,6 +726,7 @@ export class Ophanim3DScene {
       for (const el of this.labelPool) el.style.display = "none";
     }
     this.dirtyFrame = true;
+    this.labelDirty = true;
   }
 
   setDomainFilter(domain: string): void {
@@ -670,6 +764,7 @@ export class Ophanim3DScene {
     }
     this.updateNodeColors();
     this.dirtyFrame = true;
+    this.labelDirty = true;
   }
 
   toggleNeighborsIsolation(): boolean {
@@ -684,10 +779,12 @@ export class Ophanim3DScene {
     competencies?: CompetencyTreeData | null;
     timeline?: TimelineItem[];
   }): void {
+    const sameGraph = this.graphData === payload.graph;
     if (payload.graph !== undefined) this.graphData = payload.graph;
     if (payload.research !== undefined) this.researchData = payload.research;
     if (payload.competencies !== undefined) this.competencyData = payload.competencies;
     if (payload.timeline !== undefined) this.timelineData = payload.timeline;
+    if (sameGraph && this.graphData && ["ophanim", "knowledge-universe", "neural-brain"].includes(this.mode)) return;
     this.rebuildSceneGeometry(false);
   }
 
@@ -722,6 +819,9 @@ export class Ophanim3DScene {
       }
     }
 
+    if (delta.removedIds?.length) {
+      this.graphData.edges = this.graphData.edges.filter(e=>byId.has(e.source) && byId.has(e.target));
+    }
     if (delta.addedEdges?.length) {
       for (const ed of delta.addedEdges) {
         if (!ed?.source || !ed?.target) continue;
@@ -767,26 +867,18 @@ export class Ophanim3DScene {
       session: NEXUS_PALETTE.academic,
     };
     const col = new THREE.Color(colorMap[kind] || NEXUS_PALETTE.primaryEnergy);
-    this.eyeUniforms.uPulse.value = 1.0;
-    if (kind === "contradiction") this.eyeUniforms.uAlert.value = 1.0;
-
-    const origin = new THREE.Vector3(0, 0, 0);
-    for (const id of nodeIds) {
-      const nd = this.nodeById.get(id);
-      if (!nd) continue;
-      const to = new THREE.Vector3(nd.x, nd.y, nd.z);
-      const mid = origin.clone().lerp(to, 0.5);
-      mid.y += 3.5;
-      this.activePulses.push({
-        from: origin.clone(),
-        via: mid,
-        to,
-        color: col,
-        t: 0,
-        speed: 0.72 + Math.random() * 0.25,
-      });
-    }
-    if (this.activePulses.length > 44) {
+    this.eyeUniforms.uPulse.value = 1;
+    if (kind === "contradiction") this.eyeUniforms.uAlert.value = 1;
+    if (!this.reducedMotion) {
+      for (const id of nodeIds.slice(0, 12)) {
+        const nd = this.nodeById.get(id);
+        if (!nd) continue;
+        const endpoint = new THREE.Vector3(nd.x,nd.y,nd.z);
+        const path = this.paths.get(id);
+        const start = path?.v0 ?? endpoint;
+        const via = path?.v1 ?? endpoint;
+        this.activePulses.push({from:start, via, to:endpoint, color:col, t:0, speed:1.05});
+      }
       this.activePulses = this.activePulses.slice(-44);
     }
     this.dirtyFrame = true;
@@ -795,6 +887,7 @@ export class Ophanim3DScene {
   focusNode(id: string): boolean {
     const nd = this.nodeById.get(id);
     if (!nd) return false;
+    this.lastCamera ??= {pos:this.camera.position.clone(),target:this.controls.target.clone()};
     this.selectedId = id;
     this.rebuildHighlightEdges();
     const target = new THREE.Vector3(nd.x, nd.y, nd.z);
@@ -802,7 +895,7 @@ export class Ophanim3DScene {
     if (dir.lengthSq() < 1) dir.set(0, 4, 14);
     dir.normalize().multiplyScalar(14.5);
     this.startCameraTween(target.clone().add(dir), target);
-    this.triggerActivityPulse("search", [id]);
+    this.dirtyFrame = true;
     return true;
   }
 
@@ -810,17 +903,20 @@ export class Ophanim3DScene {
     const macro = resolveMacroDomain(domain);
     const anchor = this.layout.clusters.find((c) => c.key === domain || c.key === macro);
     if (!anchor) return false;
+    this.selectedId = null;
+    this.rebuildHighlightEdges();
+    this.lastCamera ??= {pos:this.camera.position.clone(),target:this.controls.target.clone()};
     const target = new THREE.Vector3(anchor.x, anchor.y, anchor.z);
-    const offset = target.clone().normalize().multiplyScalar(22);
+    const offset = this.camera.position.clone().sub(this.controls.target).normalize().multiplyScalar(22);
     if (offset.lengthSq() < 1) offset.set(0, 8, 22);
-    offset.y += 6;
     this.startCameraTween(target.clone().add(offset), target);
     return true;
   }
 
   resetCamera(): void {
+    this.lastCamera = undefined;
     const defaults: Record<ArchiveViewMode, [THREE.Vector3, THREE.Vector3]> = {
-      ophanim: [new THREE.Vector3(0, 16, 58), new THREE.Vector3(0, 0, 0)],
+      ophanim: [new THREE.Vector3(0, 1, this.overviewDistance()), new THREE.Vector3(0, 0, 0)],
       "neural-brain": [new THREE.Vector3(0, 10, 48), new THREE.Vector3(0, 0, 0)],
       "knowledge-universe": [new THREE.Vector3(0, 28, 68), new THREE.Vector3(0, 0, 0)],
       "research-tree": [new THREE.Vector3(0, 1, 46), new THREE.Vector3(0, -1, 0)],
@@ -840,7 +936,25 @@ export class Ophanim3DScene {
     this.dirtyFrame = true;
   }
 
+  afterFocusRendered(fn: () => void): void {
+    this.onFocusFrame = fn;
+    this.dirtyFrame = true;
+    if (!this.running && !document.hidden && this.host.clientHeight > 20) this.start();
+  }
+
+  renderStatus() {
+    return {
+      visible: !document.hidden && this.host.isConnected && this.host.clientHeight > 20,
+      running: this.running,
+      context_lost: this.renderer.getContext().isContextLost(),
+      frame_age_ms: this.lastRenderMs ? Math.round(performance.now() - this.lastRenderMs) : -1,
+      fps: this.fpsFrames || this.lastRenderMs ? Math.round(this.currentFps) : 0,
+    };
+  }
+
   private startCameraTween(toPos: THREE.Vector3, toTarget: THREE.Vector3): void {
+    this.onFocusFrame = null;
+    this.camTween.active = false;
     if (this.reducedMotion) {
       this.camera.position.copy(toPos);
       this.controls.target.copy(toTarget);
@@ -851,7 +965,7 @@ export class Ophanim3DScene {
     this.camTween = {
       active: true,
       t: 0,
-      duration: 0.65,
+      duration: 0.43,
       fromPos: this.camera.position.clone(),
       toPos: toPos.clone(),
       fromTarget: this.controls.target.clone(),
@@ -878,17 +992,14 @@ export class Ophanim3DScene {
   }
 
   private disposeGroupChildren(group: THREE.Group): void {
-    while (group.children.length > 0) {
-      const obj = group.children[0];
-      group.remove(obj);
-      const anyObj = obj as { geometry?: THREE.BufferGeometry; material?: THREE.Material | THREE.Material[] };
-      anyObj.geometry?.dispose();
-      if (Array.isArray(anyObj.material)) {
-        anyObj.material.forEach((m) => m.dispose());
-      } else {
-        anyObj.material?.dispose();
+    group.traverse(obj => {
+      if (obj instanceof THREE.InstancedMesh) obj.dispose();
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments) {
+        obj.geometry.dispose();
+        for (const mat of Array.isArray(obj.material) ? obj.material : [obj.material]) mat.dispose();
       }
-    }
+    });
+    group.clear();
     this.nodeInstMesh = null;
     this.haloInstMesh = null;
     this.contraInstMesh = null;
@@ -902,12 +1013,16 @@ export class Ophanim3DScene {
     preservePos?: Map<string, [number, number, number]>
   ): void {
     this.disposeGroupChildren(this.knowledgeGroup);
+    this.rays.length = 0;
+    this.paths.clear();
+    this.activePulses = [];
+    this.labelDirty = true;
 
     // Visibilidad arquitectónica del ojo central y anillos según el modo
     const showMonumentalOphanim = this.mode === "ophanim";
     const showSubtleCore = this.mode === "knowledge-universe" || this.mode === "neural-brain";
     this.eyeGroup.visible = showMonumentalOphanim || showSubtleCore;
-    this.eyeGroup.scale.setScalar(showMonumentalOphanim ? 1.0 : 0.45);
+    this.eyeGroup.scale.setScalar(showMonumentalOphanim ? 1.92 : 0.45);
     this.ringsGroup.visible = showMonumentalOphanim;
 
     this.layout = computeLayout3D({
@@ -1033,6 +1148,7 @@ export class Ophanim3DScene {
           new THREE.Vector3(...d.via),
           new THREE.Vector3(...d.to)
         );
+        if (!d.crossDomain) this.rays.push(curve);
         const sampled = curve.getPoints(steps);
         tmpC.set(d.color);
         for (let i = 0; i < sampled.length - 1; i++) {
@@ -1040,8 +1156,9 @@ export class Ophanim3DScene {
           const p1 = sampled[i + 1];
           pts.push(p0.x, p0.y, p0.z, p1.x, p1.y, p1.z);
           const frac = i / steps;
-          const cA = coreC.clone().lerp(tmpC, frac);
-          const cB = coreC.clone().lerp(tmpC, frac + 1 / steps);
+          const gain = d.crossDomain ? .19 : 1;
+          const cA = coreC.clone().lerp(tmpC, frac).multiplyScalar(gain);
+          const cB = coreC.clone().lerp(tmpC, frac + 1 / steps).multiplyScalar(gain);
           cols.push(cA.r, cA.g, cA.b, cB.r, cB.g, cB.b);
         }
       }
@@ -1091,15 +1208,12 @@ export class Ophanim3DScene {
         if (!s || !t) continue;
         const pS = new THREE.Vector3(s.x, s.y, s.z);
         const pT = new THREE.Vector3(t.x, t.y, t.z);
-        const mid = pS.clone().add(pT).multiplyScalar(0.5);
-        // Curvatura suave alejándose ligeramente del centro para evitar saturación plana
-        const arch = mid.clone().normalize().multiplyScalar(Math.min(4.2, pS.distanceTo(pT) * 0.16));
-        mid.add(arch);
-
-        const curve = new THREE.QuadraticBezierCurve3(pS, mid, pT);
+        const curve = this.edgePath(pS, pT);
+        if (!this.paths.has(e.target)) this.paths.set(e.target,curve);
+        if (!this.paths.has(e.source)) this.paths.set(e.source,new THREE.QuadraticBezierCurve3(pT,curve.v1,pS));
         const sampled = curve.getPoints(steps);
         tmpC.set(e.color);
-        const intensity = e.aiProposed ? 0.55 : 0.92;
+        const intensity = (e.aiProposed ? 0.42 : 0.85) * (s.domain !== t.domain ? 0.6 : 1);
         for (let i = 0; i < sampled.length - 1; i++) {
           const p0 = sampled[i];
           const p1 = sampled[i + 1];
@@ -1121,7 +1235,7 @@ export class Ophanim3DScene {
       const eMat = new THREE.LineBasicMaterial({
         vertexColors: true,
         transparent: true,
-        opacity: drawEdges.length > 800 ? 0.2 : 0.42,
+        opacity: this.mode === "ophanim" ? (drawEdges.length > 800 ? 0.065 : 0.14) : 0.38,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       });
@@ -1163,6 +1277,7 @@ export class Ophanim3DScene {
   }
 
   private rebuildHighlightEdges(): void {
+    this.labelDirty = true;
     if (this.highlightLines) {
       this.knowledgeGroup.remove(this.highlightLines);
       this.highlightLines.geometry.dispose();
@@ -1186,9 +1301,7 @@ export class Ophanim3DScene {
       if (!s || !t) continue;
       const pS = new THREE.Vector3(s.x, s.y, s.z);
       const pT = new THREE.Vector3(t.x, t.y, t.z);
-      const mid = pS.clone().add(pT).multiplyScalar(0.5);
-      mid.add(mid.clone().normalize().multiplyScalar(Math.min(4.2, pS.distanceTo(pT) * 0.16)));
-      const sampled = new THREE.QuadraticBezierCurve3(pS, mid, pT).getPoints(14);
+      const sampled = this.edgePath(pS,pT).getPoints(14);
       const col = e.relation === "contradicts" ? new THREE.Color(NEXUS_PALETTE.contradiction) : e.aiProposed ? cWarn : cBright;
       for (let i = 0; i < sampled.length - 1; i++) {
         pts.push(sampled[i].x, sampled[i].y, sampled[i].z, sampled[i + 1].x, sampled[i + 1].y, sampled[i + 1].z);
@@ -1222,7 +1335,9 @@ export class Ophanim3DScene {
     const h = this.renderer.domElement.clientHeight;
     if (w < 40 || h < 40) return;
 
-    const maxLabels = this.quality === "cinematic" ? 42 : this.quality === "balanced" ? 26 : 16;
+    const overview = this.mode==="ophanim" && this.camera.position.distanceTo(this.controls.target)>44;
+    const maxLabels = overview ? Math.min(12, Math.floor(w/75)) : this.quality === "eco" ? 9 : 16;
+    const named = new Set<string>();
     const candidates: Array<{ nd: Node3DRecord; sx: number; sy: number; dist: number; score: number }> = [];
     const proj = new THREE.Vector3();
     const camPos = this.camera.position;
@@ -1236,11 +1351,17 @@ export class Ophanim3DScene {
       const sy = (-proj.y * 0.5 + 0.5) * h;
       if (sx < 24 || sx > w - 24 || sy < 48 || sy > h - 42) continue;
 
+      let domainLabel = "";
+      if (overview && nd.id !== this.selectedId && nd.id !== this.hoveredId && !this.searchHitIds.has(nd.id)) {
+        if (named.has(nd.domain)) continue;
+        named.add(nd.domain);
+        domainLabel = this.layout.clusters.find(c=>c.key===nd.domain)?.label ?? "";
+      }
       let score = nd.priority - dist * 0.65;
       if (nd.id === this.selectedId) score += 1000;
       else if (nd.id === this.hoveredId) score += 800;
       else if (this.searchHitIds.has(nd.id)) score += 450;
-      candidates.push({ nd, sx, sy, dist, score });
+      candidates.push({nd:domainLabel ? {...nd,title:domainLabel} : nd,sx,sy,dist,score});
     }
 
     candidates.sort((a, b) => b.score - a.score);
@@ -1251,9 +1372,11 @@ export class Ophanim3DScene {
 
     for (const c of candidates) {
       if (used >= maxLabels) break;
-      const txt = c.nd.title.length > 26 ? `${c.nd.title.slice(0, 24)}…` : c.nd.title;
-      const boxW = Math.min(185, txt.length * 6.5 + 18);
-      const boxH = 20;
+      const txt = c.nd.title;
+      const boxW = Math.min(w-12,txt.length*6.3+18);
+      const boxH = 18;
+      c.sx = Math.max(6+boxW/2,Math.min(w-6-boxW/2,c.sx));
+      if (overview && c.score<400 && Math.abs(c.sx-w/2)<boxW/2+h*.14 && Math.abs(c.sy-h/2)<h*.15) continue;
       const x0 = c.sx - boxW / 2;
       const y0 = c.sy - boxH / 2;
       const x1 = x0 + boxW;
@@ -1299,27 +1422,29 @@ export class Ophanim3DScene {
       this.pulseMesh.count = 0;
       return;
     }
-    const dummy = new THREE.Object3D();
+    const dummy = this.pulseDummy;
+    let count = 0;
     const alive: ActivePulse[] = [];
 
     for (const p of this.activePulses) {
-      p.t += dt * p.speed;
+      p.t += dt*p.speed;
       if (p.t >= 1) continue;
-      const inv = 1 - p.t;
-      const x = inv * inv * p.from.x + 2 * inv * p.t * p.via.x + p.t * p.t * p.to.x;
-      const y = inv * inv * p.from.y + 2 * inv * p.t * p.via.y + p.t * p.t * p.to.y;
-      const z = inv * inv * p.from.z + 2 * inv * p.t * p.via.z + p.t * p.t * p.to.z;
-
-      dummy.position.set(x, y, z);
-      dummy.scale.setScalar(0.85 + Math.sin(p.t * Math.PI) * 0.65);
-      dummy.updateMatrix();
-      this.pulseMesh.setMatrixAt(alive.length, dummy.matrix);
-      this.pulseMesh.setColorAt(alive.length, p.color);
       alive.push(p);
+      if (p.t<0) continue;
+      for(let k=0;k<4;k++){
+        const t = p.t-k*.027;
+        if (t<0 || count>=192) break;
+        const inv = 1-t;
+        dummy.position.copy(p.from).multiplyScalar(inv*inv).addScaledVector(p.via,2*inv*t).addScaledVector(p.to,t*t);
+        dummy.scale.setScalar((p.ambient ? .49 : 1.2)*(1-k*.21)*Math.min(1, t*10, (1-t)*10));
+        dummy.updateMatrix();
+        this.pulseMesh.setMatrixAt(count,dummy.matrix);
+        this.pulseMesh.setColorAt(count++,p.color);
+      }
     }
 
     this.activePulses = alive;
-    this.pulseMesh.count = alive.length;
+    this.pulseMesh.count = count;
     this.pulseMesh.instanceMatrix.needsUpdate = true;
     if (this.pulseMesh.instanceColor) this.pulseMesh.instanceColor.needsUpdate = true;
     this.dirtyFrame = true;
@@ -1334,6 +1459,10 @@ export class Ophanim3DScene {
       return;
     }
     this.camera.aspect = w / h;
+    if (this.mode==="ophanim" && this.controls.target.lengthSq()<0.01 && this.camera.position.z>60) {
+      this.camera.position.z=this.overviewDistance();
+    }
+    this.labelDirty = true;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
     this.dirtyFrame = true;
@@ -1347,7 +1476,11 @@ export class Ophanim3DScene {
     this.dirtyFrame = true;
     const loop = (now: number) => {
       if (!this.running) return;
-      const dt = Math.min(0.05, Math.max(0.001, (now - this.lastFrameMs) / 1000));
+      const dt = Math.max(0.001,(now-this.lastFrameMs)/1000);
+      if (this.quality==="eco" && !this.dirtyFrame && dt < .06) {
+        this.rafId = window.requestAnimationFrame(loop);
+        return;
+      }
       this.lastFrameMs = now;
       this.tick(dt);
       this.rafId = window.requestAnimationFrame(loop);
@@ -1378,39 +1511,68 @@ export class Ophanim3DScene {
 
     this.controls.update();
 
-    // Animaciones suaves del núcleo Ophanim y anillos (respetando reducedMotion y Eco)
-    if (!this.reducedMotion) {
-      this.eyeUniforms.uTime.value = this.elapsed;
-      this.eyeUniforms.uPulse.value = Math.max(0, this.eyeUniforms.uPulse.value - dt * 0.65);
-      this.eyeUniforms.uAlert.value = Math.max(0, this.eyeUniforms.uAlert.value - dt * 0.35);
-
-      if (this.ringsGroup.visible && this.quality !== "eco") {
-        this.ringMeshes.forEach((rm, i) => {
-          rm.rotation.z += dt * (i % 2 === 0 ? 0.055 : -0.042);
-        });
-        this.dirtyFrame = true;
-      }
-      if (this.eyeGroup.visible) {
-        // El ojo observa suavemente hacia la cámara
-        this.eyeMesh.lookAt(this.camera.position);
-        if (this.quality !== "eco") this.dirtyFrame = true;
-      }
-      if (this.dustPoints && this.quality === "cinematic") {
-        this.dustPoints.rotation.y += dt * 0.008;
+    const motion = !this.reducedMotion;
+    const phase = (this.elapsed / this.beatSeconds) % 1;
+    const beat = motion ? Math.exp(-Math.pow((phase-.13)*14,2)) : 0;
+    const wave = Math.max(0, (phase-.13)/.87);
+    if (this.eyeGroup.visible) {
+      this.eyeGroup.quaternion.copy(this.camera.quaternion);
+      this.eyeMesh.scale.setScalar(1 - .045*beat + .017*Math.sin(wave*Math.PI));
+      this.eyeUniforms.uTime.value = motion ? this.elapsed : 0;
+      this.eyeUniforms.uPulse.value = Math.max(.46*beat,this.eyeUniforms.uPulse.value-dt*1.7);
+      this.eyeUniforms.uAlert.value = Math.max(0,this.eyeUniforms.uAlert.value-dt*.65);
+      this.wave.material.opacity = motion && this.mode==="ophanim" ? .35*Math.sin(wave*Math.PI) : 0;
+      this.wave.scale.setScalar(3.24 + wave*6.6);
+      if (motion) this.dirtyFrame = true;
+    }
+    if (motion && this.ringsGroup.visible) {
+      this.ringMeshes.forEach((ring,i)=>{
+        ring.rotation.z += Math.min(.1,dt)*(i%2===0?.066:-.046);
+        const band = ring.children[0] as THREE.Mesh<THREE.TorusGeometry,THREE.MeshBasicMaterial>;
+        band.material.opacity = .58 + .38*Math.exp(-Math.pow((phase-.31-i*.08)*12,2));
+      });
+      const cycle = Math.floor(this.elapsed/this.beatSeconds);
+      if (cycle!==this.lastBeat && phase>.42 && this.quality!=="eco") {
+        this.lastBeat=cycle;
+        const n=Math.min(this.rays.length,this.economy ? 5 : this.quality==="balanced" ? 13 : 24);
+        for(let i=0;i<n && this.activePulses.length<36;i++){
+          const path=this.rays[(cycle*5+Math.floor(i*this.rays.length/n))%this.rays.length];
+          this.activePulses.push({from:path.v0,via:path.v1,to:path.v2,t:-.08*(i%4),speed:2.4/this.beatSeconds,
+             ambient:true,color:new THREE.Color(0xc1a0ff)});
+        }
       }
     }
-
+    if (!motion) this.activePulses = [];
     this.updatePulses(dt);
-
-    if (this.dirtyFrame || this.quality !== "eco") {
+    if (this.dirtyFrame) {
       this.renderer.render(this.scene, this.camera);
-      this.updateScreenLabels();
+      this.lastRenderMs = performance.now();
+      if (this.onFocusFrame && !this.camTween.active && !document.hidden &&
+          this.host.clientHeight > 20 && !this.renderer.getContext().isContextLost()) {
+        const done = this.onFocusFrame;
+        this.onFocusFrame = null;
+        done();
+      }
+      if(this.labelDirty) {
+        this.updateScreenLabels();
+        this.labelDirty=false;
+      }
       this.dirtyFrame = false;
 
       this.fpsAccum += dt;
       this.fpsFrames++;
       if (this.fpsAccum >= 0.75) {
         this.currentFps = this.fpsFrames / this.fpsAccum;
+        if(motion && this.mode==="ophanim" && this.quality!=="eco"){
+          this.slowFrames = this.currentFps < 30 ? this.slowFrames+1 : 0;
+          if (this.slowFrames>=2 && this.renderer.getPixelRatio()>.8) {
+            this.economy = true;
+            this.slowFrames=0;
+            this.renderer.setPixelRatio(Math.max(.8,this.renderer.getPixelRatio()-.18));
+            if(this.dustPoints) this.dustPoints.geometry.setDrawRange(0,100);
+            if(this.haloInstMesh) this.haloInstMesh.visible=false;
+          }
+        }
         this.fpsAccum = 0;
         this.fpsFrames = 0;
         this.callbacks.onMetrics?.(this.getPerfMetrics());
@@ -1419,6 +1581,7 @@ export class Ophanim3DScene {
   }
 
   dispose(): void {
+    this.onFocusFrame = null;
     this.pause();
     document.removeEventListener("visibilitychange", this.onVisChangeBound);
     this.resizeObserver?.disconnect();

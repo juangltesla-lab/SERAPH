@@ -177,15 +177,9 @@ function selectGraphSubset(
 export function domainOrbitalStation(domain: string): [number, number, number] {
   const macroId = MACRO_DOMAIN_META[domain] ? domain : resolveMacroDomain(domain);
   const meta = MACRO_DOMAIN_META[macroId] ?? MACRO_DOMAIN_META["library-memory"];
-  const ringRadii = [11.0, 14.4, 17.8];
-  const r = ringRadii[meta.ringIndex] ?? 14.4;
-  const az = (meta.angleDeg * Math.PI) / 180;
-  const el = meta.elevation;
-  return [
-    Math.cos(az) * Math.cos(el) * r,
-    Math.sin(el) * r * 0.9,
-    Math.sin(az) * Math.cos(el) * r,
-  ];
+  // Doce estaciones, con el orden angular de los dominios originales.
+  const az = (meta.angleDeg + [0, -15, -8][meta.ringIndex]) * Math.PI / 180;
+  return [14 * Math.cos(az), 14 * Math.sin(az), 10 * meta.elevation];
 }
 
 export function computeLayout3D(params: {
@@ -286,9 +280,9 @@ function buildOphanimNexus3D(
     const rx = sx / sLen;
     const ry = sy / sLen;
     const rz = sz / sLen;
-    const ux = -rz;
-    const uy = 0;
-    const uz = rx;
+    const ux = -ry;
+    const uy = rx;
+    const uz = 0;
     const uLen = Math.hypot(ux, uy, uz) || 1;
     const tx = ux / uLen;
     const ty = uy / uLen;
@@ -297,9 +291,9 @@ function buildOphanimNexus3D(
     const by = rz * tx - rx * tz;
     const bz = rx * ty - ry * tx;
 
-    const trunkDist = (8.2 + Math.min(8, Math.sqrt(list.length) * 1.15)) * spreadScale;
+    const trunkDist = 5.6;
     const cx = sx + rx * trunkDist;
-    const cy = sy + ry * trunkDist * 0.85;
+    const cy = sy + ry * trunkDist;
     const cz = sz + rz * trunkDist;
 
     clusters.push({
@@ -362,16 +356,16 @@ function buildOphanimNexus3D(
       let py: number;
       let pz: number;
 
-      if (idx === 0 && (isProjectHub || nCount > 2)) {
+      if (idx === 0) {
         px = cx;
         py = cy;
         pz = cz;
       } else {
-        const frac = (idx + 0.6) / Math.max(1, nCount);
-        const branchDepth = (2.6 + Math.pow(frac, 0.72) * (6.8 + Math.min(12, Math.sqrt(nCount) * 1.4))) * spreadScale;
+        // Dispersión local acotada, sin desplazar las otras disciplinas.
+        const frac = idx / (idx + 6);
         const theta = idx * goldenAngle + unitRand(n.id, 1) * 0.25;
-        const coneR = (2.2 + Math.sqrt(idx + 1) * 1.45) * (nCount > 250 ? 1.35 : 1.0);
-        const radialLift = branchDepth * 0.58;
+        const coneR = (1.6 + Math.sqrt(frac) * 3.9) * spreadScale;
+        const radialLift = (1.5 + frac * 6.4) * spreadScale;
         const ox = Math.cos(theta) * coneR;
         const oy = Math.sin(theta) * coneR * 0.86;
         px = cx + rx * radialLift + tx * ox + bx * oy;
@@ -440,7 +434,7 @@ function buildOphanimNexus3D(
         x: px,
         y: py,
         z: pz,
-        radius: rad,
+        radius: rad * 0.69,
         priority,
         isHub: isProjectHub || (n.degree || 0) >= 5,
         isContradiction: isContra,
