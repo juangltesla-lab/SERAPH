@@ -651,6 +651,14 @@ class ArchiveIndexer:
             "incoming_relations": in_rels,
         }
 
+    def title_catalog(self) -> list[dict[str, Any]]:
+        """Only metadata needed for navigation, without loading all bodies and relations."""
+        with self._lock, self._connect() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT note_id, title, rel_path, domain, entity_type FROM notes "
+                "WHERE archived=0 AND is_template=0 ORDER BY title"
+            )]
+
     def list_notes(
         self,
         *,

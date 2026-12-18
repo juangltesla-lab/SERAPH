@@ -56,6 +56,14 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
     async def h_search(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         e = _eng(ctx)
         q = str(args.get("query") or "")
+        if args.get("titles_only"):
+            from .research_draft import title_matches
+            matches = title_matches(e.indexer.title_catalog(), q, projects=args.get("prefer_project", False))
+            if len(matches) != 1:
+                options = ", ".join(r["title"] for r in matches[:3])
+                msg = f"¿Cuál de estas notas quieres abrir? {options}." if matches else f"No encontré un título que corresponda a «{q}»."
+                return _wrap({"ok": False, "results": [], "options": matches[:3]}, msg)
+            return _wrap({"ok": True, "count": 1, "results": matches}, "")
         flt = args.get("filters") if isinstance(args.get("filters"), dict) else None
         lim = int(args.get("limit") or 10)
         res = e.search(q, filters=flt, limit=lim)
@@ -86,6 +94,8 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
             )
 
     async def h_update_note(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        if args.get("draft_from_request"):
+            return await write_draft(args, ctx, append=True)
         from .schema import VALID_ENUM_SPEC
         changes = args.get("changes") if isinstance(args.get("changes"), dict) else {
             k: v for k, v in args.items() if k not in {"note_id", "expected_revision", "idempotency_key"}
@@ -256,7 +266,32 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
         return _wrap({"ok": True, "count": len(items), "notes": items}, f"{len(items)} notas en Neural Archive: {titles}.")
 
     async def h_open_note(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
-        return await run_visual_action("archive.open_note", args, ctx)
+        if args.get("pending_only"):
+            return _wrap({"ok": False, "error": "pending_research"},
+                         "La investigación no se guardó. Conservo tu solicitud para reintentarla.")
+        result = await run_visual_action("archive.open_note", args, ctx)
+        data = result["data"]
+        if args.get("require_visible") and data.get("confirmed"):
+            from ..system_agent import is_desktop_os_agent_enabled
+            if sys.platform == "win32" and is_desktop_os_agent_enabled() and not ctx.get("archive_engine"):
+                from ..system_agent.tools import _agent
+                def focus_vault():
+                    apps = _agent(ctx).apps
+                    candidates = [w for w in apps.list_windows()["windows"]
+                                  if w["process"].lower() == "obsidian.exe"
+                                  and str(data.get("vault_id") or "SERAPH Neural Archive").casefold() in w["title"].casefold()]
+                    if len(candidates) != 1:
+                        return False
+                    return apps.control_window(candidates[0]["hwnd"], "focus").get("is_foreground", False)
+                try:
+                    data["visible"] = await asyncio.to_thread(focus_vault)
+                except (PermissionError, OSError, RuntimeError):
+                    data["visible"] = False
+            if not data.get("visible"):
+                result["summary"] = f"Obsidian abrió «{data.get('title', '')}», pero no pude confirmar el primer plano."
+            else:
+                result["summary"] = f"Obsidian muestra «{data.get('title', '')}»."
+        return result
 
     async def h_get_active_note(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         eng = _eng(ctx)
@@ -296,7 +331,16 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
             msg = f"Cronología general recuperada con {cnt} registros."
         return _wrap(res, msg)
 
+    async def write_draft(args, ctx, *, append):
+        from .research_draft import apply_draft
+        try:
+            return _wrap(*await apply_draft(_eng(ctx), args, ctx, append=append))
+        except (ValueError, FileNotFoundError) as exc:
+            return _wrap({"ok": False, "error": str(exc), "draft_failed": True}, str(exc))
+
     async def h_create_research_line(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        if args.get("draft_from_request"):
+            return await write_draft(args, ctx, append=False)
         res = _eng(ctx).create_research_line(
             str(args.get("topic") or ""),
             domain=str(args.get("domain") or "research"),
@@ -534,7 +578,7 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
                 },
                 "required": ["note_id", "changes"],
             },
-            handler=h_update_note,
+            handler=h_update_note, timeout_s=72.0,
         ),
         ToolSpec(
             name="archive.link_entities",
@@ -787,7 +831,7 @@ def register_neural_archive_tools(registry: Any, ToolSpec: Any) -> None:
                 },
                 "required": ["topic"],
             },
-            handler=h_create_research_line,
+            handler=h_create_research_line, timeout_s=72.0,
         ),
         ToolSpec(
             name="archive.list_by_state",

@@ -115,14 +115,29 @@ class ResearchTreeManager:
         prj_notes = self.indexer.list_notes(entity_type="project", include_templates=False)
         seen: set[str] = set()
         projects: list[dict[str, Any]] = []
+        # Evitar tres consultas por proyecto. Mantener los límites de la consulta
+        # individual y recurrir a ella si el lote puede estar incompleto.
+        by_type = {}
+        for kind in ("milestone", "contradiction", "open-question"):
+            rows = self.indexer.list_notes(entity_type=kind, include_templates=False, limit=2000)
+            if len(rows) < 2000:
+                grouped = by_type[kind] = {}
+                for row in rows:
+                    grouped.setdefault(str(row.get("project") or "").lower(), []).append(row)
+
+        def related(kind, pid):
+            if kind in by_type:
+                return by_type[kind].get(pid.lower(), [])[:500]
+            return self.indexer.list_notes(entity_type=kind, project=pid, include_templates=False)
+
         for n in res_notes + prj_notes:
             pid = n["note_id"]
             if pid in seen:
                 continue
             seen.add(pid)
-            ms = self.indexer.list_notes(entity_type="milestone", project=pid, include_templates=False)
-            contras = self.indexer.list_notes(entity_type="contradiction", project=pid, include_templates=False)
-            oqs = self.indexer.list_notes(entity_type="open-question", project=pid, include_templates=False)
+            ms = related("milestone", pid)
+            contras = related("contradiction", pid)
+            oqs = related("open-question", pid)
             prog = compute_weighted_progress(ms)
             projects.append(
                 {
