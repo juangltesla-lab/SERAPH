@@ -167,7 +167,7 @@ function buildMechanicalPiece() {
   return group;
 }
 
-export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, gestureManager, onSetRendererSuspended, onReflex, onSensorSync, onNotice, viewId = "sim", onSwitchLabView = null } = {}) {
+export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, gestureManager, onSetRendererSuspended, onReflex, onSensorSync, onNotice, onScientificPrompt, viewId = "sim", onSwitchLabView = null } = {}) {
   container.replaceChildren();
 
   let active = true;
@@ -534,7 +534,35 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
 
   const secondaryScroll = el("div", undefined, "sim3d-secondary-scroll");
   secondaryScroll.id = "sim3d-secondary-controls";
-  genSec.append(repSec, toggleBtn, presetSel, dynParamsWrap, ctxHeader, dynOpsRow, tpRow, eqPanel, sciMetaBox, codeDrawer);
+  const orientation = el("div");
+  orientation.hidden=true;
+  orientation.style.cssText="background:#081921;border:1px solid #26434c;padding:8px;border-radius:10px;margin-bottom:8px";
+  const angles=el("div"), matrix=el("pre"), parts=el("details"), factors=el("pre");
+  angles.style.cssText="font-size:12px;color:#ffd18a";
+  matrix.style.cssText=factors.style.cssText="font:13px/1.4 monospace;color:#93e1d5;margin:6px 0;overflow-x:auto";
+  parts.append(el("summary","Matrices de cada articulación"),factors);
+  orientation.append(angles,matrix,parts);
+  let armJoints=null, matrixTime=-1;
+  function updateOrientation() {
+    if (!armJoints || matrixTime===simTimelineNorm) return;
+    matrixTime=simTimelineNorm;
+    // El visor usa Y vertical. El sistema matemático muestra Z vertical.
+    const [,a,b,c]=armJoints.map(node=>node.position);
+    const yaw=Math.atan2(b.z-a.z,b.x-a.x);
+    const tilt=(start,end)=>Math.atan2(end.y-start.y,Math.hypot(end.x-start.x,end.z-start.z));
+    const shoulder=tilt(a,b), pitch=tilt(b,c), elbow=pitch-shoulder;
+    const rz=q=>new THREE.Matrix4().makeRotationZ(q);
+    const ry=q=>new THREE.Matrix4().makeRotationY(-q);
+    const fmt=m=>[0,1,2].map(i=>"│"+[0,4,8].map(k=>{
+      const n=m.elements[k+i];
+      return (Math.abs(n)<.0005?0:n).toFixed(3).padStart(7);
+    }).join(" ")+" │").join("\n");
+    const base=rz(yaw), upper=ry(shoulder), fore=ry(elbow);
+    angles.textContent=[yaw,shoulder,elbow].map((q,i)=>"q"+(i+1)+" "+(q*180/Math.PI).toFixed(1)+"°").join("   ·   ");
+    matrix.textContent="R = Rz(q₁) Ry(−q₂) Ry(−q₃)\n"+fmt(base.clone().multiply(upper).multiply(fore));
+    factors.textContent="Rz(q₁)\n"+fmt(base)+"\nRy(−q₂)\n"+fmt(upper)+"\nRy(−q₃)\n"+fmt(fore);
+  }
+  genSec.append(orientation,repSec, toggleBtn, presetSel, dynParamsWrap, ctxHeader, dynOpsRow, tpRow, eqPanel, sciMetaBox, codeDrawer);
   secondaryScroll.append(genSec, modeSec, advDrawer, errBox);
 
   panel.append(panelHead, essentialSec, secondaryScroll);
@@ -895,6 +923,11 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   function renderDynamicControls(payload) {
     dynParamsWrap.replaceChildren();
     eqPanel.replaceChildren();
+    const bodies=payload && activeMeshGroup?.getObjectByName("joints")?.userData?.spheres;
+    armJoints=bodies?.length===4 && activeMeshGroup.getObjectByName("link_2") ? bodies : null;
+    orientation.hidden=!armJoints;
+    matrixTime=-1;
+    updateOrientation();
     if (!payload) {
       timelineWrap.hidden = true;
       eqPanel.hidden = true;
@@ -1105,6 +1138,10 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       activeMeshGroup = group;
       targetGroup.add(activeMeshGroup);
     }
+    if (incomingId !== currentId && payload.timeline?.enabled) {
+      simPlaying = true;
+      simTimelineNorm = 0;
+    }
     dynamicScenePayload = payload;
     if (payload.representation_mode) {
       representationMode = String(payload.representation_mode);
@@ -1122,6 +1159,14 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       applyTemporalInterpolation(activeMeshGroup, simTimelineNorm);
     }
     renderDynamicControls(payload);
+    if (armJoints && incomingId !== currentId) {
+      const d=Math.max(1, 1/Math.max(.45,camera.aspect));
+      setCamera({position:[4.3*d,1.35+2.5*d,5.3*d],target:[0,1.35,0]});
+      axesHelper?.position.set(0,0,0);
+      gridHelper?.position.set(0,-.1,0);
+    }
+    const labHeading=root.closest(".lab-host-sim3d")?.querySelector(".lab-head h2");
+    if (labHeading) labHeading.textContent=payload.title || "Laboratorio científico 3D";
     studioStore.setSci3DScene(payload, { source: stageViewId, preferredView: stageViewId });
     syncViewToStore();
     broadcastHologramSync("scene");
@@ -1139,6 +1184,8 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   async function buildDynamicFromPrompt(promptText) {
     const q = String(promptText || dynPromptInp.value || "").trim();
     if (!q) return null;
+    if (/\b(?:manim|fourier|proyecci[oó]n ortogonal|p[eé]ndulo|ecuaci[oó]n del calor|diferencia al cuadrado)\b/i.test(q)
+        && onScientificPrompt?.("Simula en el laboratorio: " + q)) return null;
     dynBuildBtn.disabled = true;
     sciMetaBox.textContent = "Formulando y calculando geometría 3D en tiempo real…";
     try {
@@ -1859,6 +1906,7 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       if ((renderFrames % 3) === 0) broadcastHologramSync("state");
     }
 
+    updateOrientation();
     controls?.update();
     renderer.render(scene, camera);
 
@@ -1939,6 +1987,9 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
   const api = {
     getInstanceId: () => instanceId,
     getRootElement: () => root,
+    isCanvasMounted: () => Boolean(active && webglAvailable && renderer?.domElement?.isConnected
+      && root.contains(renderer.domElement) && renderer.domElement.getClientRects().length
+      && canvasHost.clientWidth > 0 && canvasHost.clientHeight > 0),
     attachTo,
     detachFrom,
     setActive,
@@ -1985,6 +2036,32 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
     getViewId: () => stageViewId,
     loadDynamicScene,
     waitNextRenderedFrame,
+    async checkParticleMotion({ reveal = false, timeoutMs = 750 } = {}) {
+      const group = activeMeshGroup;
+      if (!group || !camera || !dynamicScenePayload?.timeline?.enabled) return false;
+      if (reveal) {
+        simPlaying = true;
+        playBtn.textContent = "⏸";
+        adaptStageToSceneBounds({preserveCamera:false});
+      }
+      const tracks = group.children.flatMap(c => c.userData?.spheres || []);
+      if (!tracks.length) return false;
+      const initial = tracks.map(s => s.position.clone());
+      const end = performance.now() + timeoutMs;
+      const first = renderFrames;
+      do {
+        await new Promise(resolve => setTimeout(resolve, 45));
+        if (group !== activeMeshGroup || !group.visible) return false;
+        if (renderFrames === first) continue;
+        if (tracks.some((s,i) => {
+          if (!s.visible || !s.parent?.visible || !s.material.visible || !s.material.opacity) return false;
+          const clip = s.getWorldPosition(s.position.clone()).project(camera);
+          return Math.max(Math.abs(clip.x),Math.abs(clip.y),Math.abs(clip.z)) <= 1 &&
+            (!simPlaying || s.position.distanceToSquared(initial[i]) > 1e-12);
+        })) return true;
+      } while (performance.now() < end);
+      return false;
+    },
     getLastRenderedMeta: () => ({
       scene_id: lastRenderedSceneId,
       revision: lastRenderedRevision,
@@ -2012,6 +2089,10 @@ export function mountSim3DStage(container, { cameraControl, sharedGestureCtrl, g
       playBtn.textContent = simPlaying ? "⏸" : "▶";
       broadcastHologramSync("state");
       return !simPlaying;
+    },
+    getSceneTime() {
+      const tl = dynamicScenePayload?.timeline;
+      return {t:tl ? tl.t_min+(tl.t_max-tl.t_min)*simTimelineNorm : null, playing:simPlaying};
     },
     setSceneTime(tVal = 0, playing = null) {
       if (!dynamicScenePayload?.timeline?.enabled || !activeMeshGroup) return false;

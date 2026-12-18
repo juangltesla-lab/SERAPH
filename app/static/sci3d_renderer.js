@@ -157,7 +157,21 @@ function buildLineNode(g) {
   });
   const line = new THREE.Line(geom, mat);
   line.name = String(g.id || "line");
+  if (/^link_[012]$/.test(line.name) && verts.length===6 && g.frames?.length) {
+    const rod = new THREE.Mesh(new THREE.CylinderGeometry(.056,.064,1,18),
+      new THREE.MeshStandardMaterial({color:mat.color,emissive:mat.color,emissiveIntensity:.24,metalness:.25,roughness:.36}));
+    line.add(rod);
+    const a=new THREE.Vector3(), b=new THREE.Vector3(), y=new THREE.Vector3(0,1,0);
+    line.userData.updateRod = () => {
+      a.fromArray(verts); b.fromArray(verts,3);
+      rod.position.lerpVectors(a,b,.5);
+      rod.scale.y = b.sub(a).length();
+      rod.quaternion.setFromUnitVectors(y,b.normalize());
+    };
+    line.userData.updateRod();
+  }
   line.userData = {
+    ...line.userData,
     sciId: g.id,
     kind: "line",
     name: g.name || g.id,
@@ -581,6 +595,15 @@ export function applyTemporalInterpolation(group, uNorm) {
           }
           colAttr.needsUpdate = true;
         }
+        updated = true;
+      }
+    } else if (child.userData.kind === "line" && Array.isArray(f0.positions) && Array.isArray(f1.positions)) {
+      const attr = child.geometry?.getAttribute("position");
+      if (attr && attr.array.length === f0.positions.length && attr.array.length === f1.positions.length) {
+        for (let k = 0; k < attr.array.length; k++) attr.array[k] = f0.positions[k]*(1-alpha) + f1.positions[k]*alpha;
+        attr.needsUpdate = true;
+        child.geometry.computeBoundingSphere();
+        child.userData.updateRod?.();
         updated = true;
       }
     } else if (child.userData.kind === "particles" && Array.isArray(child.userData.spheres)) {

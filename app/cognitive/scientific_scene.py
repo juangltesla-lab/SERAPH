@@ -3336,6 +3336,13 @@ def classify_scientific_request(prompt: str, *, allow_analogy: bool = False) -> 
             "selected_route": "declarative_spec",
         }
 
+    if (uncovered == ["particle_motion"] and re.search(r"\benneper\b", low)
+            and not re.search(r"\b(?:velocidad|aceleracion|masa|fuerza|energia|geodesica|espiral)\b", low)):
+        return dict(physical_system="geometric_surface", observable="particle_trajectory",
+                    dimensions="3D", evolution_requested=True, uncovered_requirements=[],
+                    template_covers_full_request=True, analogy_authorized=analogy_authorized,
+                    requires_clarification=False, requires_analogy_authorization=False,
+                    missing_requirements=[], clarification_question="", selected_route="template")
     if uncovered:
         phys_sys = (
             "thermal_field" if "temperature_field" in uncovered else
@@ -3940,6 +3947,13 @@ def build_scene_from_prompt(prompt: str, *, allow_analogy: bool = False) -> dict
                     "u_range": [-1.45, 1.45], "v_range": [-1.45, 1.45],
                 }],
             }
+            if re.search(r"\b(?:particula|movil|trayectoria|recorra)\b", low):
+                spec["objects"].append({
+                    "id": "enneper_path", "type": "particle_motion",
+                    "name": "Trayectoria paramétrica sobre Enneper",
+                    "motion_regime": "surface_constrained", "parent_object_id": "enneper_0",
+                    "v_offset": 0.55, "speed": 0.6, "emit_particle": True, "color": "#ffbd61",
+                })
             return compile_scientific_scene(spec)
         if "klein" in low:
             spec = {

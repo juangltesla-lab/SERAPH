@@ -106,6 +106,38 @@ def _scene_geometry_stats(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _surface_with_motion(payload, request):
+    """Complete the requested geometry before publishing it, never swap the active store on failure."""
+    from .grounded_requests import fold
+    import re
+    q = fold(request)
+    spec = payload.get("spec") or {}
+    if (not re.search(r"\b(?:particula|movil|esfera pequena)\b", q)
+            or re.search(r"\b(?:sin|quita\w*|elimina\w*|oculta\w*|no quiero)\b.{0,25}\bparticula\b", q)):
+        return payload
+    surfaces = [o for o in spec.get("objects", []) if o.get("type") in {"parametric_surface", "explicit_surface"}]
+    if len(surfaces) != 1 or not re.search(r"superficie|sobre ella|contenida|recorr|trayectoria", q):
+        return payload
+    if not any(o.get("type") == "particle_motion" for o in spec["objects"]):
+        if re.search(r"\b(?:geodesica|fuerza|gravedad|lagrangiano|aceleracion|edo)\b", q):
+            raise ValueError("Falta la dinámica solicitada. Conservé la escena anterior.")
+        spec = copy.deepcopy(spec)
+        spec["objects"].append({"id":"surface_runner", "type":"particle_motion",
+                                "motion_regime":"surface_constrained", "parent_object_id":surfaces[0]["id"],
+                                "emit_particle":True, "color":"#ffbe57", "radius":0.17})
+        payload = compile_scientific_scene(spec)
+    if not (payload.get("timeline") or {}).get("enabled"):
+        raise ValueError("La trayectoria no produjo una animación.")
+    for g in payload.get("geometries", []):
+        if g.get("kind") != "particles":
+            continue
+        frames = g.get("frames") or []
+        track = [tuple(f["positions"][0]) for f in frames if f.get("positions")]
+        if len(set(track)) > 1 and all(len(p) == 3 and all(math.isfinite(x) for x in p) for p in track):
+            return payload
+    raise ValueError("La partícula no presentó desplazamiento. Conservé la escena anterior.")
+
+
 def _wrap_scene_result(
     payload: dict[str, Any],
     *,
@@ -124,6 +156,9 @@ def _wrap_scene_result(
     ui_ev: dict[str, Any] = {
         "action": "sci3d_load",
         "scene": stamped,
+        "verify_motion": any(o.get("type") == "particle_motion" and o.get("emit_particle", True)
+                             for o in (stamped.get("spec") or {}).get("objects", []))
+                         and bool((stamped.get("timeline") or {}).get("enabled")) and open_lab,
         "request_id": req_id,
         "revision": rev,
         "expected_revision": expected_revision,
@@ -208,6 +243,7 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
                     "data": {"error": "missing_specification"},
                     "ui_events": [],
                 }
+            compiled = await asyncio.to_thread(_surface_with_motion, compiled, ctx.get("user_text") or prompt)
             store.set_scene(compiled)
             return _wrap_scene_result(
                 compiled,
@@ -238,6 +274,11 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
             }
 
     async def h_generate_parametric_surface(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        from .semantic_planner import normalize_stt_concepts
+        import re
+        request = normalize_stt_concepts(ctx.get("user_text") or args.get("title") or "")
+        if re.search(r"\benneper\b", request, re.I) and not re.search(r"[xyz]\s*=", request, re.I):
+            return await h_generate_scientific_scene({"prompt":request}, ctx)
         store = get_shared_sci3d_store(ctx)
         x_expr = normalize_math_expr(str(args.get("x_expr") or "").strip())
         y_expr = normalize_math_expr(str(args.get("y_expr") or "").strip())
@@ -268,6 +309,7 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
         }
         try:
             compiled = await asyncio.to_thread(compile_scientific_scene, spec, resolution=str(args.get("resolution") or "standard"))
+            compiled = await asyncio.to_thread(_surface_with_motion, compiled, request)
             store.set_scene(compiled)
             return _wrap_scene_result(compiled, summary=f"Superficie paramétrica generada: {compiled['title']}.")
         except Exception as exc:
@@ -576,13 +618,17 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
     async def h_set_scene_time(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         store = get_shared_sci3d_store(ctx)
         t_val = float(args.get("t", 0.0))
-        playing = args.get("playing")
+        playing = args.get("playing", False)
+        current = store.active_payload or {}
+        timeline = current.get("timeline") or {}
+        if not timeline.get("enabled") or not timeline["t_min"] <= t_val <= timeline["t_max"]:
+            return {"ok":False, "summary":"No hay una línea temporal activa compatible con ese instante.", "ui_events":[]}
         return {
             "ok": True,
             "summary": f"Instante temporal ajustado a t = {t_val:g}.",
             "data": {"t": t_val, "playing": playing, "scene_id": (store.active_payload or {}).get("scene_id")},
             "ui_events": [{
-                "action": "sci3d_set_time",
+                "action": "sci3d_set_time", "scene_id":current["scene_id"], "revision":current.get("revision",1),
                 "t": t_val,
                 "playing": playing,
                 "open_lab": True,
@@ -993,7 +1039,7 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
             scene_or_spec=store.active_payload if not args.get("script_code") else None,
             script_code=args.get("script_code"),
         )
-        ok = bool(res.get("ok") or res.get("synthesized"))
+        ok = bool(res.get("ok") and res.get("video_path"))
         note = res.get("video_path") or res.get("error") or "Script Manim generado."
         return {
             "ok": ok,
@@ -1113,6 +1159,21 @@ def register_sci3d_tools(registry: Any, ToolSpec: Any) -> None:
         req_id, sid, exp_rev = _extract_version_envelope(args)
         pspec = copy.deepcopy(args.get("particle") if isinstance(args.get("particle"), dict) else args)
         try:
+            if pspec.pop("ensure_visible", False):
+                objects = ((store.active_payload or {}).get("spec") or {}).get("objects", [])
+                particles = [o for o in objects if o.get("type") == "particle_motion"]
+                surfaces = [o for o in objects if o.get("type") in {"parametric_surface", "explicit_surface"}]
+                if len(particles)>1 or (not particles and len(surfaces)!=1):
+                    return {"ok":False, "summary":"¿Sobre cuál de los objetos quieres ver la partícula?"}
+                if particles:
+                    compiled = await asyncio.to_thread(store.modify_object, particles[0]["id"],
+                        {"radius":max(.22, float(particles[0].get("radius") or 0)), "color":"#ffdf55",
+                         "emit_particle":True}, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
+                    return _wrap_scene_result(compiled, summary="Resalté la partícula en la trayectoria existente.",
+                                              request_id=req_id, expected_revision=exp_rev,
+                                              extra_ui={"reveal_particle":True})
+                pspec = {"motion_regime":"surface_constrained", "parent_object_id":surfaces[0]["id"],
+                         "radius":.22, "color":"#ffdf55"}
             compiled = await asyncio.to_thread(store.add_particle, pspec, request_id=req_id, scene_id=sid, expected_revision=exp_rev)
             pdiag = next((d for d in reversed((compiled.get("diagnostics") or {}).get("objects") or []) if d.get("kind") == "particle_motion"), {})
             regime = pdiag.get("motion_regime", pspec.get("motion_regime", "surface_constrained"))

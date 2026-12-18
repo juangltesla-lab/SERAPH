@@ -1291,6 +1291,13 @@ async function handleUiCommand(cmd) {
       && lab.getActiveTab?.() === (targetView === "sim" ? "sim" : "calculus")
       && displayed?.scene_id === incomingId && Number(displayed?.revision || 1) === incomingRev
       && frameMeta.scene_id === incomingId && Number(frameMeta.revision) === incomingRev;
+    if (ackOk && cmd.verify_motion) {
+      ackOk = Boolean(await simCtrl.checkParticleMotion?.({reveal: Boolean(cmd.reveal_particle)}));
+      if (!ackOk) {
+        ackDetail = "particle_not_confirmed:" + incomingId + ":rev" + incomingRev;
+        return;
+      }
+    }
     const frameTag = !simCtrl?.isCanvasMounted?.() ? "canvas_detached" : frameMeta?.rendered ? `frame${frameMeta.frame_number}` : (frameMeta?.reason || "no_frame");
     ackDetail = `${loadRes.status || "effective_change"}:${incomingId || "sci3d"}:rev${incomingRev}:${targetView}:${frameTag}`;
     return;
@@ -1716,7 +1723,8 @@ async function handleUiCommand(cmd) {
     const tabOk = lab.getActiveTab?.() === expectedTab;
     const revOk = !expectedVer || Number(st.version || 0) === expectedVer;
     const visualOk = Boolean(st.renderedVisual || expectedTab === "fluids" || cmd.simulation.kind === "lesson_motion");
-    ackOk = Boolean(tabOk && revOk && visualOk);
+    const sameArtifact = st.id === cmd.simulation.id && st.kind === cmd.simulation.kind;
+    ackOk = Boolean(tabOk && revOk && visualOk && (expectedTab === "fluids" || (sameArtifact && st.visible)));
     if (cmd.simulation.kind === "lesson_motion") {
       const mounted = lab.getLesson?.();
       ackOk = Boolean(tabOk && mounted && mounted.id === cmd.simulation.id && mounted.paint() && mounted.state().visible);

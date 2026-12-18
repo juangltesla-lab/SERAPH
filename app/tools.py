@@ -732,10 +732,15 @@ class ToolRegistry:
             return {"summary": "Repitiendo explicación de la tarjeta.", "ui_events": [{"action": "repeat_card", "step_number": step_num}]}
 
         def _get_active_sim(session):
-            if session and session.active_simulation:
-                return session.active_simulation
+            state = getattr(session, "executive", None)
+            artifact = getattr(state, "canonical_lab_artifact", None) or {}
+            if artifact.get("renderer") in {"webgl_3d", "math_studio"}:
+                return None
             app_st = getattr(session, "app_state", None) if session else None
-            return getattr(app_st, "last_lab_simulation", None) if app_st is not None else None
+            candidate = getattr(session, "active_simulation", None) or getattr(app_st, "last_lab_simulation", None)
+            if candidate and artifact.get("simulation_id") and candidate.get("id") != artifact["simulation_id"]:
+                return None
+            return candidate
 
         def _set_active_sim(session, spec, *, visible: bool = False):
             if session:
@@ -776,9 +781,13 @@ class ToolRegistry:
             params = args.get("parameters") if isinstance(args.get("parameters"), dict) else {}
 
             # 1. Validación científica generativa ANTES de cualquier plantilla por palabra clave (Secciones 1.4, 8 y 9)
-            req_sci_spec = build_fourier_specification(cleaned, params) if is_aperiodic_fourier_request(cleaned) else None
+            from .cognitive.grounded_requests import model_for
+            requested = model_for(cleaned)
+            req_sci_spec = build_fourier_specification(cleaned, params) if requested not in {"chirp", "single_slit"} and is_aperiodic_fourier_request(cleaned) else None
             spec = None
-            if req_sci_spec is not None or str(args.get("kind") or "") == "fourier_generative":
+            if requested in {"chirp", "single_slit"}:
+                spec = compile_visualization_spec({"engine": requested, "prompt": cleaned}, param_overrides=params)
+            elif req_sci_spec is not None or str(args.get("kind") or "") == "fourier_generative":
                 spec = compile_visualization_spec(
                     {"engine": "fourier_generative", "prompt": cleaned},
                     param_overrides=params,
@@ -832,6 +841,10 @@ class ToolRegistry:
             from .cognitive.viz_engine import reset_dynamic_simulation
             session = ctx.get("session")
             cur = _get_active_sim(session)
+            if cur and args.get("expected_revision") is not None and str(args["expected_revision"]) != str(cur.get("version", cur.get("revision"))):
+                return {"ok": False, "summary": "La simulación ya cambió. Conservé la revisión más reciente."}
+            if cur and args.get("simulation_id") and args["simulation_id"] != cur.get("id"):
+                return {"ok": False, "summary": "Cambió la simulación activa. Conservé sus parámetros."}
             raw_ops = args.get("operations") if isinstance(args.get("operations"), list) else []
             raw_params = args.get("parameters") if isinstance(args.get("parameters"), dict) else None
             if raw_params is not None:
@@ -839,7 +852,7 @@ class ToolRegistry:
             else:
                 incoming = {
                     k: v for k, v in (args or {}).items()
-                    if k not in {"simulation_id", "operations", "parameters", "compare", "reset"}
+                    if k not in {"simulation_id", "expected_revision", "operations", "parameters", "compare", "reset"}
                 }
 
             if not cur:
