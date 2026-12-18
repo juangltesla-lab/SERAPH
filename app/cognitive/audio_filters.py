@@ -182,7 +182,13 @@ def classify_audio_segment(
         (max_run_s < 0.14 and (crest > 5.0 or high_ratio > 0.22 or flatness > 0.26))
         or (crest > 7.5 and max_run_s < 0.20)
     )
-    if is_click_or_key:
+    # A short steady sine can pass Silero. Require a single narrow peak throughout
+    # the active segment, so a chime mixed with speech still goes to recognition.
+    peak_bin = int(np.argmax(mean_pow[1:])) + 1
+    tonal_power = float(mean_pow[peak_bin-1:peak_bin+2].sum()) / max(total_pow, 1e-12)
+    notification = (0.06 <= voiced_s <= 0.85 and 520 <= freqs[peak_bin] <= 3300
+                    and tonal_power > 0.965 and peak_bin_ratio > 0.46)
+    if is_click_or_key or notification:
         s_type = "mouse_click" if (max_run_s <= 0.096 and voiced_frames <= 3) else "keyboard_tap"
         return AudioClassification(
             category="NONVERBAL_SOUND", is_speech=False, confidence=0.14,
@@ -190,8 +196,8 @@ def classify_audio_segment(
             rms=round(rms, 5), peak=round(peak, 4), snr_db=round(snr_db, 1),
             speech_band_ratio=round(speech_ratio, 3), spectral_flatness=round(flatness, 3),
             zcr=round(zcr, 3), modulation_cv=round(mod_cv, 3), crest_factor=round(crest, 2),
-            reason="clic de ratón, tecleo o sonido impulsivo breve",
-            sound_type=s_type,
+            reason="tono breve de frecuencia estable" if notification else "clic de ratón, tecleo o sonido impulsivo breve",
+            sound_type="notification_tone" if notification else s_type,
         )
 
     # Reglas compuestas (nunca basadas solo en amplitud):

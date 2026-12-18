@@ -49,7 +49,7 @@ _DEACTIVATE_CONF_RE = re.compile(
 )
 
 _EXPLICIT_WAKE_PREFIX_RE = re.compile(
-    r"^\s*(?:(?:oye|hey|bueno|ahora|por\s+favor|ok(?:ay)?|listo)[,\s]+)*"
+    r"^[¿¡\s]*(?:(?:oye|hey|hola|bueno|ahora|por\s+favor|ok(?:ay)?|listo)[,\s]+)*"
     r"(?:seraph|seraf|serap)\b[\s,:;.!?-]*",
     re.I,
 )
@@ -80,7 +80,8 @@ def _fold(text: str) -> str:
 
 
 _ENTER_SILENT_LISTENING_RE = re.compile(
-    r"\b(?:qu[eé]date\s+callado(?:\s+hasta\s+(?:que\s+)?(?:vuelva\s+a\s+dirigirme\s+a\s+ti|te\s+llame|te\s+hable|te\s+diga|nueva\s+orden))?|"
+    r"\b(?:quiero\s+que\s+te\s+calles|c[aá]llate(?:\s+un\s+momento)?|haz\s+silencio|"
+    r"qu[eé]date\s+callado(?:\s+hasta\s+(?:que\s+)?(?:vuelva\s+a\s+dirigirme\s+a\s+ti|te\s+llame|te\s+hable|te\s+diga|nueva\s+orden))?|"
     r"guarda\s+silencio(?:\s+(?:por\s+favor|un\s+momento|hasta\s+(?:que\s+)?(?:te\s+llame|vuelva\s+a\s+(?:hablarte|dirigirme)|te\s+diga|nueva\s+orden)))?|"
     r"mant[eé]n\s+silencio(?:\s+hasta\s+(?:que\s+)?(?:te\s+llame|vuelva\s+a\s+(?:hablarte|dirigirme)|te\s+diga|nueva\s+orden))?|"
     r"no\s+hables\s+hasta\s+(?:que\s+)?(?:te\s+llame|te\s+diga|vuelva\s+a\s+(?:hablarte|dirigirme)|nueva\s+orden)|"
@@ -91,7 +92,7 @@ _ENTER_SILENT_LISTENING_RE = re.compile(
 )
 
 _RESTORE_SPEECH_FROM_SILENT_RE = re.compile(
-    r"\b(?:vuelve\s+a\s+hablar|ya\s+puedes\s+hablar|puedes\s+volver\s+a\s+hablar|"
+    r"\b(?:quiero\s+que\s+hables|desil[eé]nciate|vuelve\s+a\s+hablar|ya\s+puedes\s+hablar|puedes\s+volver\s+a\s+hablar|"
     r"sal(?:ir)?\s+del\s+(?:modo\s+)?silencio|desactiva(?:r)?\s+(?:el\s+)?(?:modo\s+)?(?:silencio|escucha\s+silenciosa)|"
     r"necesito\s+que\s+me\s+ayudes|hablemos\s+normal|vuelve\s+al\s+modo\s+normal|"
     r"you\s+can\s+talk\s+again|resume\s+speaking|exit\s+silent\s+mode)\b",
@@ -105,6 +106,20 @@ _SINGLE_TURN_SILENT_WAKE_RE = re.compile(
 )
 
 
+def split_voice_restore(text: str) -> tuple[bool, str]:
+    """Separar la reactivación de la orden adjunta sin perder sus argumentos."""
+    raw = text.strip()
+    directed = _EXPLICIT_WAKE_PREFIX_RE.match(raw)
+    body = raw[directed.end():] if directed else raw
+    match = _RESTORE_SPEECH_FROM_SILENT_RE.match(body)
+    if not match or (not directed and not re.match(r"desil[eé]nciate\b", body, re.I)):
+        return False, raw
+    rest = body[match.end():].strip(" ,.:;!?¿¡")
+    rest = re.sub(r"^(?:otra vez|de nuevo|por favor|ahora|ya)\b[ ,.:;!?]*", "", rest, flags=re.I)
+    rest = re.sub(r"^(?:y|e)\s+", "", rest, flags=re.I)
+    return True, rest
+
+
 def parse_silent_listening_command(text: str) -> dict[str, Any] | None:
     """Detecta órdenes naturales para activar o desactivar el modo persistente SILENT_LISTENING (Sección 12)."""
     raw = str(text or "").strip()
@@ -116,7 +131,8 @@ def parse_silent_listening_command(text: str) -> dict[str, Any] | None:
             "enabled": True,
             "reply": "Entendido, permaneceré en escucha silenciosa hasta que vuelvas a dirigirte a mí.",
         }
-    if _EXPLICIT_WAKE_PREFIX_RE.search(raw) and _RESTORE_SPEECH_FROM_SILENT_RE.search(raw):
+    restores, rest = split_voice_restore(raw)
+    if restores and not rest:
         return {
             "action": "silent_listening_mode",
             "enabled": False,
@@ -215,6 +231,8 @@ class ConferenceModeController:
                 self.ptt_active = False
         if silent_listening is not None:
             self.silent_listening = bool(silent_listening)
+            if self.silent_listening:
+                self.ptt_active = False
             if self.silent_listening and not self.activated_at:
                 self.activated_at = time.time()
         if silent_work is not None:
@@ -284,7 +302,7 @@ class ConferenceModeController:
         raw = str(text or "").strip()
 
         # Compuerta persistente SILENT_LISTENING independiente (Sección 12)
-        if self.silent_listening and not self.enabled:
+        if self.silent_listening:
             wants_silent = bool(_SILENT_WORK_REQ_RE.search(raw))
             if source in {"ptt", "button"} or self.ptt_active:
                 if not dry_run:
@@ -314,7 +332,8 @@ class ConferenceModeController:
                     "single_turn_wake": not restores,
                     "reason": "silent_listening_text_restored" if restores else "silent_listening_text_silent",
                 }
-            has_wake = bool(_EXPLICIT_WAKE_PREFIX_RE.search(raw) or _EXPLICIT_INTERVENE_ANYWHERE_RE.search(raw))
+            wake_command, remainder = split_voice_restore(raw)
+            has_wake = bool(wake_command or _EXPLICIT_WAKE_PREFIX_RE.search(raw) or _EXPLICIT_INTERVENE_ANYWHERE_RE.search(raw))
             if not has_wake:
                 if not dry_run:
                     self.ignored_count += 1
@@ -330,7 +349,7 @@ class ConferenceModeController:
                 }
             if not dry_run:
                 self.interventions_count += 1
-            stripped = _EXPLICIT_WAKE_PREFIX_RE.sub("", raw).strip(" ,.:;!?")
+            stripped = remainder if wake_command else _EXPLICIT_WAKE_PREFIX_RE.sub("", raw).strip(" ,.:;!?")
             is_single_turn = bool(_SINGLE_TURN_SILENT_WAKE_RE.search(raw)) and not bool(_RESTORE_SPEECH_FROM_SILENT_RE.search(raw))
             restores = bool(_RESTORE_SPEECH_FROM_SILENT_RE.search(raw))
             if restores and not dry_run:

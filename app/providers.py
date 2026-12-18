@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 import uuid
 import wave
+from contextvars import ContextVar
 from pathlib import Path
 
 import httpx
@@ -22,6 +23,11 @@ from PIL import Image, UnidentifiedImageError
 from . import config
 from .config import Endpoint, Fault
 from .identity import PERSONA
+from .telemetry import record
+
+stt_turn = ContextVar("stt_turn", default="audio")
+stt_topic = ContextVar("stt_topic", default="")
+stt_evidence = ContextVar("stt_evidence", default=None)
 
 _model = None
 _model_lock = threading.Lock()
@@ -53,7 +59,7 @@ _WHISPER_HALLUCINATIONS = {
 _WHISPER_FILLERS = {"ah", "eh", "em", "hm", "hmm", "mm", "mmm", "uh", "um"}
 
 _WHISPER_PROMPT_ES = (
-    "SERAPH. Transcripción literal en español. Vocabulario científico, matemático y de aula."
+    "SERAPH. Bloc de notas, Obsidian, Fotónica, Mach-Zehnder, Enneper, Fourier, Poynting, Lagrangiano, concavidad, equis al cubo."
 )
 
 _GEMINI_STT_SYSTEM_PROMPT = (
@@ -69,7 +75,7 @@ _GEMINI_STT_SYSTEM_PROMPT = (
     "3) Si el hablante llama al asistente («Seraf», «Serap», «Seraph», «Cera», «Zera»), escribe «SERAPH». "
     "Conserva «será» normal en español cuando sea el verbo ser.\n"
     "4) Vocabulario científico frecuente (escríbelo correctamente solo si se pronuncia): "
-    "campo phi (φ), Hamiltoniano, Lagrangiano, espacio de Hilbert, Runge-Kutta, N cuerpos, límite newtoniano, Palmira, Aladin Lite, SymPy.\n"
+    "vector de Poynting, onda electromagnética, irradiancia, vela solar, Serway, campo phi (φ), Hamiltoniano, Lagrangiano, espacio de Hilbert, Runge-Kutta, N cuerpos, límite newtoniano, Palmira, Aladin Lite, SymPy, Manim, transformada de Fourier, helicoide, doble péndulo, teorema de Stokes, centroide, irrotacional, rotacional, vector normal, nabla, rho, ley de Gauss, Poisson, momento de inercia, proyección ortogonal.\n"
     "5) Conserva las repeticiones naturales que realmente pronuncie el hablante; escribe expresiones matemáticas en lenguaje natural SIN delimitadores LaTeX `$`.\n"
     "6) Jamás respondas al usuario ni agregues explicaciones ni comillas."
 )
@@ -145,15 +151,19 @@ async def _transcribe_single_gemini_chunk(pcm_chunk: bytes) -> str:
         if m and m not in ordered and _gemini_stt_cooldown_until.get(m, 0.0) <= now:
             ordered.append(m)
     if not ordered:
-        ordered = list(dict.fromkeys(config.GEMINI_STT_FALLBACK_MODELS))
+        raise Fault("Los modelos de transcripción están en espera temporal.")
 
     dur_s = len(pcm_chunk) / 32000.0
-    per_try_timeout = 5.5 if dur_s <= 12.0 else 10.5
+    deadline = time.monotonic() + min(10.0, 5.5 + dur_s * 0.25)
     last_err = ""
     for model_name in ordered:
+        started = time.monotonic()
+        remaining = deadline - started
+        if remaining < 0.5:
+            break
         try:
             cfg_kwargs: dict = {
-                "system_instruction": _GEMINI_STT_SYSTEM_PROMPT,
+                "system_instruction": _GEMINI_STT_SYSTEM_PROMPT + stt_topic.get(),
                 "temperature": 0.0,
                 "max_output_tokens": 1800,
             }
@@ -168,16 +178,21 @@ async def _transcribe_single_gemini_chunk(pcm_chunk: bytes) -> str:
                     ],
                     config=types.GenerateContentConfig(**cfg_kwargs),
                 ),
-                timeout=per_try_timeout,
+                timeout=remaining,
             )
             raw = str(getattr(resp, "text", "") or "").strip()
+            record(stt_turn.get(), "stt_provider", (time.monotonic() - started) * 1000, "ok", model_name)
             return sanitize_stt_transcript(raw)
         except Exception as exc:
+            record(stt_turn.get(), "stt_provider", (time.monotonic() - started) * 1000,
+                   "error", f"{model_name}:{type(exc).__name__}:{getattr(exc, 'code', '')}")
             err_s = str(exc)
             last_err = err_s[:180]
             if "429" in err_s or "RESOURCE_EXHAUSTED" in err_s:
                 _gemini_stt_cooldown_until[model_name] = time.monotonic() + 90.0
-            elif "503" in err_s or "UNAVAILABLE" in err_s or isinstance(exc, asyncio.TimeoutError):
+            elif isinstance(exc, asyncio.TimeoutError):
+                _gemini_stt_cooldown_until[model_name] = time.monotonic() + 8.0
+            elif "503" in err_s or "UNAVAILABLE" in err_s:
                 _gemini_stt_cooldown_until[model_name] = time.monotonic() + 120.0
             elif "404" in err_s or "NOT_FOUND" in err_s:
                 _gemini_stt_cooldown_until[model_name] = time.monotonic() + 3600.0
@@ -216,14 +231,8 @@ async def transcribe_gemini_audio(pcm: bytes) -> str:
     ordered_texts: list[str] = []
     for idx, res in enumerate(results):
         if isinstance(res, Exception):
-            # Respaldo local por fragmento si un tramo puntual falló en la nube -> jamás perder ese fragmento
-            if _whisper_local.available():
-                try:
-                    fb_txt = await asyncio.to_thread(_whisper_local.transcribe_pcm, chunks[idx]["pcm"])
-                    if fb_txt:
-                        ordered_texts.append(fb_txt)
-                except Exception:
-                    pass
+            # Nunca entregar silenciosamente una transcripción parcial como si estuviera completa.
+            ordered_texts.append(await _local_stt(chunks[idx]["pcm"]))
         else:
             _, txt = res
             if txt:
@@ -333,7 +342,7 @@ class _WhisperLocalBackend:
                     "-sns",
                     "-nth", "0.60",
                     "-nf",
-                    "-mc", "0",
+                    "-mc", "128",
                     "--prompt", _WHISPER_PROMPT_ES,
                     "--inference-path", "/inference",
                 ]
@@ -396,7 +405,7 @@ class _WhisperLocalBackend:
         # Usar opener sin proxy para loopback 127.0.0.1
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with opener.open(req, timeout=30) as resp:
+            with opener.open(req, timeout=min(18, 6 + len(pcm) / 32000)) as resp:
                 payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
             raise Fault(f"Whisper local no pudo transcribir el turno: {exc}") from exc
@@ -427,6 +436,24 @@ def local_transcript(pcm: bytes) -> str:
     return " ".join(x for x in phrases if x).strip()
 
 
+async def _local_stt(pcm: bytes, *, allow_vosk: bool = True) -> str:
+    backends = []
+    if _whisper_local.available():
+        backends.append(("whisper", _whisper_local.transcribe_pcm))
+    if allow_vosk:
+        backends.append(("vosk", local_transcript))
+    for name, transcribe in backends:
+        started = time.monotonic()
+        try:
+            text = await asyncio.to_thread(transcribe, pcm)
+        except (Fault, OSError, RuntimeError) as exc:
+            record(stt_turn.get(), "stt_provider", (time.monotonic() - started) * 1000, "error", name)
+            continue
+        record(stt_turn.get(), "stt_provider", (time.monotonic() - started) * 1000, "ok", name)
+        return text
+    raise Fault("No pude transcribir el audio con los motores disponibles.")
+
+
 def jpeg_url(data: bytes) -> str:
     try:
         with Image.open(io.BytesIO(data)) as photo:
@@ -436,6 +463,99 @@ def jpeg_url(data: bytes) -> str:
     except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
         raise Fault("El archivo recibido no es una captura JPEG válida.") from exc
     return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+
+
+def _boost_quiet_speech(pcm: bytes) -> bytes:
+    """Ganancia acotada después de la detección de voz. Conserva margen para los picos."""
+    import numpy as np
+
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
+    peak = float(np.max(np.abs(samples), initial=0))
+    if not 0 < peak < 16000:
+        return pcm
+    return (samples * min(8.0, 16000 / peak)).astype("<i2").tobytes()
+
+
+def scientific_vocabulary(context: str) -> str:
+    """Solo términos conocidos, sin transferir el enunciado anterior al siguiente audio."""
+    groups = (
+        (r"concav|derivada|tangente|inflexi[oó]n", "concavidad, puntos de inflexión, recta tangente"),
+        (r"superficie|param[eé]tric|geometr[ií]a diferencial", "Enneper, helicoide, Möbius, trayectoria paramétrica"),
+        (r"fot[oó]nica|interfer[oó]metro|difracci[oó]n", "Mach-Zehnder, Fraunhofer, rendija, coherencia óptica"),
+        (r"divergencia|gauss|stokes|integral|superficie|campo|rotacional|densidad", "divergencia, irrotacional, flujo, nabla, Gauss, Stokes, dS, dV, rho, phi"),
+        (r"centroide|inercia|octante|superficie", "centroide, momento de inercia, densidad, área, superficie, primer octante"),
+        (r"p[eé]ndulo|lagrang|mec[aá]nica", "Lagrangiano, péndulo, ángulos, velocidades, Euler-Lagrange"),
+        (r"se[nñ]al|frecuencia|fourier|espectro", "Fourier, aperiódica, senos, cosenos, integral inversa"),
+    )
+    terms = [v for pattern, v in groups if re.search(pattern, context, re.I)]
+    return ("\nTema del dictado: " + ". ".join(terms) + ". Solo desambigua homófonos. No agregues palabras ni cambies signos o cifras.") if terms else ""
+
+
+def coherent_dictation(text: str) -> str:
+    """Corregir con indicios de la intervención, sin imponer un tema anterior."""
+    from .cognitive.speech_hypotheses import restore_terms
+    text = restore_terms(text)
+    if re.search(r"\b(?:derivadas?|inflexi[oó]n|recta tangente|c[aá]lculo diferencial)\b", text, re.I):
+        text = re.sub(r"\bcon\s+[ck]a?[bv]idad\b", "concavidad", text, flags=re.I)
+    if re.search(r"\b(?:fot[oó]nica|interfer[oó]metros?|[oó]ptica|difracci[oó]n)\b", text, re.I):
+        text = re.sub(r"\bmach[ -]zender\b", "Mach-Zehnder", text, flags=re.I)
+        text = re.sub(r"\binterfer\s+encias?\b", lambda m: re.sub(r"\s+", "", m[0]), text, flags=re.I)
+    text = re.sub(r"\b(superficie\s+(?:minimal\s+)?(?:de\s+)?)(?:n\s+per|en[eé]\s*per|en\s+per)\b", r"\1Enneper", text, flags=re.I)
+    if re.search(r"\b(?:p[eé]ndulo|cin[eé]tica|hamiltoniano|euler|mec[aá]nica|acci[oó]n estacionaria)\b", text, re.I):
+        text = re.sub(r"\b(?:el\s+)?la\s+granja\s+no\b(?!(?:\s+es|\s+tiene)\b)", "el lagrangiano", text, flags=re.I)
+        text = re.sub(r"\b(?:la\s+granjiano|lagranjiano|lagranjano)\b", "lagrangiano", text, flags=re.I)
+    if re.search(r"\b(?:se[nñ]al|senos|cosenos|frecuencias|arm[oó]nicos|espectro)\b", text,re.I):
+        text = re.sub(r"\b(?:plataforma|transformada|trasformada) de (?:furia(?: list)?|furier|fourier)\b", "transformada de Fourier", text, flags=re.I)
+    return text
+
+
+async def _recognize_with_fallback(pcm: bytes) -> str:
+    """Race candidates with a short grace period, then compare actual transcripts."""
+    from .cognitive.speech_hypotheses import choose, evaluate, facts
+    remote = asyncio.create_task(transcribe_gemini_audio(pcm))
+    tasks = {remote}
+    candidates = []
+    seconds = len(pcm) / 32000
+    has_local = _whisper_local.available()
+    try:
+        # Skip speculative CPU work for a quick, usable response. At most one
+        # local decode per segment, even if the remote service times out.
+        if has_local:
+            early, _ = await asyncio.wait(tasks, timeout=0.35)
+            if not early or remote.exception() or evaluate("gemini", remote.result(), seconds).uncertain:
+                tasks.add(asyncio.create_task(_local_stt(pcm, allow_vosk=False)))
+        while tasks:
+            done, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if task.cancelled() or task.exception() is not None:
+                    continue
+                name = "gemini" if task is remote else "whisper"
+                candidates.append(evaluate(name, task.result(), seconds, stt_topic.get()))
+            if not candidates or not tasks:
+                continue
+            first = choose(candidates)
+            if not first.text:
+                continue
+            # Reserve time to contrast an unusually short, broken or local
+            # candidate. A clear cloud result needs no second full decode.
+            grace = 1.25 if first.uncertain else (0.58 if first.provider == "whisper" else 0.07)
+            if not (await asyncio.wait(tasks, timeout=grace))[0]:
+                break
+        if candidates:
+            best = choose(candidates)
+            record(stt_turn.get(), "stt_selected", 0, "ok", best.provider)
+            stt_evidence.set({"original": best.text, "provider": best.provider,
+                              "uncertain": best.uncertain, "candidates": [h.text for h in candidates],
+                              "disagreement": len({facts(h.text) for h in candidates if h.text}) > 1})
+            return best.text
+        if (config.VOSK_PATH / "am/final.mdl").is_file():
+            record(stt_turn.get(), "stt_selected", 0, "ok", "vosk")
+            return await asyncio.to_thread(local_transcript, pcm)
+        raise Fault("No pude completar la transcripción.")
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class Providers:
@@ -499,15 +619,46 @@ class Providers:
 
     async def text_stream(self, question, profile, history, system_prompt: str | None = None):
         service, body = self.completion(question, profile, history, system_prompt=system_prompt)
+        if service.kind == "local":
+            from .cognitive.local_reasoning import local_endpoint
+            # Desktop runs uvicorn directly. A cloud quota error must still
+            # leave a working text model even when app.launch wasn't used.
+            async with local_endpoint() as (url, headers):
+                if headers:
+                    # Budget prior context first. Never omit the end of a request,
+                    # which can change the object, add a step or revoke an action.
+                    room = max(0, 6500 - len(question))
+                    recent = []
+                    for message in reversed(body["messages"][1:-1]):
+                        value = str(message["content"])
+                        if len(value) > room:
+                            break
+                        recent.append({"role":message["role"], "content":value})
+                        room -= len(value)
+                    body["messages"] = [
+                        {"role":"system", "content":str(body["messages"][0]["content"])[:1800]},
+                        *reversed(recent), {"role":"user", "content":question}]
+                    body["max_tokens"] = 580
+                async for item in self._stream_completion(service, body, url, headers):
+                    yield item
+            return
+        headers = {"Authorization": f"Bearer {service.key}"} if service.key else {}
+        async for item in self._stream_completion(service, body, service.url, headers):
+            yield item
+
+    async def _stream_completion(self, service, body, url, headers):
         body["stream"] = True
         if service.url == "https://api.openai.com/v1" and not service.key:
             raise Fault("Falta la clave del proveedor de texto en el servidor.")
-        headers = {"Authorization": f"Bearer {service.key}"} if service.key else {}
         count = 0
         ended = False
         try:
-            async with self.http.stream("POST", service.url+"/chat/completions", json=body, headers=headers) as response:
+            async with self.http.stream("POST", url+"/chat/completions", json=body, headers=headers) as response:
                 if not response.is_success:
+                    if service.kind == "local" and response.status_code in (400, 413):
+                        detail = (await response.aread()).lower()
+                        if b"context" in detail or response.status_code == 413:
+                            raise Fault("El dictado supera la capacidad del modelo local. Lo conservé completo en la transcripción.")
                     raise Fault(f"El proveedor de texto devolvió HTTP {response.status_code}.")
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
@@ -552,8 +703,10 @@ class Providers:
             return ""
 
     async def transcribe(self, pcm: bytes, *, privacy_local_only: bool = False) -> str:
+        stt_evidence.set(None)
         if not _pcm_has_clear_speech(pcm):
             return ""
+        pcm = _boost_quiet_speech(pcm)
         service = config.STT
         # 1. Motor principal nivel LLM (Gemini Audio nativo): máxima fidelidad ortográfica, acento natural y vocabulario científico
         if (
@@ -561,24 +714,19 @@ class Providers:
             and service.kind in {"gemini", "auto"}
             and config.GEMINI_API_KEY
         ):
-            try:
-                return await transcribe_gemini_audio(pcm)
-            except Fault:
-                # Respaldo automático local (Whisper -> Vosk) sin interrumpir la conversación
-                pass
+            return coherent_dictation(await _recognize_with_fallback(pcm))
         # 2. Respaldo local de alta precisión (whisper-server.exe + ggml-base.bin)
         if service.kind in {"gemini", "auto", "whisper"} or (
             service.kind == "vosk"
             and _whisper_local.available()
             and os.getenv("SERAPH_STT_PROVIDER", "").strip().lower() != "vosk"
         ):
-            if _whisper_local.available():
-                try:
-                    return await asyncio.to_thread(_whisper_local.transcribe_pcm, pcm)
-                except Fault:
-                    if service.kind == "whisper" and not (config.VOSK_PATH / "am/final.mdl").is_file():
-                        raise
-            return await asyncio.to_thread(local_transcript, pcm)
+            raw = await _local_stt(pcm, allow_vosk=service.kind != "whisper" or (config.VOSK_PATH / "am/final.mdl").is_file())
+            from .cognitive.speech_hypotheses import evaluate
+            hearing = evaluate("local", raw, len(pcm)/32000, stt_topic.get())
+            stt_evidence.set({"original": raw, "provider": "local", "uncertain": hearing.uncertain,
+                              "candidates": [raw], "disagreement": False})
+            return coherent_dictation(raw)
         if service.kind == "vosk":
             return await asyncio.to_thread(local_transcript, pcm)
         file = io.BytesIO()

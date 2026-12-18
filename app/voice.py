@@ -140,7 +140,7 @@ class Microphone:
                 confidence=0.58,
                 start_secs=0.096,
                 stop_secs=stop_secs,
-                min_volume=0.22,
+                min_volume=0.15,
             )
         )
         vad.set_sample_rate(16000)
@@ -158,7 +158,7 @@ class Microphone:
                     confidence=0.58,
                     start_secs=0.096,
                     stop_secs=new_secs,
-                    min_volume=0.22,
+                    min_volume=0.15,
                 )
             )
         except Exception:
@@ -227,10 +227,10 @@ class Microphone:
 
         if self.segment is None:
             rms_bg = _pcm16_rms(packet)
-            if state != VADState.SPEAKING:
+            if state == VADState.QUIET:
                 self.noise_floor.update(rms_bg, is_voiced=False)
             self.lead.append((packet, analysis_ms))
-            if state == VADState.SPEAKING and rms_bg >= max(0.009, self.noise_floor.noise_rms * 1.65):
+            if state == VADState.SPEAKING and rms_bg >= max(0.004, self.noise_floor.noise_rms * 1.45):
                 self.segment = bytearray(b"".join(item[0] for item in self.lead))
                 self.elapsed_vad = sum(item[1] for item in self.lead)
                 self.lead.clear()
@@ -252,7 +252,7 @@ class Microphone:
             self.segment.extend(packet)
             self.elapsed_vad += analysis_ms
             rms = _pcm16_rms(packet)
-            if state == VADState.SPEAKING and rms >= max(0.011, self.noise_floor.noise_rms * 1.55):
+            if state == VADState.SPEAKING and rms >= max(0.004, self.noise_floor.noise_rms * 1.35):
                 self._voiced_frames += 1
                 self._quiet_tail_frames = 0
                 self._fast_checked_burst = False
@@ -265,11 +265,11 @@ class Microphone:
                 if rms < self.noise_floor.noise_rms * 1.3:
                     self.noise_floor.update(rms, is_voiced=False)
 
-            # Emisión incremental no destructiva cada ~20 s (o forzada a los 25 s) en dictados largos (60–180 s):
+            # Emisión incremental no destructiva cada ~10 s (o forzada a los 15 s) en dictados largos (60–180 s):
             # registra offset exacto para que el cierre `end` JAMÁS vuelva a transcribir este rango (0 % duplicación).
             seg_len = len(self.segment)
             unemitted = seg_len - self._last_chunk_emit_bytes
-            if (unemitted >= int(16000 * 2 * 20) and self._quiet_tail_frames >= 3) or unemitted >= int(16000 * 2 * 25):
+            if (unemitted >= int(16000 * 2 * 10) and self._quiet_tail_frames >= 3) or unemitted >= int(16000 * 2 * 15):
                 has_ov = self._last_chunk_emit_bytes > 0
                 start_b = max(0, self._last_chunk_emit_bytes - (_CHUNK_OVERLAP_BYTES if has_ov else 0))
                 chunk_slice = bytes(self.segment[start_b:seg_len])
@@ -317,6 +317,9 @@ class Microphone:
                 raw_snap = bytes(self.segment)
                 cls = classify_audio_segment(raw_snap, noise_floor_rms=self.noise_floor.noise_rms)
                 self.last_audio_classification = cls.to_dict()
+                if not self._last_chunk_emit_bytes and cls.sound_type in {"notification_tone", "mouse_click", "keyboard_tap"}:
+                    self.flush()
+                    return "filtered_noise", b""
                 if cls.is_speech:
                     # Emitir solo la cola no transcrita si hubo chunks incrementales previos
                     tail_snap, meta = self._slice_untranscribed_tail()

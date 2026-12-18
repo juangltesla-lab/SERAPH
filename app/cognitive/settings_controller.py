@@ -162,14 +162,16 @@ def parse_settings_fast_command(text: str) -> dict[str, Any] | None:
         }
 
     # 1. Cámara ON / OFF (sin confundir con "¿qué ves en la cámara?")
-    if re.fullmatch(r"(?:activa(?:r)?|enciende|encender|prende|prender|abre|abrir|habilita(?:r)?)\s+(?:la\s+)?camara", q):
+    q = re.sub(r"^(?:ok(?:ay)?[,\s]+)?(?:puedes|podrias)\s+(?:ir\s+)?", "", q)
+    q = re.sub(r"[,\s]+por favor[?.!]*$", "", q)
+    if re.fullmatch(r"(?:activa(?:r)?|enciende|encender|encendiendo|activando|prende|prender|abre|abrir|habilita(?:r)?)\s+(?:la\s+)?camara", q):
         return {
             "action": "settings_apply",
             "setting": "camera",
             "value": True,
             "intent_class": "ACTION",
             "requires_ack": True,
-            "reply": "Activando la cámara.",
+            "reply": "Cámara activa.",
         }
     if re.fullmatch(r"(?:apaga(?:r)?|desactiva(?:r)?|cierra|cerrar|deshabilita(?:r)?)\s+(?:la\s+)?camara", q):
         return {

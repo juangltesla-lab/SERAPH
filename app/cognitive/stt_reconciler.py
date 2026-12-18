@@ -166,6 +166,13 @@ def reconcile_stt_transcript(
                 selected_alt_idx = idx
                 repairs.append({"kind": "stt_alternative_selected", "from": raw, "to": alt_s})
 
+    if input_source == "voice":
+        from .speech_hypotheses import restore_terms
+        restored = restore_terms(working, entity_hints)
+        if restored != working:
+            repairs.append({"kind": "contextual_phonetics", "from": working, "to": restored})
+            working = restored
+
     # 2. Reparaciones ortográficas/fonéticas verificadas de nombres propios y errores ASR conocidos
     for pat, repl, tag in _PROPER_NOUN_REPAIRS:
         if pat.search(working):
