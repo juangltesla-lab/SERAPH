@@ -40,6 +40,7 @@ class _DummySession:
         from app.session import Session
 
         self._impl = Session.__new__(Session)
+        self._impl.privacy_local_only = True
         self._impl._sci3d_store = ScientificSceneSessionStore()
         self._impl.math_studio_scene = None
         self._impl.turn = "sel-rigor-1"

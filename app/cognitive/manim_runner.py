@@ -169,19 +169,72 @@ class SeraphDynamicScene(ThreeDScene):
 """
 
 
+def lesson_python():
+    return config.HOME / "manim-v1" / "Scripts" / "python.exe"
+
+
 class ManimIsolatedRunner:
     def __init__(self):
         self._active_proc: asyncio.subprocess.Process | None = None
+        self._render_lock = asyncio.Lock()
+
+    async def render_lesson(self, lesson, timeout_s=100):
+        import tempfile
+
+        if not lesson_python().is_file():
+            return {"ok": False, "error": "No se encontró el entorno de Manim."}
+        renderer = Path(__file__).with_name("lesson_render.py")
+        payload = {k: lesson[k] for k in ("title", "legend", "equation", "duration", "frames")}
+        data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
+        key = hashlib.sha256(renderer.read_bytes()+data).hexdigest()[:24]
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        dest = CACHE_DIR / f"lesson_{key}.mp4"
+        response = {"ok": True, "url": f"/api/lessons/{key}.mp4", "path": str(dest)}
+        if dest.is_file() and dest.stat().st_size > 1000:
+            return dict(response, cached=True)
+        async with self._render_lock:
+            if dest.exists():
+                return dict(response, cached=True)
+            with tempfile.TemporaryDirectory(dir=CACHE_DIR, prefix="render_") as temp:
+                directory = Path(temp)
+                (directory / "data.json").write_bytes(data)
+                env = {k:v for k,v in os.environ.items() if k.upper() in {
+                    "SYSTEMROOT","WINDIR","PATH","LOCALAPPDATA","APPDATA","USERPROFILE","TEMP","TMP","SYSTEMDRIVE"
+                }}
+                env["PATH"] = str(lesson_python().parent) + os.pathsep + env.get("PATH", "")
+                proc = await asyncio.create_subprocess_exec(
+                    str(lesson_python()), "-I", "-X", "utf8", str(renderer), "data.json",
+                    env=env, cwd=temp, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+                    creationflags=getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0))
+                try:
+                    _, err = await asyncio.wait_for(proc.communicate(), timeout_s)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+                    raise
+                marker = directory / "output.txt"
+                if proc.returncode or not marker.exists():
+                    return {"ok": False, "error": err.decode("utf8", "replace")[-500:]}
+                movie = Path(marker.read_text(encoding="utf8")).resolve()
+                if not movie.is_relative_to(directory.resolve()) or movie.suffix != ".mp4" or movie.stat().st_size < 1000:
+                    return {"ok": False, "error": "Manim no produjo un vídeo válido."}
+                movie.replace(dest)
+                return dict(response, cached=False)
 
     def status(self) -> dict[str, Any]:
         has_manim = importlib.util.find_spec("manim") is not None
         ffmpeg_path = shutil.which("ffmpeg")
         latex_path = shutil.which("xelatex") or shutil.which("pdflatex")
-        ready = bool(has_manim and ffmpeg_path)
+        isolated = lesson_python().is_file() and (config.HOME / "manim-v1/Lib/site-packages/manim").is_dir()
+        ff_isolated = isolated and any((config.HOME / "manim-v1/Lib/site-packages/imageio_ffmpeg/binaries").glob("ffmpeg*.exe"))
+        ready = bool((has_manim and ffmpeg_path) or ff_isolated)
         return {
             "available": ready,
-            "manim_installed": has_manim,
-            "ffmpeg_installed": bool(ffmpeg_path),
+            "lesson_renderer": bool(ff_isolated),
+            "native_renderer": bool(has_manim and ffmpeg_path),
+            "manim_installed": has_manim or isolated,
+            "ffmpeg_installed": bool(ffmpeg_path or ff_isolated),
             "latex_installed": bool(latex_path),
             "supports_dynamic_synthesis": True,
             "primitives": ["ThreeDScene", "Surface", "ParametricFunction", "ValueTracker", "always_redraw", "Transform", "TransformMatchingTex"],
@@ -227,7 +280,9 @@ class ManimIsolatedRunner:
             return {"ok": False, "error": f"Script Manim rechazado por validación AST: {exc}", "script": code}
 
         st = self.status()
-        if not st["available"]:
+        if not st["native_renderer"]:
+            if st["lesson_renderer"]:
+                return {"ok": False, "synthesized": True, "script": code, "error": "El entorno de Manim acepta trazados numéricos del laboratorio. No se ejecutó este script externo."}
             return {
                 "ok": False,
                 "available": False,

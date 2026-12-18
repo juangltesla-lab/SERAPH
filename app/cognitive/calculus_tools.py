@@ -83,6 +83,11 @@ def register_calculus_tools(registry: Any, ToolSpec: Any) -> None:
         st.show_critical = True
         st.show_inflection = True
         st.show_asymptotes = True
+        if args.get("show_tangent"):
+            st.show_tangent = True
+            if args.get("animate_tangent"):
+                st.animation = {"active": True, "param": "x0", "from": st.xmin, "to": st.xmax,
+                                "speed": 0.8, "direction": "pingpong"}
         payload = await asyncio.to_thread(analyze_and_build_workbench, st)
         _commit_state(ctx, st, payload)
         num = payload.get("numeric", {})

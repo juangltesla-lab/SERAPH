@@ -690,6 +690,15 @@ class UniversalScientificSpeechEngine:
                 })
             return res
 
+        if eff_lang == "es":
+            authorized = re.sub(r"(?<=\d)(?=m\s*/\s*s(?:²|\^|2))", " ", authorized)
+            # Interpretar las unidades antes de que SRE convierta la barra en una palabra.
+            authorized = re.sub(
+                r"(?<![A-Za-z])(?:\\(?:text|mathrm)\s*\{\s*)?m\s*/\s*s(?:\s*\})?\s*(?:²|\^\s*\{?2\}?|2)(?!\w)",
+                "metros por segundo al cuadrado", authorized,
+            )
+            authorized = re.sub(r"\bm\s+barra(?:\s+oblicua)?\s+s\s+al\s+cuadrado\b",
+                                "metros por segundo al cuadrado", authorized, flags=re.I)
         stage_raw = symbol_context_registry.apply_to_speech(
             authorized,
             symbol_context=symbol_context,
@@ -706,6 +715,17 @@ class UniversalScientificSpeechEngine:
             if not latex_body:
                 return " "
             formulas_processed += 1
+            if eff_lang == "es" and latex_body.endswith("metros por segundo al cuadrado"):
+                unit = "metros por segundo al cuadrado"
+                value = latex_body.removesuffix(unit).rstrip(" ,\\;~")
+                # No enviar las palabras de la unidad al lector de símbolos matemáticos.
+                if not value:
+                    return f" {unit} "
+                value = re.sub(r"(?<=\d)\s*\\times\s*(?=10\s*\^)", r"\\cdot ", value)
+                latex_body = value
+                suffix = " " + unit
+            else:
+                suffix = ""
             try:
                 spoken_math, meta = latex_to_speech_via_sre(
                     latex_body,
@@ -716,10 +736,12 @@ class UniversalScientificSpeechEngine:
                 if meta.get("sre_ok"):
                     sre_used += 1
                 if spoken_math:
-                    return f" {spoken_math} "
+                    if suffix:
+                        spoken_math = re.sub(r"(?<=\d) (?:punto|cruz) (?=10\b)", " por ", spoken_math)
+                    return f" {spoken_math}{suffix} "
             except Exception:
                 pass
-            return " " + summarize_complex_equation_natural(latex_body, None, lang=eff_lang) + " "
+            return " " + summarize_complex_equation_natural(latex_body, None, lang=eff_lang) + suffix + " "
 
         stage_math = _LATEX_BLOCK_RE.sub(lambda m: _replace_math(m, is_block=True), stage_raw)
         stage_math = _LATEX_INLINE_RE.sub(lambda m: _replace_math(m, is_block=False), stage_math)

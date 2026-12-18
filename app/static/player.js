@@ -55,6 +55,19 @@ export function speakBrowserFallback(text, lang = "es") {
 export function player({ gainValue, start, end, failure, drained, autoDuckEnabled = false }) {
   let ctx, gain, meter, samples, chain = Promise.resolve(), epoch = 0, count = 0, cursor = 0, current = null;
   let paused = false;
+  let listeningHold = false;
+
+  // Pausa reversible: conservar el reloj, nodos que ya suenan y paquetes futuros.
+  async function holdForSpeech(hold) {
+    if (hold) {
+      if (!ctx || paused || !count || listeningHold) return;
+      listeningHold = true;
+      try { await ctx.suspend(); } catch { listeningHold = false; }
+    } else if (listeningHold) {
+      listeningHold = false;
+      if (!paused && ctx?.state === "suspended") await ctx.resume();
+    }
+  }
   let ducked = false;
   let duckEnabled = Boolean(autoDuckEnabled);
   let duckRestoreTimer = null;
@@ -80,10 +93,10 @@ export function player({ gainValue, start, end, failure, drained, autoDuckEnable
       meter.connect(ctx.destination);
       volume();
     }
-    if (ctx.state === "suspended" && !paused) {
+    if (ctx.state === "suspended" && !paused && !listeningHold) {
       await ctx.resume();
     }
-    if (!paused && ctx.state !== "running") {
+    if (!paused && !listeningHold && ctx.state !== "running") {
       const err = new Error("El navegador bloqueó la reproducción automática hasta que interactúes con la pantalla.");
       err.playbackReason = "autoplay_blocked";
       throw err;
@@ -193,6 +206,7 @@ export function player({ gainValue, start, end, failure, drained, autoDuckEnable
   }
 
   function stop() {
+    listeningHold = false;
     epoch++;
     chain = Promise.resolve();
     count = 0;
@@ -546,6 +560,7 @@ export function player({ gainValue, start, end, failure, drained, autoDuckEnable
     getPlaybackClock,
     playSample,
     togglePause,
+    holdForSpeech,
     stop,
     volume,
     duck,

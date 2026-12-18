@@ -1709,14 +1709,22 @@ def compose_dsl_from_prompt(text: str, *, request_id: str = "") -> dict[str, Any
 
     # 4. Escenas dinámicas 2D nuevas NO en catálogo (PRUEBA I)
     # 4a. Suma de vectores 2D
-    if re.search(r"\b(?:vector(?:es)?)\b", q):
+    if re.search(r"\bvectores?\b", q) and not re.search(
+        r"\b(?:poynting|pointing|electromagnet\w*|campo|normal|tangente|producto|resta|3d|tridimensional)\b"
+        r"|\bno\s+(?:quiero\s+)?(?:una?\s+)?(?:suma|vector)", q
+    ):
         pairs = re.findall(r"\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)", q)
-        p = {}
-        if len(pairs) >= 1:
-            p["ux"], p["uy"] = float(pairs[0][0]), float(pairs[0][1])
-        if len(pairs) >= 2:
-            p["vx"], p["vy"] = float(pairs[1][0]), float(pairs[1][1])
-        return build_dynamic_cartesian_scene(kind="vectors_sum", params=p, request_id=req)
+        addition = re.search(r"\b(?:sumar?|suma(?:los|me)|adicion|resultante|mas)\b|\+", q)
+        if len(pairs) == 2 and (addition or re.search(r"\bvectores\b", q)):
+            (ux, uy), (vx, vy) = pairs
+            return build_dynamic_cartesian_scene(
+                kind="vectors_sum",
+                params={"ux": float(ux), "uy": float(uy), "vx": float(vx), "vy": float(vy)},
+                request_id=req,
+            )
+        if not pairs and addition and re.search(r"\b(?:ejemplo|demostracion|ilustra|muestra|explica)\w*\b", q):
+            return build_dynamic_cartesian_scene(kind="vectors_sum", params={}, request_id=req)
+        return None
 
     # 4b. Circunferencia + polígono inscrito / ángulo
     if re.search(r"\b(?:circunferencia|circulo)\b", q) and re.search(r"\b(?:radio|inscrit|triangulo|hexagono|pentagono|cuadrado|poligono|angulo|unitario)\b", q):

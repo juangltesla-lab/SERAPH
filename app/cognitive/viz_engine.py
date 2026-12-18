@@ -2082,6 +2082,9 @@ def compile_visualization_spec(
         result = _compile_vector_field_2d(spec, sid, param_overrides)
     elif engine in {"ode_system", "phase_portrait"}:
         result = _compile_ode_system(spec, sid, param_overrides)
+    elif engine in {"chirp", "single_slit"}:
+        from .wave_models import compile_wave
+        result = compile_wave(spec, sid, param_overrides)
     elif engine in {"fourier_generative", "fourier_aperiodic"}:
         from .scientific_spec import compile_fourier_generative_simulation
         result = compile_fourier_generative_simulation(
@@ -2156,6 +2159,11 @@ def infer_dynamic_viz_from_question(
     if not q_raw or is_conversational_modifier(q_raw):
         return None
     q = q_raw.lower().replace("²", "^2").replace("³", "^3")
+    from .grounded_requests import model_for
+    requested = model_for(q)
+    if requested in {"single_slit", "chirp"}:
+        return compile_visualization_spec({"engine": requested, "prompt": question},
+                                          sim_id=sim_id, param_overrides=parameters)
 
     # 1. Radiación de Hawking / Agujero negro de Schwarzschild (o mención de agujero negro + temperatura/masa/horizonte)
     if any(k in q for k in ("hawking", "agujero negro", "agujeros negros", "black hole", "schwarzschild", "horizonte de eventos")):

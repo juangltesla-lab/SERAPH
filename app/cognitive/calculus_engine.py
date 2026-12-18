@@ -1035,6 +1035,25 @@ def _build_limits_lab(
     }
 
 
+def _check_derivatives(expr, d1, d2, symbol, lo, hi):
+    """Cross-check the CAS curves independently at interior samples, not the prose."""
+    try:
+        x = np.linspace(float(lo), float(hi), 19)[1:-1]
+        h = 1e-4 * np.maximum(1., np.abs(x))
+        fn = sp.lambdify(symbol, expr, modules=["numpy"])
+        with np.errstate(all="ignore"):
+            low, mid, high = fn(x-h), fn(x), fn(x+h)
+            ref1 = (high-low)/(2*h)
+            ref2 = (high-2*mid+low)/(h*h)
+            a, b = sp.lambdify(symbol, (d1, d2), modules=["numpy"])(x)
+            valid = np.isfinite(a) & np.isfinite(b) & np.isfinite(ref1) & np.isfinite(ref2)
+            agree = np.isclose(ref1, a, rtol=2e-4, atol=1e-6) & np.isclose(ref2, b, rtol=2e-3, atol=1e-5)
+        count = int(np.count_nonzero(valid))
+        return {"samples": count, "passed": bool(count >= 5 and np.all(agree[valid]))}
+    except (ValueError, TypeError, ArithmeticError, NameError, NotImplementedError):
+        return {"samples": 0, "passed": False}
+
+
 def analyze_and_build_workbench(state: CalculusWorkbenchState) -> dict[str, Any]:
     """Ejecuta el análisis simbólico + numérico completo de `state` y genera todo el payload visual y pedagógico."""
     t0 = time.perf_counter()
@@ -1599,6 +1618,7 @@ def analyze_and_build_workbench(state: CalculusWorkbenchState) -> dict[str, Any]
     return {
         "ok": True,
         "mode": "single_variable_2d",
+        "derivative_check": _check_derivatives(expr_sub, f1, f2, x_sym, state.xmin, state.xmax),
         "lab_mode": state.lab_mode if state.lab_mode in VALID_LAB_MODES else "explore",
         "state": state.to_dict(),
         "symbolic": {

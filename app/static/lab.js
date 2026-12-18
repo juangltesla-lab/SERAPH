@@ -419,6 +419,31 @@ function mountScene3D(host, sceneData) {
  * - `trailCanvas`: estelas incrementales dibujadas en O(N) por cuadro (solo se reconstruyen al hacer scrub o ciclo).
  * Mide y expone `first_draw_ms`, `avg_frame_ms` y `p95_frame_ms` en atributos de datos para diagnóstico reproducible.
  */
+function mountSignalScan(host, sim) {
+  appendSafeSvg(host, sim.svg);
+  const svg = host.querySelector("svg");
+  if (!svg) return null;
+  const cursor = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  cursor.setAttribute("stroke", "#effffe");
+  cursor.setAttribute("stroke-width", "2");
+  svg.append(cursor);
+  let raf = 0, elapsed = 0, last = 0;
+  function tick(now) {
+    if (last) elapsed += now - last;
+    last = now;
+    const x = 40 + 820 * ((elapsed / (1000 * sim.playback.duration)) % 1);
+    cursor.setAttribute("d", `M${x} 38V185 M${x} 395V562`);
+    raf = requestAnimationFrame(tick);
+  }
+  function setRunning(flag) {
+    cancelAnimationFrame(raf);
+    last = 0;
+    if (flag) raf = requestAnimationFrame(tick);
+  }
+  setRunning(sim.running);
+  return { setRunning, destroy() { setRunning(false); } };
+}
+
 function mountFourierPlayback(host, sim, { onFrameSync } = {}) {
   const frames = Array.isArray(sim?.playback?.frames) && sim.playback.frames.length
     ? sim.playback.frames
@@ -2662,6 +2687,8 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
     svgHost.replaceChildren();
     if (isLegacySim3D(sim)) {
       activeSimScene3DCtrl = mountScene3D(svgHost, sim.scene_3d);
+    } else if (sim.playback?.kind === "signal_scan") {
+      activePlayback = mountSignalScan(svgHost, sim);
     } else if (sim.playback?.kind === "nbody_2d") {
       activePlayback = mountNBodyPlayback(svgHost, sim.playback, { initialRunning: sim.running !== false });
     } else if (sim.kind === "fourier_generative" && Array.isArray(sim.frames) && sim.frames.length > 1) {
@@ -2669,6 +2696,8 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
         onFrameSync(fr) {
           if (!fr || fr.k_modes == null) return;
           liveParamValues.K_modes = fr.k_modes;
+          const caption = svgHost.closest(".lab-sim-card")?.querySelector(".lab-caption") || liveRefs?.summaryEl;
+          if (caption) caption.textContent = `${sim.title} · K = ${fr.k_modes} · Error relativo = ${(100 * fr.l2_error).toPrecision(3)} %`;
           const kInp = container.querySelector('[data-param-key="K_modes"]');
           if (kInp) kInp.value = String(fr.k_modes);
           const kVal = container.querySelector('[data-param-value-for="K_modes"]');
@@ -3167,7 +3196,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       );
       simCard.append(pills);
 
-      const summaryEl = el("p", sim.summary || "", "lab-caption");
+      const summaryEl = el("p", sim.kind === "fourier_generative" ? sim.title : (sim.summary || ""), "lab-caption");
       if (sim.summary) simCard.append(summaryEl);
 
       const invariantsBar = el("div", "", "lab-invariants-bar");
@@ -3183,6 +3212,7 @@ export function createLabController(container, { onBack, onReplay, onNotice, onC
       const splitWrap = el("div", undefined, "lab-sim-split");
       const visualPane = el("div", undefined, "lab-sim-visual-pane");
       const svgHost = el("div", undefined, "lab-svg-host");
+      liveRefs.summaryEl = summaryEl;
       mountVisualInHost(svgHost, sim);
       visualPane.append(svgHost);
 
