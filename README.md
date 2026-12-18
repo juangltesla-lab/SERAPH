@@ -26,6 +26,22 @@ Para esta etapa del hackathon, el repositorio sirve como base para explorar la a
 
 ## Arquitectura de esta versión
 
+### Mapa del código
+
+El servidor [FastAPI](app/main.py) recibe mensajes por WebSocket en `/ws`. La [sesión](app/session.py) coordina las entradas de voz y texto, el contexto de la conversación y las acciones que se envían a la interfaz. Para seguir una petición de principio a fin, se puede empezar por estas rutas.
+
+| Componente | Responsabilidad y puntos de entrada |
+| --- | --- |
+| Escritorio | [Aplicación](app/desktop/app_desktop.py), [servicio local](app/desktop/runtime.py) y [disposición de ventanas](app/desktop/workspace.py) en Windows. |
+| Voz y lenguaje | [Proveedores](app/providers.py), [comparación de transcripciones](app/cognitive/speech_hypotheses.py) y [reconciliación del dictado](app/cognitive/stt_reconciler.py). La [inferencia local](app/cognitive/local_reasoning.py) requiere el motor y los pesos instalados. |
+| Planificación y ejecución | El [planificador](app/cognitive/semantic_planner.py) interpreta la petición en contexto. El [motor ejecutivo](app/cognitive/executive_engine.py) gestiona pasos, dependencias y resultados con el [registro de herramientas](app/tools.py). |
+| Laboratorio | El [motor científico](app/cognitive/scientific_runtime.py) y el [compilador de escenas](app/cognitive/scientific_scene.py) preparan los modelos. La interfaz gestiona el [laboratorio](app/static/lab.js) y la [vista 3D](app/static/sim3d_stage.js). |
+| Neural Archive | El [motor del archivo](app/neural_archive/engine.py) gestiona la bóveda. Las [herramientas](app/neural_archive/tools.py) conectan las acciones de la sesión con el [complemento Ophanim para Obsidian](obsidian-plugin/seraph-ophanim/). |
+
+Los [casos de voz y planificación](tests/test_spoken_plans.py) y las [pruebas de ejecución](tests/test_grounded_execution.py) documentan ejemplos reproducibles. Algunas pruebas simulan las confirmaciones de la interfaz. Para verificar el enfoque de ventanas y el micrófono se requiere una sesión de escritorio con los dispositivos y las aplicaciones correspondientes.
+
+### Servicios e integraciones
+
 SERAPH DROID es un asistente científico multimodal con núcleo visual de 9 anillos, arquitectura cognitiva híbrida (**Gemini** principal + **Ollama** local de respaldo), síntesis vocal prioritaria (**Fish Audio** → **Google Cloud** → **Piper** local), memoria persistente SQLite, laboratorio interactivo determinista (física, matemáticas, **Mecánica de Fluidos 1D + Navier–Stokes 2D**, robótica HIL) y **Observatorio Astronómico Integrado** (**Aladin Lite v3.9.4**, **STScI MAST JWST/Hubble**, **NASA/IPAC IRSA SPHEREx**, **ESA Gaia DR3**, **CDS Sesame/SIMBAD/VizieR CfA**, **NASA Exoplanet Archive**, **NASA/JPL Horizons** y motor científico **Kronox**).
 
 ## Detalles técnicos
