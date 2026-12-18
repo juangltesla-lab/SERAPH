@@ -421,7 +421,13 @@ class WindowsAppManager:
         else:
             q = str(target or "").strip().lower()
             alias_q = {"bloc de notas": "notepad", "vs code": "code", "visual studio code": "code"}.get(q, q)
-            chosen = next((w for w in wins if alias_q in w["title"].lower() or alias_q in w["process"].lower() or q in w["title"].lower()), None)
+            if alias_q == "seraph":
+                chosen = next((w for w in wins if w["title"].lower().startswith("seraph")
+                               and "scientific intelligence system" in w["title"].lower()), None)
+            else:
+                chosen = next((w for w in wins if w["process"].lower().removesuffix(".exe") == alias_q), None)
+                if not chosen:
+                    chosen = next((w for w in wins if alias_q in w["title"].lower() or alias_q in w["process"].lower() or q in w["title"].lower()), None)
 
         if chosen is None:
             return {"ok": False, "verified": False, "error": f"No se encontró ventana visible que coincida con '{target}'."}
@@ -469,10 +475,14 @@ class WindowsAppManager:
             verified = st["window_state"] == "minimized"
         elif act == "maximize":
             verified = st["window_state"] == "maximized"
-        elif act in {"restore", "focus"}:
+        elif act == "focus":
+            verified = st["exists"] and st["is_foreground"]
+        elif act == "restore":
             verified = st["exists"] and st["window_state"] != "minimized"
         elif act == "move_resize":
-            verified = st["exists"] and st["bounds"] is not None
+            verified = st["exists"] and st["bounds"] is not None and all(
+                abs(st["bounds"][key] - int(bounds[key])) <= 12 for key in ("x", "y", "width", "height")
+            )
         elif act == "request_close":
             verified = True  # WM_CLOSE enviado cortésmente (puede haber diálogo de guardar)
         else:

@@ -151,21 +151,28 @@ class WorkspaceLayoutManager:
             for w in windows:
                 t_low = w["title"].lower()
                 p_low = w["proc"]
-                if "seraph" in t_low and "obsidian" not in t_low and "visual studio" not in t_low:
+                if t_low == "seraph · scientific intelligence system" and p_low in {
+                    "", "pythonw.exe", "python.exe", "seraph.exe"
+                }:
                     result["seraph"].append(w)
-                elif p_low == "obsidian.exe" or ("obsidian" in t_low and "seraph" not in p_low):
+                elif p_low == "obsidian.exe" or (not p_low and " - obsidian" in t_low):
                     result["obsidian"].append(w)
         except Exception:
             pass
         return result
 
-    def ensure_obsidian_open(self, *, vault_name: str | None = None, wait_window_s: float = 10.0) -> dict[str, Any]:
-        """Abre la bóveda en Obsidian de forma segura; informa limpiamente si no está disponible."""
-        existing = self.find_target_windows()
-        if existing["obsidian"]:
-            return {"ok": True, "already_open": True, "windows": len(existing["obsidian"])}
+    @staticmethod
+    def vault_windows(windows: list[dict[str, Any]], name: str) -> list[dict[str, Any]]:
+        # También admite guiones dentro del nombre de la bóveda.
+        return [win for win in windows if
+                (" - " + win["title"].casefold()).rsplit(" - obsidian", 1)[0].endswith(" - " + name.casefold())]
 
+    def ensure_obsidian_open(self, *, vault_name: str | None = None, wait_window_s: float = 30.0) -> dict[str, Any]:
+        """Abre la bóveda en Obsidian de forma segura; informa limpiamente si no está disponible."""
         vname = vault_name or _discover_vault_name()
+        existing = self.vault_windows(self.find_target_windows()["obsidian"], vname)
+        if existing:
+            return {"ok": True, "already_open": True, "windows": len(existing)}
         uri = f"obsidian://open?vault={quote(vname)}"
         launched = False
         err_msg = ""
@@ -191,12 +198,31 @@ class WorkspaceLayoutManager:
 
         deadline = time.monotonic() + max(1.0, float(wait_window_s))
         while time.monotonic() < deadline:
-            wins = self.find_target_windows()
-            if wins["obsidian"]:
-                return {"ok": True, "already_open": False, "windows": len(wins["obsidian"])}
+            wins = self.vault_windows(self.find_target_windows()["obsidian"], vname)
+            if wins:
+                return {"ok": True, "already_open": False, "windows": len(wins)}
             time.sleep(0.35)
 
         return {"ok": False, "already_open": False, "error": "Obsidian tardó más de lo esperado en mostrar su ventana."}
+
+    def open_workspace(self, *, wait_seraph_s: float = 8.0) -> dict[str, Any]:
+        obs = self.ensure_obsidian_open()
+        if not obs["ok"]:
+            return {"ok": False, "obsidian": obs, "split": None}
+        deadline = time.monotonic() + wait_seraph_s
+        while not self.find_target_windows()["seraph"] and time.monotonic() < deadline:
+            time.sleep(0.2)
+        ratio = self.load_state()["seraph_ratio"]
+        # Electron puede restaurar la maximización después de mostrar el título
+        # de la bóveda. Comprobar el tamaño de las dos ventanas tras el arranque.
+        for attempt in range(4):
+            split = self.apply_split_layout(seraph_ratio=ratio)
+            if split["ok"] and all(split["placed"].values()):
+                if obs["already_open"] or attempt:
+                    break
+            if attempt < 3:
+                time.sleep(0.7)
+        return {"ok": bool(split["ok"] and all(split["placed"].values())), "obsidian": obs, "split": split}
 
     def apply_split_layout(self, *, seraph_ratio: float | None = None, restore_minimized: bool = True) -> dict[str, Any]:
         """Posiciona SERAPH a la izquierda (35 %) y Obsidian a la derecha (65 %) dentro del área útil."""
@@ -204,6 +230,7 @@ class WorkspaceLayoutManager:
         work_area = self.get_primary_work_area()
         bounds = compute_split_bounds(work_area, seraph_ratio=ratio)
         targets = self.find_target_windows()
+        targets["obsidian"] = self.vault_windows(targets["obsidian"], _discover_vault_name())
         placed = {"seraph": False, "obsidian": False}
 
         if sys.platform == "win32":
@@ -211,8 +238,8 @@ class WorkspaceLayoutManager:
                 import ctypes
 
                 user32 = ctypes.windll.user32
+                from ctypes import wintypes
                 SW_RESTORE = 9
-                SWP_NOZORDER = 0x0004
                 SWP_SHOWWINDOW = 0x0040
 
                 for key in ("seraph", "obsidian"):
@@ -220,11 +247,18 @@ class WorkspaceLayoutManager:
                     if not win_list:
                         continue
                     hwnd = int(win_list[0]["hwnd"])
-                    if restore_minimized and user32.IsIconic(hwnd):
+                    if user32.IsZoomed(hwnd) or (restore_minimized and user32.IsIconic(hwnd)):
                         user32.ShowWindow(hwnd, SW_RESTORE)
                     x, y, w, h = bounds[key]
-                    ok = user32.SetWindowPos(hwnd, 0, int(x), int(y), int(w), int(h), SWP_NOZORDER | SWP_SHOWWINDOW)
-                    placed[key] = bool(ok)
+                    ok = user32.SetWindowPos(hwnd, 0, int(x), int(y), int(w), int(h), SWP_SHOWWINDOW)
+                    rect = wintypes.RECT()
+                    placed[key] = bool(
+                        ok and user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd)
+                        and not user32.IsZoomed(hwnd) and user32.GetWindowRect(hwnd, ctypes.byref(rect))
+                        and all(abs(actual - expected) <= 8 for actual, expected in zip(
+                            (rect.left, rect.top, rect.right, rect.bottom), (x, y, x+w, y+h)
+                        ))
+                    )
             except Exception as exc:
                 return {"ok": False, "error": str(exc), "bounds": bounds, "placed": placed}
 
@@ -255,6 +289,7 @@ class WorkspaceLayoutManager:
         """Maximiza temporalmente Obsidian Ophanim guardando el layout anterior para restaurarlo luego."""
         state = self.load_state()
         targets = self.find_target_windows()
+        targets["obsidian"] = self.vault_windows(targets["obsidian"], _discover_vault_name())
         maximized = False
         if sys.platform == "win32" and targets.get("obsidian"):
             try:
@@ -278,6 +313,7 @@ class WorkspaceLayoutManager:
         saved_ratio = float(state.get("seraph_ratio") or self.seraph_ratio)
         if sys.platform == "win32":
             targets = self.find_target_windows()
+            targets["obsidian"] = self.vault_windows(targets["obsidian"], _discover_vault_name())
             if targets.get("obsidian"):
                 try:
                     import ctypes

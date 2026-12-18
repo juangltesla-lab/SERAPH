@@ -164,9 +164,7 @@ class SeraphDesktopApp:
             self.show_window()
 
     def arrange_workspace(self) -> dict[str, Any]:
-        obs_res = self.workspace.ensure_obsidian_open(wait_window_s=8.0)
-        split_res = self.workspace.apply_split_layout(seraph_ratio=0.35)
-        return {"obsidian": obs_res, "split": split_res}
+        return self.workspace.open_workspace()
 
     def toggle_voice_or_silence(self) -> None:
         if self._window is not None:
@@ -230,16 +228,21 @@ class SeraphDesktopApp:
     def run(self) -> int:
         if not self.guard.acquire():
             self.guard.signal_existing_instance()
+            if self.open_workspace:
+                # El proceso residente solo recibe "mostrar". Completar aquí la
+                # solicitud incluso si la instancia abierta es de una versión previa.
+                deadline = time.monotonic() + 2.0
+                while self.guard.wakeup_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                return 0 if self.arrange_workspace()["ok"] else 1
             return 0
 
-        ready = self.runtime.start(wait_ready_s=22.0)
+        ready = self.runtime.start(wait_ready_s=90.0)
         if not ready:
             self.guard.release()
             return 1
 
         self._startup_brief = self.runtime.fetch_startup_brief()
-        if self.open_workspace:
-            threading.Thread(target=self.arrange_workspace, daemon=True, name="SeraphWorkspaceArrange").start()
 
         self._start_tray()
         self._start_wakeup_watcher()
@@ -285,7 +288,8 @@ class SeraphDesktopApp:
                 except Exception:
                     pass
             if self.open_workspace:
-                self.workspace.apply_split_layout(seraph_ratio=0.35, restore_minimized=False)
+                self.open_workspace = False
+                threading.Thread(target=self.arrange_workspace, daemon=True, name="SeraphWorkspaceArrange").start()
 
         self._window.events.loaded += _on_loaded
 

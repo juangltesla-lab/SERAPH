@@ -188,6 +188,23 @@ class SeraphRuntimeSupervisor:
         except Exception:
             return False
 
+    def _port_in_use(self) -> bool:
+        # Una petición HTTP lenta no implica que se haya liberado el puerto.
+        import socket
+        # En Windows la conexión a un puerto libre también puede expirar.
+        # Probar el enlace sin escuchar ni enviar datos.
+        family = socket.AF_INET6 if ":" in self.host else socket.AF_INET
+        with socket.socket(family, socket.SOCK_STREAM) as probe:
+            if sys.platform == "win32":
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind((self.host, self.port))
+                return False
+            except OSError:
+                return True
+
     def _spawn_process(self) -> subprocess.Popen[str]:
         env = os.environ.copy()
         env.setdefault("PYTHONIOENCODING", "utf-8")
@@ -311,6 +328,10 @@ class SeraphRuntimeSupervisor:
                 self._terminate_process()
 
             if self._proc is None:
+                if self._port_in_use():
+                    self._emit_status("waiting", "Puerto ocupado. Esperando al servidor activo.")
+                    self._stop_event.wait(self.health_interval_s)
+                    continue
                 try:
                     with self._lock:
                         if self._stop_event.is_set():
