@@ -39,6 +39,12 @@ from .tool_pertinence import tool_pertinence_guard
 # ---------------------------------------------------------------------------
 
 _STT_DOMAIN_NORMALIZATIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\babroas\b", re.I), "abras"),
+    (re.compile(r"\bincertidom\s+bre\b", re.I), "incertidumbre"),
+    (re.compile(r"\binterfer\s+encias\b", re.I), "interferencias"),
+    (re.compile(r"\b(superficie\s+(?:minimal\s+)?(?:de\s+)?)(?:n\s+per|en[eé]\s*per|en\s+per)\b", re.I), r"\1Enneper"),
+    (re.compile(r"\bmach[ -]zender\b", re.I), "Mach-Zehnder"),
+    (re.compile(r"\bneural chip\b", re.I), "neural archive"),
     (re.compile(r"\b(?:euler|euro|neura|nural|new\s+ral)\s+archive\b", re.I), "neural archive"),
     (re.compile(r"\b(?:ofanim|offani|ofani|ofanin|ophanin|ofan[ií]n)\b", re.I), "ophanim"),
     (re.compile(r"\bobsidiana\b", re.I), "obsidian"),
@@ -53,6 +59,8 @@ _STT_DOMAIN_NORMALIZATIONS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 def normalize_stt_concepts(text: str) -> str:
     out = str(text or "").strip()
+    from .speech_hypotheses import restore_terms
+    out = restore_terms(out)
     for pat, repl in _STT_DOMAIN_NORMALIZATIONS:
         out = pat.sub(repl, out)
     return out
@@ -232,6 +240,8 @@ def _pick_simulation_target(state: ExecutiveOperationalState | None) -> dict[str
         return None
     if state.pending_simulation_spec:
         return dict(state.pending_simulation_spec)
+    if state.canonical_lab_artifact and state.canonical_lab_artifact.get("visibility"):
+        return {**(state.active_simulation or {}), **state.canonical_lab_artifact}
     if state.active_simulation:
         return dict(state.active_simulation)
     if state.interrupted_context:
@@ -322,6 +332,20 @@ def infer_semantic_plan_local(
         return None
 
     gid = f"goal-{uuid4().hex[:8]}"
+    from .grounded_requests import compose
+    composed = compose(q, norm_text, state)
+    if composed:
+        intent, steps = composed
+        plan = SemanticExecutivePlan(
+            goal_id=gid, original_request=raw, resolved_intent=intent, actions=steps,
+            planner_source="grounded", confidence=0.96,
+            required_capabilities=list(dict.fromkeys(s["tool_name"].split(".")[0] for s in steps)),
+            dependencies=[{"from": d, "to": s["action_id"]} for s in steps for d in s["depends_on"]],
+            success_criteria=["verify_each_requested_effect"],
+        )
+        ok, _ = validate_semantic_plan(plan, user_text=raw)
+        if ok and len(plan.actions) == len(steps):
+            return plan
     archive_ent = _pick_primary_archive_entity(state)
     sim_ent = _pick_simulation_target(state)
     has_ctx = _has_operational_context(state)
@@ -556,7 +580,8 @@ def infer_semantic_plan_local(
         r"muestra(?:me)?\s+(?:donde|eso|es[ao]\s+(?:investigacion|proyecto|nota)|lo\s+que\s+(?:creaste|anadiste|guardaste)))\b",
         q,
     ))
-    if (mentions_archive_surface and wants_locate_or_see_entity) or (wants_locate_or_see_entity and archive_ent is not None and not sim_ent):
+    lab_target = bool(re.search(r"\b(?:laboratorio|simulacion|espectrograma|3d)\b", q))
+    if not lab_target and ((mentions_archive_surface and wants_locate_or_see_entity) or (wants_locate_or_see_entity and archive_ent is not None and not sim_ent)):
         if archive_ent is not None:
             nid = archive_ent.get("note_id") or archive_ent.get("id") or ""
             rel = archive_ent.get("rel_path") or ""
@@ -635,10 +660,10 @@ def infer_semantic_plan_local(
         q,
     )) and (
         bool(re.search(r"\b(?:simulacion|laboratorio|grafica|pantalla|visor|3d|modelo|curva|superficie|escena)\b", q))
-        or (state is not None and state._recent_domain == "lab")
-        or sim_ent is not None
+        or (state is not None and state._recent_domain == "lab" and not state.pending_research
+            and state.resolve_domain_for_utterance(text) != "archive")
     )
-    if complains_missing_sim:
+    if complains_missing_sim and not re.search(r"\b(?:invierte|superpon\w*|compar\w*|duplica\w*|nueva|otro|otra)\b", q):
         prompt_to_run = ""
         refs = []
         if sim_ent:
@@ -693,7 +718,8 @@ def infer_semantic_plan_local(
         or (state is not None and state._recent_domain == "lab")
         or bool(re.search(r"\b(?:quiero\s+ver(?:lo|la)?|simulacion|modelo|laboratorio)\b", q))
     )
-    if wants_run_pending and not re.search(r"\b(?:bloc\s+de\s+notas|notepad|obsidian|vs\s*code|matlab|powershell)\b", q):
+    new_subject = bool(re.search(r"\b(?:una?\s+(?:senal|superficie|curva|modelo|pendulo|grafica|onda|simulacion\s+de)|transformada\s+de|nudo\s+toroidal|ecuacion\s+de)\b", q))
+    if wants_run_pending and not new_subject and not re.search(r"\b(?:bloc\s+de\s+notas|notepad|obsidian|vs\s*code|matlab|powershell)\b", q):
         prompt_to_run = str((sim_ent or {}).get("prompt") or (sim_ent or {}).get("title") or "")
         refs = [sim_ent] if sim_ent else []
         actions = []
@@ -902,6 +928,7 @@ Reglas críticas:
 7. Para modificar una simulación activa en el Laboratorio, usa `simulation.update_parameters` (o `sci3d.update_scene_parameter`) con EXCLUSIVAMENTE las claves exactas del `[Contrato de parámetros del artefacto activo]` y/o la lista `operations` (`set`, `increment`, `decrement`, `multiply`, `divide`, `double`, `halve`, `sweep`, `animate`, `compare`, `reset`). Ejemplo: `{"operations": [{"op": "set", "param": "K_modes", "value": 5}]}` o `{"operations": [{"op": "sweep", "param": "K_modes", "from": 5, "to": 100}]}` o `{"operations": [{"op": "double", "param": "sigma1"}]}`. JAMÁS inventes nombres de parámetros.
 8. Si la solicitud tiene múltiples subobjetivos (p. ej. crear un proyecto en Fotónica y abrirlo en Obsidian), conserva TODOS los pasos en `actions` con `depends_on` y `from_step` (p. ej. `s1: archive.create_research_line` -> `s2: archive.open_note` con `depends_on: ["s1"]`, `from_step: "s1"`).
 9. No arrastres proyectos de otro dominio (como metasuperficies en Archive) a una modificación científica del Laboratorio (como Fourier).
+10. La mención de un objeto científico nuevo prevalece sobre «ejecútalo» o «muéstralo». Conserva todas las condiciones del usuario en el prompt. Solo modifica el artefacto previo si corresponde al mismo objeto. Si solicita construir, comprobar, guardar y mostrar, enlaza esas acciones en orden. Nunca sustituyas abrir por leer ni ejecutar por consultar el estado.
 
 Esquema JSON obligatorio:
 {
@@ -1010,6 +1037,8 @@ def should_invoke_semantic_planner(
         )
     )
 
+    if re.search(r"\b(?:mi|mis|nuestro|nuestra|nuestros|nuestras)\s+(?:apuntes?|notas?|documentos?|boveda|archivos?|investigaciones|proyectos?)\b", q):
+        return True, "personal_artifact_reference"
     if _ACTION_OR_CONTEXT_SIGNAL_RE.search(q):
         return True, "semantic_action_or_artifact_signal"
 
@@ -1055,16 +1084,26 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
         return None
 
 
-async def _call_gemini_structured_json(prompt: str, *, timeout_s: float = 5.0) -> str:
+class StructuredUnavailable(RuntimeError):
+    """Expose an error category without leaking provider responses or credentials."""
+
+
+_structured_resume = 0.0
+
+
+async def _call_gemini_structured_json(prompt: str, *, timeout_s: float = 5.0,
+                                       schema=None, report_failure=False) -> str:
     """Llama directamente a Gemini en modo JSON estructurado reutilizando cliente HTTP (V3 · Sec. 2 y 11)."""
     import asyncio
+    import time
+    global _structured_resume
     try:
         from .. import config
         api_key = getattr(config, "GEMINI_API_KEY", "") or ""
-        if not api_key:
-            return ""
+        if not api_key or _structured_resume > time.monotonic():
+            raise StructuredUnavailable("unavailable")
         from google.genai import types
-        model_name = getattr(config, "GEMINI_FAST_MODEL", "") or getattr(config, "GEMINI_MODEL", "") or "gemini-2.5-flash"
+        model_name = getattr(config, "GEMINI_MODEL_FAST", "") or "gemini-2.5-flash"
 
         def _sync_call() -> str:
             client = _get_reusable_genai_client(api_key)
@@ -1073,15 +1112,56 @@ async def _call_gemini_structured_json(prompt: str, *, timeout_s: float = 5.0) -
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
+                    response_schema=schema,
                     temperature=0.05,
-                    max_output_tokens=750,
+                    max_output_tokens=1600,
+                    thinking_config=types.ThinkingConfig(thinking_budget=0) if model_name.startswith("gemini-2.5-flash") else None,
                 ),
             )
             return str(getattr(resp, "text", "") or "").strip()
 
         return await asyncio.wait_for(asyncio.to_thread(_sync_call), timeout=timeout_s)
-    except Exception:
+    except Exception as exc:
+        from ..telemetry import record
+        code = str(getattr(exc, "code", "") or ("timeout" if isinstance(exc, TimeoutError) else type(exc).__name__))
+        if code in {"429","503"}:
+            _structured_resume = time.monotonic() + (75 if code == "429" else 15)
+        record("structured", "provider_json", 0, "warn", code)
+        if report_failure:
+            raise StructuredUnavailable(code) from exc
         return ""
+
+
+async def _local_action_plan(text, tools, state, domain):
+    """Keep the CPU prompt small and ground it in the registered tool schemas."""
+    from .local_reasoning import local_json
+    from ..tools import tool_registry
+    tokens = set(re.findall(r"\w{4,}", _fold_plain(text)))
+    ranks = []
+    for name in tools:
+        spec = tool_registry._tools.get(name)
+        if spec is None:
+            continue
+        description = str(spec.description or "")
+        overlap = len(tokens & set(re.findall(r"\w{4,}", _fold_plain(description))))
+        prefix = name.split(".")[0]
+        relevant = prefix in {"archive":["archive"], "windows":["os"], "lab":["sci3d","simulation","scene"]}.get(domain, [])
+        keys = list((getattr(spec, "parameters", {}) or {}).get("properties", {}))
+        ranks.append((overlap + int(relevant), name, ",".join(keys[:7])))
+    if not ranks:
+        return ""
+    choices = sorted(ranks, key=lambda x: -x[0])[:9]
+    active = state.canonical_lab_artifact or state.active_simulation or {}
+    control_keys = list((active.get("parameters") or {}))[:10]
+    catalog = "\n".join(f"{name}({keys})" for _, name, keys in choices)
+    hint = ("Para consultar apuntes propios busca con archive.search. Copia en query solo el asunto solicitado. "
+            if any(name == "archive.search" for _, name, _ in choices) else "")
+    prompt = (
+        f'Elige herramientas en orden. {hint}'
+        'Respeta negaciones. No inventes rutas ni datos. JSON '
+        '{"actions":[{"tool_name":"nombre","args":{"clave":"valor"}}]}\n'
+        f'{catalog}\nControles: {control_keys}. Petición: {text}\nJSON:')
+    return await local_json(prompt, tokens=210, timeout=63)
 
 
 async def plan_with_llm(
@@ -1093,6 +1173,7 @@ async def plan_with_llm(
     capability_manifest_block: str = "",
     active_artifact_contract: dict[str, Any] | None = None,
     target_domain: str = "",
+    local_only: bool = False,
     timeout_s: float = 5.0,
 ) -> SemanticExecutivePlan | None:
     """Planificador semántico estructurado vía LLM con manifiesto de capacidades y contrato dinámico (V3 · Sec. 2-4)."""
@@ -1135,12 +1216,16 @@ async def plan_with_llm(
     raw_out = ""
     try:
         import asyncio
-        if gen_fn is not None:
+        if local_only:
+            pass
+        elif gen_fn is not None:
             raw_out = str(await asyncio.wait_for(gen_fn(prompt), timeout=timeout_s) or "")
         else:
             raw_out = await _call_gemini_structured_json(prompt, timeout_s=timeout_s)
     except Exception:
-        return None
+        raw_out = ""
+    if not raw_out and available_tools and providers is not None and (gen_fn is None or local_only):
+        raw_out = await _local_action_plan(text, available_tools, state, eff_domain)
 
     parsed = _extract_json_object(str(raw_out or ""))
     if not parsed:
@@ -1151,14 +1236,71 @@ async def plan_with_llm(
 
     # Filtrar contra herramientas autorizadas si se proporcionó lista cerrada de capacidades
     allowed_set = set(available_tools or [])
-    raw_actions = [a for a in (parsed.get("actions") or []) if isinstance(a, dict) and a.get("tool_name")]
+    if any(not isinstance(parsed.get(k, []), list) for k in (
+            "actions", "referenced_entities", "required_capabilities", "constraints",
+            "expected_artifacts", "dependencies", "success_criteria", "ambiguities")):
+        return None
+    if not isinstance(parsed.get("expected_visual_state", {}), dict):
+        return None
+    try:
+        confidence = float(parsed.get("confidence", .78))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not 0 <= confidence <= 1:
+        return None
+    raw_actions = parsed.get("actions", [])
+    if any(not isinstance(a, dict) or not a.get("tool_name") for a in raw_actions):
+        return None
     filtered_actions: list[dict[str, Any]] = []
     for act in raw_actions:
         tname = str(act.get("tool_name") or "").replace("__", ".")
-        act = {**act, "tool_name": tname}
+        if not isinstance(act.get("args", {}), dict):
+            return None
+        act = {**act, "tool_name": tname, "args":dict(act.get("args", {}))}
         if allowed_set and tname not in allowed_set:
-            continue
+            return None
         filtered_actions.append(act)
+
+    # Review the effects of the proposed plan, not the prose of the model.
+    from .grounded_requests import reconcile_effects
+    filtered_actions = reconcile_effects(text, filtered_actions, state, allowed_set)
+    if filtered_actions is None:
+        return None
+    # Bind dependent operations to the actual output even if the model copied an old ID.
+    previous = ""
+    show_document = bool(re.search(
+        r"\b(?:muestra\w*|abr\w*|dejame viendo|quiero ver)\b.{0,50}\b(?:obsidian|documento|nota|proyecto)\b",
+        _fold_plain(text)))
+    if (show_document and filtered_actions and filtered_actions[-1]["tool_name"] in
+            {"archive.create_research_line", "archive.create_note", "archive.update_note"}
+            and (not allowed_set or "archive.open_note" in allowed_set)):
+        filtered_actions.append({"tool_name":"archive.open_note", "args":{}, "title":"Mostrar el documento resultante"})
+    writes = {"archive.create_research_line", "archive.create_note", "archive.update_note"}
+    seen = set()
+    for i, act in enumerate(filtered_actions, 1):
+        name = act["tool_name"]
+        ident = str(act.get("action_id") or f"s{i}")
+        act["action_id"] = ident
+        if ident in seen or not isinstance(act.get("args", {}), dict):
+            return None
+        if name in writes:
+            previous = ident
+            act["max_retries"] = 0
+        if previous and show_document and name == "archive.open_note" and not act.get("from_step"):
+            act["from_step"] = previous
+        if name == "archive.open_note":
+            act.setdefault("args", {})["require_visible"] = True
+        if not isinstance(act.get("depends_on", []), list):
+            return None
+        deps = list(act.get("depends_on") or [])
+        if act.get("from_step") and act["from_step"] not in deps:
+            deps.append(act["from_step"])
+        if any(not isinstance(d, str) or d not in seen for d in deps):
+            return None
+        act["depends_on"] = deps
+        seen.add(ident)
+    if filtered_actions and intent == "conversation":
+        intent = "compound_workflow"
 
     plan = SemanticExecutivePlan(
         goal_id=f"goal-{uuid4().hex[:8]}",
@@ -1172,7 +1314,7 @@ async def plan_with_llm(
         actions=filtered_actions,
         dependencies=list(parsed.get("dependencies") or []),
         success_criteria=[str(x) for x in (parsed.get("success_criteria") or [])],
-        confidence=float(parsed.get("confidence") or 0.78),
+        confidence=confidence,
         ambiguities=[str(x) for x in (parsed.get("ambiguities") or [])],
         planner_source="llm_structured",
     )
@@ -1185,7 +1327,7 @@ async def plan_with_llm(
     )
     if plan.resolved_intent == "conversation" and not plan.actions:
         return plan
-    return plan if (plan.actions or plan.ambiguities) else None
+    return plan if ok and (plan.actions or plan.ambiguities) else None
 
 
 class SemanticPlanner:
@@ -1211,6 +1353,7 @@ class SemanticPlanner:
         fast_cmd: dict[str, Any] | None = None,
         allow_llm_fallback: bool = True,
         force_llm: bool = False,
+        local_only: bool = False,
         timeout_s: float = 5.0,
     ) -> SemanticExecutivePlan | None:
         """Ejecuta resolución local inmediata y escala al planificador LLM cuando la certeza local < 0.85."""
@@ -1232,6 +1375,7 @@ class SemanticPlanner:
             capability_manifest_block=capability_manifest_block,
             active_artifact_contract=active_artifact_contract,
             target_domain=target_domain,
+            local_only=local_only,
             timeout_s=timeout_s,
         )
         if llm_plan is not None and (llm_plan.actions or llm_plan.resolved_intent == "conversation" or llm_plan.ambiguities):

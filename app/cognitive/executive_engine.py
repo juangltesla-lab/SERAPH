@@ -275,8 +275,10 @@ class ExecutiveOperationalState:
             "timeline_filter": None,
         }
         self.active_simulation: dict[str, Any] | None = None
+        self.title_catalog: list[dict[str, Any]] = []
         self.canonical_lab_artifact: dict[str, Any] | None = None
         self.pending_simulation_spec: dict[str, Any] | None = None
+        self.pending_research: dict[str, Any] | None = None
         self.last_scientific_data: dict[str, Any] | None = None
         self.artifacts: list[dict[str, Any]] = []
         self.decision_log: list[dict[str, Any]] = []
@@ -310,6 +312,11 @@ class ExecutiveOperationalState:
         if not q:
             return self._recent_domain
 
+        # Resolve compound nouns before treating "notas" or "apuntes" as a vault.
+        if re.search(r"\b(?:bloc de notas|notepad)\b", q) and "obsidian" not in q:
+            return "windows"
+        if self.pending_research and re.search(r"\b(?:abre[lao]*|abrir[lao]*|no l[oa] veo|muestra\w*|reintenta\w*)\b", q) and not re.search(r"\b(?:simulacion|particula|superficie|laboratorio|escena|grafica|ventana)\b", q):
+            return "archive"
         # 1. Referencias explícitas al cerebro de SERAPH / Neural Archive / Ophanim tienen prioridad sobre modo docente
         if re.search(
             r"\b(?:tu\s+cerebro|mi\s+cerebro|desde\s+(?:el\s+|tu\s+|mi\s+)?cerebro|cerebro\s+enfocado|"
@@ -583,7 +590,7 @@ class ExecutiveOperationalState:
             confirmed = bool(data.get("confirmed"))
             visible = bool(data.get("visible"))
             queued = bool(data.get("queued_for_reconnect") or data.get("queued"))
-            ev.verified = confirmed
+            ev.verified = confirmed and (visible or not args.get("require_visible"))
             ev.visible = visible
             ev.queued = queued
             ev.verification_method = "obsidian_ack" if confirmed else ("obsidian_queue" if queued else "obsidian_unconfirmed")
@@ -602,6 +609,8 @@ class ExecutiveOperationalState:
                 rec = self.register_verified_note(data, provenance=EntityProvenance.VERIFIED.value if confirmed else EntityProvenance.RETRIEVED.value)
                 self._set_last_entity(rec)
             if confirmed:
+                if ev.rel_path.startswith("05_Research/") and ev.rel_path.endswith("/Overview.md"):
+                    self.active_project = dict(kind="project", note_id=ev.entity_id, rel_path=ev.rel_path, title=ev.title)
                 self.active_document = {
                     "note_id": ev.entity_id,
                     "rel_path": ev.rel_path,
@@ -756,6 +765,11 @@ class ExecutiveOperationalState:
             ev.verified = bool(ok and (pid or rel) and disk_ok and idx_ok)
             ev.verification_method = "disk_and_index_check"
             ev.observed_result = "research_line_created" if ev.verified else (err or "creation_unverified")
+            if ev.verified:
+                self.pending_research = None
+            elif args.get("draft_from_request") and data.get("draft_failed"):
+                self.pending_research = {"request":args["draft_from_request"], "domain":args.get("domain","research"),
+                                         "show":any(a.tool_name == "archive.open_note" for a in getattr(self.active_goal, "actions", []))}
             ev.confidence = 1.0 if ev.verified else 0.0
             ev.stage = ActionStage.VERIFIED if ev.verified else ActionStage.EXECUTED
             if ev.verified:
@@ -801,10 +815,10 @@ class ExecutiveOperationalState:
             ev.entity_kind = "simulation"
             ev.entity_id = str(data.get("scene_id") or data.get("simulation_id") or data.get("id") or "")
             ev.title = str(data.get("title") or data.get("name") or args.get("prompt") or "")
-            ev.revision = data.get("revision") or data.get("revision_id")
+            ev.revision = data.get("revision") or data.get("revision_id") or data.get("version")
             confs = result.get("frontend_confirmations") if isinstance(result.get("frontend_confirmations"), list) else []
             frontend_confirmed = bool(confs) and all(bool(c.get("ok")) for c in confs)
-            rendered = bool(data.get("rendered") or data.get("confirmed") or data.get("visible") or frontend_confirmed)
+            rendered = frontend_confirmed if confs else bool(data.get("rendered") or data.get("confirmed") or data.get("visible"))
             pure_compute = tool_name in {
                 "calculus.analyze_function", "calculus.compute_derivative", "calculus.evaluate",
                 "calculus.integrate", "calculus.limits", "simulation.metrics",
@@ -816,19 +830,32 @@ class ExecutiveOperationalState:
                 ev.verification_method = "frontend_render_ack"
                 ev.observed_result = "simulation_rendered"
                 ev.confidence = 1.0
+                # A render receipt carries the actual artifact. A summary alone
+                # cannot supply its objects, control contract or renderer.
+                rendered_event = next((e for e in result.get("ui_events", [])
+                                       if e.get("action") in {"sci3d_load", "simulation_loaded"}), {})
+                obj = rendered_event.get("scene") or rendered_event.get("simulation")
+                if isinstance(obj, dict) and obj:
+                    self.sync_canonical_lab_artifact(
+                        obj, visibility=True, last_verified_revision=ev.revision,
+                        renderer="webgl_3d" if rendered_event.get("action") == "sci3d_load" else "")
                 self.sync_simulation(
                     ev.entity_id or tool_name,
                     revision=ev.revision,
                     title=ev.title,
-                    params=data.get("parameters") if isinstance(data.get("parameters"), dict) else None,
+                    params=data.get("parameters") if isinstance(data.get("parameters"), dict) else {
+                        p["key"]: p.get("value") for p in data.get("parameters") or [] if isinstance(p, dict) and p.get("key")
+                    },
                     rendered=True,
                     visible=True,
                     discipline=str(data.get("discipline") or ""),
                     spec=data.get("spec") if isinstance(data.get("spec"), dict) else None,
-                    kind=str(data.get("kind") or data.get("scene_type") or ""),
+                    kind=str(data.get("kind") or data.get("scene_type") or data.get("representation_type") or ""),
                 )
                 self._register_artifact("simulation", ev.entity_id or tool_name, ev.title, "", {"revision": ev.revision, "visible": True})
-            elif ok and pure_compute:
+            elif ok and pure_compute and (tool_name != "calculus.analyze_function" or
+                                          data.get("derivative_check", {}).get("passed") or
+                                          data.get("mode") != "single_variable_2d"):
                 ev.verified = True
                 ev.visible = False
                 ev.stage = ActionStage.VERIFIED
@@ -1101,11 +1128,17 @@ class ExecutiveOperationalState:
                 if isinstance(c, dict) and c.get("key"):
                     controls.append(dict(c))
 
-        prev = self.canonical_lab_artifact or {}
+        previous = self.canonical_lab_artifact or {}
+        # Un cambio de escena puede llegar con scene_id solamente (WebGL).
+        # No heredar controles, identidad ni confirmaciones de otra simulación.
+        aliases = ("artifact_id", "simulation_id", "scene_id", "id")
+        incoming = {str(obj[k]) for k in aliases if obj.get(k)}
+        known = {str(previous[k]) for k in aliases if previous.get(k)}
+        prev = {} if incoming and incoming.isdisjoint(known) else previous
         sim_id = str(obj.get("simulation_id") or obj.get("id") or prev.get("simulation_id") or "")
         scene_id = str(obj.get("scene_id") or obj.get("id") or sim_id or prev.get("scene_id") or "")
         artifact_id = str(obj.get("artifact_id") or sim_id or scene_id or prev.get("artifact_id") or "")
-        kind = str(obj.get("scientific_kind") or obj.get("kind") or obj.get("scene_type") or obj.get("engine") or prev.get("scientific_kind") or "")
+        kind = str(obj.get("scientific_kind") or obj.get("kind") or obj.get("scene_type") or obj.get("representation_type") or obj.get("engine") or prev.get("scientific_kind") or "")
         rev = obj.get("revision") if obj.get("revision") is not None else obj.get("version")
         if rev is None:
             rev = prev.get("revision") or 1
@@ -1139,12 +1172,15 @@ class ExecutiveOperationalState:
 
         # Unificación semántica con lesson_motion cuando representan el mismo fenómeno
         linked_ids = list(prev.get("linked_artifact_ids") or [])
-        if prev.get("artifact_id") and prev.get("artifact_id") != artifact_id:
-            prev_kind = str(prev.get("scientific_kind") or "")
-            if (prev_kind == "lesson_motion" or kind == "lesson_motion") and prev.get("artifact_id") not in linked_ids:
-                linked_ids.append(str(prev["artifact_id"]))
+        if previous.get("artifact_id") and previous.get("artifact_id") != artifact_id:
+            prev_kind = str(previous.get("scientific_kind") or "")
+            if (prev_kind == "lesson_motion" or kind == "lesson_motion") and previous.get("artifact_id") not in linked_ids:
+                linked_ids.append(str(previous["artifact_id"]))
 
+        objects = (obj.get("spec") or {}).get("objects", []) if isinstance(obj.get("spec"), dict) else []
         canonical = {
+            "objects": [{"id": o.get("id"), "type": o.get("type"), "parent_object_id": o.get("parent_object_id")}
+                        for o in objects if isinstance(o, dict)] if objects else list(prev.get("objects") or []),
             "artifact_id": artifact_id,
             "scene_id": scene_id,
             "simulation_id": sim_id,
@@ -1211,15 +1247,20 @@ class ExecutiveOperationalState:
     ) -> None:
         self._recent_domain = "lab"
         vis = rendered if visible is None else bool(visible)
+        current = self.canonical_lab_artifact or {}
+        same = bool(scene_id and scene_id in (current.get("scene_id"), current.get("simulation_id"), current.get("artifact_id")))
+        if current and not same and vis:
+            self.canonical_lab_artifact = None
         self.active_simulation = {
+            **((self.active_simulation or {}) if same else {}),
             "scene_id": scene_id,
-            "revision": revision,
+            "revision": revision if revision is not None else (current.get("revision") if same else None),
             "title": title,
             "parameters": dict(params or {}),
             "rendered": bool(rendered),
             "visible": vis,
             "discipline": discipline,
-            "kind": kind,
+            "kind": kind or (current.get("scientific_kind", "") if same else ""),
             "spec": dict(spec) if isinstance(spec, dict) else None,
             "verified_at": _utc_now(),
         }
@@ -1592,6 +1633,7 @@ def plan_executive_goal(
     state: ExecutiveOperationalState,
     *,
     request_id: str = "",
+    local_plan: Any = None,
 ) -> ExecutiveGoal | None:
     """Interpreta y planifica un objetivo ejecutivo estructurado usando estado operativo real.
 
@@ -1615,6 +1657,11 @@ def plan_executive_goal(
     # Respetar preguntas sobre cómo hacer algo («¿cómo puedo abrir Obsidian?»)
     if re.match(r"^como\s+(?:puedo|se\s+puede|hago\s+para)\b", q):
         return None
+
+    from .semantic_planner import semantic_planner
+    grounded = local_plan or semantic_planner.plan_sync(text, state)
+    if grounded and grounded.planner_source == "grounded":
+        return grounded.to_executive_goal(request_id=req_id)
 
     def _goal(objective: str, actions: list[ExecutiveAction]) -> ExecutiveGoal:
         return ExecutiveGoal(
@@ -1950,7 +1997,7 @@ def plan_executive_goal(
     # ------------------------------------------------------------------
     try:
         from .semantic_planner import semantic_planner
-        sem_plan = semantic_planner.plan_sync(text, state)
+        sem_plan = grounded
         if sem_plan is not None and sem_plan.resolved_intent != "conversation" and sem_plan.actions:
             sem_goal = sem_plan.to_executive_goal(request_id=req_id)
             if sem_goal is not None:
@@ -1978,6 +2025,9 @@ class ExecutiveCycleRunner:
             return args, ""
         src_res = step_outputs.get(action.from_step) or {}
         src_data = src_res.get("data") if isinstance(src_res.get("data"), dict) else {}
+        if action.tool_name == "archive.open_note":
+            for key in ("target", "note_id", "rel_path"):
+                args.pop(key, None)
 
         # Herencia desde archive.search -> archive.open_note o archive.focus_node
         candidates = src_data.get("results") if isinstance(src_data.get("results"), list) else []
@@ -1993,18 +2043,20 @@ class ExecutiveCycleRunner:
                 return args, ""
 
         # Herencia desde archive.open_note -> archive.focus_node
-        if src_data.get("note_id"):
+        if src_data.get("note_id") or src_data.get("project_id"):
             if action.tool_name == "archive.focus_node":
-                args.setdefault("target", src_data["note_id"])
+                args.setdefault("target", src_data.get("note_id") or src_data["project_id"])
                 return args, ""
             if action.tool_name == "archive.open_note":
-                args.setdefault("note_id", src_data["note_id"])
+                args.setdefault("note_id", src_data.get("note_id") or src_data["project_id"])
                 args.setdefault("rel_path", src_data.get("rel_path"))
                 return args, ""
 
         # Reanudación tras interrupción (Sección 9 · Caso G): si el paso previo ya se completó antes de interrumpir,
         # hidratar desde las entidades verificadas conservadas en ExecutiveOperationalState.
         if action.from_step not in step_outputs:
+            if action.tool_name == "archive.open_note" and action.args.get("require_visible"):
+                return args, "La referencia al documento ya no está disponible. No abrí otra nota."
             if action.tool_name == "archive.open_note" and self.state.last_search_results:
                 idx = min(action.candidate_index, len(self.state.last_search_results) - 1)
                 chosen = self.state.last_search_results[idx]
@@ -2041,8 +2093,8 @@ class ExecutiveCycleRunner:
         t_all0 = time.perf_counter()
         session_obj = ctx.get("session") if isinstance(ctx, dict) else None
         exec_ctx = dict(ctx or {})
-        exec_ctx.setdefault("user_text", goal.original_request)
-        exec_ctx.setdefault("active_goal", goal)
+        exec_ctx["user_text"] = goal.original_request
+        exec_ctx["active_goal"] = goal
         self.state.record_decision("cycle_start", goal.objective, request_id=goal.request_id, goal_id=goal.goal_id)
 
         idx_action = 0
@@ -2174,6 +2226,8 @@ class ExecutiveCycleRunner:
                         confs = await session_obj._dispatch_ui_events(res["ui_events"])
                     except Exception:
                         confs = []
+                if not confs and any(e.get("require_ack") for e in res.get("ui_events") or []):
+                    confs = [{"ok": False, "detail": "missing_ui_ack"}]
                 dur_ms = (time.perf_counter() - t0) * 1000.0
                 final_res = {**res, "frontend_confirmations": confs} if confs else res
                 final_ev = self.state.record_tool_outcome(
@@ -2201,7 +2255,9 @@ class ExecutiveCycleRunner:
 
                 # Errores deterministas que NO deben reintentarse en bucle
                 err_code = str(data.get("status") or data.get("reason") or res.get("state") or "").lower()
-                if err_code in {"not_found", "ambiguous", "permission_denied", "untrusted_origin", "read_only_mode", "emergency_stop", "path_not_authorized", "rejected_impertinent", "mission_unavailable"}:
+                if (data.get("draft_failed") or data.get("error") in ("unknown_parameters", "unknown_operation")
+                        or res.get("error") in ("unknown_parameter", "unknown_parameters", "unknown_operation")
+                        or err_code in {"not_found", "ambiguous", "permission_denied", "untrusted_origin", "read_only_mode", "emergency_stop", "path_not_authorized", "rejected_impertinent", "mission_unavailable"}):
                     action.status = ExecutiveGoalState.FAILED
                     break
 
@@ -2244,12 +2300,19 @@ class ExecutiveCycleRunner:
                 usable = bool(final_res.get("ok"))
             step_outputs[action.action_id] = {**final_res, "_step_usable": usable}
 
-            if final_ev.summary:
+            if final_ev.observed_result == "computed_not_rendered":
+                replies.append("Terminé el cálculo, pero la pantalla no confirmó la visualización.")
+            elif final_ev.summary:
                 replies.append(final_ev.summary)
             elif final_ev.error:
                 replies.append(final_ev.error)
 
         goal.recompute_status()
+        if goal.status == ExecutiveGoalState.VERIFIED and any(
+            ev.data.get("missing_links") or ev.data.get("content_verified") is False
+            for ev in evidences if ev.tool_name in {"archive.create_research_line", "archive.update_note"}
+        ):
+            goal.status = ExecutiveGoalState.PARTIALLY_COMPLETED
         self.state.record_decision(
             "cycle_end",
             f"status={goal.status.value} evidences={len(evidences)} replans={replans_used}",
@@ -2263,11 +2326,14 @@ class ExecutiveCycleRunner:
 
         return {
             "ok": goal.status in {ExecutiveGoalState.VERIFIED, ExecutiveGoalState.QUEUED, ExecutiveGoalState.PARTIALLY_COMPLETED},
+            "derivative_check": next(((r.get("data") or {}).get("derivative_check") for r in step_outputs.values()
+                                      if r.get("ok") and (r.get("data") or {}).get("derivative_check")), None),
             "verified": goal.status == ExecutiveGoalState.VERIFIED,
             "status": goal.status.value,
             "goal": goal.to_dict(),
             "evidences": [e.to_dict() for e in evidences],
             "reply": combined_reply,
+            "spoken_reply": spoken_evidence(evidences, replies),
             "replans": replans_used,
             "duration_ms": round(total_ms, 2),
         }
@@ -2276,6 +2342,33 @@ class ExecutiveCycleRunner:
 # ---------------------------------------------------------------------------
 # 5. Verificación General de Integridad de Afirmaciones Ejecutivas (Secciones 1.2, 1.5, 5 y 12)
 # ---------------------------------------------------------------------------
+
+def spoken_evidence(evidences, replies):
+    lines = []
+    for ev in evidences:
+        if not ev.ok and ev.stage == ActionStage.PLANNED and lines:
+            continue
+        if not ev.ok and ev.tool_name == "simulation.update_parameters":
+            lines.append("No pude aplicar ese cambio a la simulación visible. Conservé los valores anteriores.")
+        elif not ev.ok and re.search(r"503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|TimeoutError", str(ev.summary or ev.error)):
+            lines.append("El servicio no respondió. La operación sigue sin confirmar.")
+        elif ev.verified and ev.tool_name == "calculus.analyze_function":
+            lines.append("Calculé las derivadas y los intervalos de crecimiento y decrecimiento.")
+        elif ev.verified and ev.visible and ev.entity_kind == "simulation":
+            if ev.tool_name == "simulation.update_parameters":
+                lines.append("Actualicé la simulación en pantalla.")
+            else:
+                lines.append(f"En el laboratorio tienes {ev.title or 'la simulación'}.")
+        elif ev.observed_result == "computed_not_rendered":
+            lines.append("El cálculo terminó. No pude confirmar que se vea en pantalla.")
+        elif ev.tool_name == "archive.search" and ev.verified and len(evidences) > 1:
+            continue
+        elif ev.tool_name == "archive.open_note" and ev.verified:
+            lines.append(f"Obsidian abrió {ev.title}" + ("." if ev.visible else " en segundo plano."))
+        elif ev.summary or ev.error:
+            lines.append(ev.summary or ev.error)
+    return " ".join(dict.fromkeys(lines or replies))
+
 
 _CLAIM_CATEGORIES: tuple[tuple[str, re.Pattern[str], set[str]], ...] = (
     (
@@ -2291,12 +2384,18 @@ _CLAIM_CATEGORIES: tuple[tuple[str, re.Pattern[str], set[str]], ...] = (
     (
         "open_app_or_window",
         re.compile(
-            r"\b(?:he\s+(?:abierto|iniciado|lanzado|minimizado|maximizado|restaurado|cerrado|ubicado|movido)|"
+            r"\b(?:abro|abrir[eé]|he\s+(?:abierto|iniciado|lanzado|minimizado|maximizado|restaurado|cerrado|ubicado|movido)|"
             r"(?:abr[ií]|minimic[eé]|maximic[eé]|restaur[eé]|puse|coloqu[eé]))\s+"
             r"(?:el\s+bloc\s+de\s+notas|notepad|obsidian|vs\s*code|matlab|la\s+ventana|la\s+aplicaci[oó]n)\b",
             re.I,
         ),
         {"os.launch_app", "os.control_window", "os.arrange_side_by_side", "archive.open_view"},
+    ),
+    (
+        "simulation_edit",
+        re.compile(r"\b(?:operaci[oó]n\s+ejecutada\W{1,8}actualizaci[oó]n\s+de\s+par[aá]metros|"
+                   r"(?:he\s+ajustado|ajust[eé]|actualic[eé]|modifiqu[eé])\s+(?:el\s+entorno|los\s+par[aá]metros|la\s+simulaci[oó]n))\b", re.I),
+        {"simulation.update_parameters", "scene.update_scene", "sci3d.update_scene_parameter"},
     ),
     (
         "create_or_modify_file",
@@ -2902,7 +3001,7 @@ def verify_executive_claims(
         elif tname in {"os.launch_app", "os.control_window", "os.arrange_side_by_side"}:
             is_ver = is_ok and bool(data.get("window_verified", data.get("verified", True)))
         elif tname.startswith(("simulation.", "sci3d.", "scene.", "math_studio.", "calculus.", "cad.")) or tname == "runtime.execute_scientific_model":
-            rendered = bool(data.get("rendered") or data.get("confirmed") or data.get("visible") or fe_ok)
+            rendered = fe_ok if rec.get("frontend_confirmations") else bool(data.get("rendered") or data.get("confirmed") or data.get("visible"))
             is_ver = is_ok and rendered
             if is_ver:
                 verified_sim_rendered = True

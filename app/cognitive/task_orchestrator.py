@@ -358,7 +358,7 @@ async def execute_task_plan(
     *,
     is_cancelled: Callable[[], bool] | None = None,
     on_status: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
-    on_ui_events: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None,
+    on_ui_events: Callable[[list[dict[str, Any]]], Awaitable[list[dict] | None]] | None = None,
     budget_s: float = 55.0,
     max_retries: int = 1,
 ) -> list[dict[str, Any]]:
@@ -469,6 +469,10 @@ async def execute_task_plan(
             if not is_transient or attempt >= max_retries or (is_cancelled and is_cancelled()):
                 break
 
+        if res.get("ui_events") and on_ui_events and not (is_cancelled and is_cancelled()):
+            confirmations = await on_ui_events(res["ui_events"])
+            if any(not c.get("ok") for c in confirmations or []):
+                res = dict(res, ok=False, summary="", sipe=None, error="Cambio sin confirmar en la interfaz.")
         st.status = SubtaskStatus.PROCESSING
         st.duration_ms = (time.perf_counter() - t0) * 1000.0
         st.result = res
@@ -521,8 +525,6 @@ async def execute_task_plan(
             "sipe": res.get("sipe"),
         })
 
-        if res.get("ui_events") and on_ui_events and not (is_cancelled and is_cancelled()):
-            await on_ui_events(res["ui_events"])
         if on_status:
             await on_status(plan.to_dict())
 

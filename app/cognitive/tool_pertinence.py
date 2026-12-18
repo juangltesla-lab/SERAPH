@@ -242,6 +242,20 @@ class ToolPertinenceGuard:
                     target_ent = str(args[k])[:120]
                     break
 
+        # A new object cannot be implemented by moving a slider on an unrelated scene.
+        if tl == "simulation.update_parameters" and executive_state is not None:
+            from .grounded_requests import model_for
+            current = getattr(executive_state, "active_simulation", None) or {}
+            kind = current.get("kind")
+            wanted = model_for(q)
+            geometry = re.search(r"\b(?:superficie|helicoide|enneper|nudo|esfera|paraboloide)\b", q)
+            if (wanted and kind and wanted != kind) or (geometry and kind in {"fourier_generative", "chirp", "single_slit"}):
+                return self._record_rejection(PertinenceVerdict(
+                    allowed=False, tool_name=t, reason="different_scientific_target",
+                    justifying_goal=goal_desc, satisfied_requirement="La petición requiere otro modelo.",
+                    target_entity=target_ent, side_effects=side_fx, expected_verification=expected_ver,
+                ), user_text=user_text, source=source)
+
         # 1. Las herramientas de solo lectura / consulta siempre son seguras en pertinencia (respetan permisos propios)
         if side_fx == "read_only":
             return PertinenceVerdict(
